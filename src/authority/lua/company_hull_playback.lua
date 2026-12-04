@@ -471,6 +471,10 @@ function M.new(options)
                 if valid_ack and wgt and valid_ack.game_time <= wgt + clock_eps then
                     write_acked_velocity = valid_ack
                 else
+                    if write_acked_velocity and DebugError then
+                        DebugError(('[X4LAN] COBALT_DIAG hull_playback event=write_without_ack acked=%s game_time=%s'):format(
+                            tostring(acked ~= nil), tostring(wgt)))
+                    end
                     write_acked_velocity = nil
                 end
             end
@@ -549,6 +553,11 @@ function M.new(options)
                     -- The same bound actor is at a different measured pose or an unproved
                     -- velocity transition interval. Restart the blend there and do not certify.
                     kind, last_display_pose = 'position_deviation', nil
+                    if DebugError then
+                        DebugError(('[X4LAN] COBALT_DIAG hull_playback event=readback_deviation error=%.3f raw=%.3f credited_ack=%s elapsed=%.4f'):format(
+                            tonumber(effective_error) or -1, tonumber(event.error) or -1, tostring(write_acked_velocity ~= nil),
+                            tonumber(event.elapsed) or -1))
+                    end
                 end
             else
                 observation, prior_update = event, previous_update
