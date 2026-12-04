@@ -44,6 +44,12 @@ function M.new(d)
     -- moved. Wait for the game clock to advance, then require motion within motion_check_s.
     local settle_s = d.settle_s or 2.0
     local motion_check_s = d.motion_check_s or 0.5
+    -- Windows run 2: the pilotless ship braked one launch at about 65 m/s^2 and stopped 85.7 m
+    -- short of the boundary. Re-send the launch every relaunch_s to hold the retained speed.
+    local relaunch_s = d.relaunch_s or 0.25
+    -- Run 2 also had MD read 0,0,1200 after 820 m of FFI progress, and the Warp cue measures
+    -- progress from that MD position. Compare MD and FFI every md_check_s during the approach.
+    local md_check_s = d.md_check_s or 0.5
     local v = d.velocity_vec
     local speed = norm(v)
     local dir = {x = v.x / speed, y = v.y / speed, z = v.z / speed}
@@ -53,7 +59,8 @@ function M.new(d)
     local p0, zone_a, zone_b, at, bt, s_b
     local stage_started, halted, stop_requested = d.clock(), false, false
     local confirm, set_row, stop_row, hold_start
-    local settle_from, approach_t0, approach_s0, last_progress_log
+    local settle_from, approach_t0, approach_s0, last_progress_log, last_progress_s
+    local last_relaunch, last_md_check, md_check_pending
 
     local function log(kind, kv) d.log('warp_' .. kind, kv or {}) end
     local function goto_stage(name)
@@ -149,19 +156,33 @@ function M.new(d)
         if d.read_zone() ~= zone_a then return fail('missed_warp_window', {s = ('%.3f'):format(s), by = 'ffi_zone'}) end
         if s >= s_b then return fail('missed_warp_window', {s = ('%.3f'):format(s), by = 'ffi'}) end
         local now = d.clock()
-        if not approach_t0 then approach_t0, approach_s0, last_progress_log = now, s, now end
+        if not approach_t0 then
+            approach_t0, approach_s0, last_progress_log, last_progress_s = now, s, now, s
+            last_relaunch, last_md_check = now, now
+        end
         local elapsed = now - approach_t0
         if now - last_progress_log >= 0.25 then
-            last_progress_log = now
+            local inst = (s - last_progress_s) / (now - last_progress_log)
+            last_progress_log, last_progress_s = now, s
+            out.approach_last_mps = ('%.3f'):format(inst)
             log('approach', {s = ('%.3f'):format(s), elapsed_s = ('%.3f'):format(elapsed),
                              game_time = d.game_time and ('%.3f'):format(d.game_time()) or 'none',
-                             ffi_mps = ('%.3f'):format((s - approach_s0) / math.max(1e-6, elapsed))})
+                             ffi_mps = ('%.3f'):format((s - approach_s0) / math.max(1e-6, elapsed)),
+                             inst_mps = out.approach_last_mps})
         end
         if elapsed >= motion_check_s and s - approach_s0 < 0.25 * speed * elapsed then
             return fail('launch_no_motion', {moved_m = ('%.3f'):format(s - approach_s0),
                                              elapsed_s = ('%.3f'):format(elapsed)})
         end
         if d.clock() - stage_started > s_b / speed + 5 then return fail('approach_timeout') end
+        if now - last_relaunch >= relaunch_s then
+            last_relaunch = now
+            request('Launch', {vx = v.x, vy = v.y, vz = v.z}, 'relaunch')
+        end
+        if not md_check_pending and now - last_md_check >= md_check_s then
+            last_md_check, md_check_pending = now, true
+            request('Readback', {}, 'approach_md')
+        end
         -- From a few frames out, ask MD every frame; MD itself enforces the cap at warp time.
         if s >= s_b - cap - 4 * speed * 0.02 then
             request('Warp', {p0x = p0.x, p0y = p0.y, p0z = p0.z, dx = dir.x, dy = dir.y, dz = dir.z,
@@ -237,6 +258,35 @@ function M.new(d)
             if status ~= 'Launched' then return true, fail('launch_refused', {why = f[3]}) end
             out.launch_zone, out.launch_pos = tostring(f[3]), tostring(f[4])
             goto_stage('approach')
+        elseif p.purpose == 'relaunch' then
+            if status == 'Launched' then
+                out.relaunches = (out.relaunches or 0) + 1
+            elseif fx.stage == 'approach' then
+                return true, fail('launch_refused', {why = f[3], relaunch = out.relaunches or 0})
+            end
+        elseif p.purpose == 'approach_md' then
+            md_check_pending = false
+            if fx.stage ~= 'approach' then return true end
+            if status ~= 'Readback' then return true, fail('approach_md', {why = f[3]}) end
+            -- Read FFI in the reply handler, the same update in which MD answered.
+            local md_p, ffi = parse_vec(f[10]), d.read_pose()
+            local own = parse_vec(f[15])
+            local dist = (md_p and ffi) and norm(sub(md_p, ffi)) or nil
+            out.approach_md_checks = (out.approach_md_checks or 0) + 1
+            out.approach_md_pos, out.approach_ffi_pos = v3(md_p), v3(ffi)
+            out.approach_md_ffi_m = dist and ('%.4f'):format(dist) or 'none'
+            -- MD distanceto(own) is a second MD measure that does not use relativeposition.
+            out.approach_md_dist_own = tostring(f[16])
+            out.approach_ffi_dist_own = (own and ffi) and ('%.3f'):format(norm(sub(ffi, own))) or 'none'
+            log('approach_md', {md_zone = f[6], md_pos = out.approach_md_pos, ffi_pos = out.approach_ffi_pos,
+                                md_ffi_m = out.approach_md_ffi_m, md_dist_own = out.approach_md_dist_own,
+                                ffi_dist_own = out.approach_ffi_dist_own, md_vel_local = f[11]})
+            if not dist or dist > cap then
+                return true, fail('md_ffi_position', {md_pos = out.approach_md_pos, ffi_pos = out.approach_ffi_pos,
+                                                      md_ffi_m = out.approach_md_ffi_m,
+                                                      md_dist_own = out.approach_md_dist_own,
+                                                      ffi_dist_own = out.approach_ffi_dist_own})
+            end
         elseif p.purpose == 'warp' and fx.stage == 'approach' then
             if status == 'Refused' then
                 if f[3] == 'too_far' then return true end

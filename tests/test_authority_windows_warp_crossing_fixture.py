@@ -24,7 +24,7 @@ local velocity_mod = dofile(root .. 'src/authority/lua/company_cockpit_velocity.
 local fixture_mod = dofile(root .. 'tools/dev/authority_windows_warp_crossing.lua')
 
 local A, B, C = 404, 405, 406
-local S_B = 120.0                                -- boundary distance along the heading
+local S_B = 905.844                              -- boundary distance along the heading (Windows run 2)
 local DIR = {x = 0.8192, y = 0, z = 0.5735}
 local n = math.sqrt(DIR.x * DIR.x + DIR.z * DIR.z)
 DIR.x, DIR.z = DIR.x / n, DIR.z / n
@@ -77,23 +77,27 @@ local function reply_velocity(args)
 end
 
 local function v3(v) return ('%.6f,%.6f,%.6f'):format(v.x, v.y, v.z) end
+-- 'stale_md': MD keeps reporting the spawn position while the ship moves (Windows run 2).
+local function md_pos() return kind == 'stale_md' and {x = 0, y = 0, z = 0} or w.p end
 local function reply_fixture(control, r)
     local f
     if control == 'Launch' then
         -- 'no_motion': MD acknowledges the launch but the ship does not move (Windows run 1).
         if kind ~= 'no_motion' then w.v = {x = r.vx, y = r.vy, z = r.vz} end
         op(('launch gt=%.2f'):format(w.gt))
-        f = {r.request_id, 'Launched', hex(w.zone), v3(w.p)}
+        f = {r.request_id, 'Launched', hex(w.zone), v3(md_pos())}
     elseif control == 'Halt' then
         w.v = {x = 0, y = 0, z = 0}
         op('halt')
-        f = {r.request_id, 'Halted', hex(w.zone), v3(w.p)}
+        f = {r.request_id, 'Halted', hex(w.zone), v3(md_pos())}
     elseif control == 'Readback' then
         op('readback zone=' .. hex(w.zone))
         f = {r.request_id, 'Readback', '2', 'ship', 'sec', hex(w.zone), 'sector_a', 'TGT', ('%.6f'):format(w.gt),
-             v3(w.p), v3(w.v), '1,0,0', '0,1,0', '0,0,1', '0,0,0', '1000'}
+             v3(md_pos()), v3(w.v), '1,0,0', '0,1,0', '0,0,1', '0,0,0',
+             ('%.3f'):format(math.sqrt(w.p.x ^ 2 + w.p.y ^ 2 + w.p.z ^ 2))}
     elseif control == 'Warp' then
-        local before = {x = w.p.x, y = w.p.y, z = w.p.z}
+        local before = md_pos()
+        before = {x = before.x, y = before.y, z = before.z}
         local sm = (before.x - r.p0x) * r.dx + (before.y - r.p0y) * r.dy + (before.z - r.p0z) * r.dz
         local lead = r.sb + r.margin - sm
         if hex(w.zone) ~= r.zone_a then
@@ -157,6 +161,12 @@ w.fx = fixture_mod.new({
 for _ = 1, 3000 do
     w.frame, w.now, w.gt = w.frame + 1, w.now + DT, w.gt + DT
     w.p = {x = w.p.x + w.v.x * DT, y = w.p.y + w.v.y * DT, z = w.p.z + w.v.z * DT}
+    -- The pilotless ship brakes any set velocity at about 66 m/s^2 (Windows run 2).
+    local sp = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2)
+    if sp > 0 then
+        local k = math.max(0, sp - 66 * DT) / sp
+        w.v = {x = w.v.x * k, y = w.v.y * k, z = w.v.z * k}
+    end
     -- Stock physics re-zones a ship that flies across the boundary on its own.
     if w.zone == A and s_of(w.p) >= S_B then w.zone = B; op('physics_rezone') end
     process_md()
@@ -182,7 +192,7 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.r = {}
-        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion'):
+        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md'):
             lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
             lua.globals()._ROOT = str(ROOT).replace('\\', '/')
             res = lua.execute(LUA, kind)
@@ -198,12 +208,20 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertTrue(res['done'])
         self.assertEqual(s['outcome'], 'endpoint', res['logs'])
         ops = [o.split(' ')[0] for o in self.ops('ok')]
-        # launch, one warp, two confirmation readbacks, one SET, the hold readback, one STOP.
-        self.assertEqual(ops, ['launch', 'warp', 'readback', 'readback', 'vel_set', 'readback', 'vel_stop'], res['ops'])
-        self.assertIn('warp lead=', self.ops('ok')[1])
+        warp_at = ops.index('warp')
+        # Before the warp only the held launch and the approach MD checks; then one warp, two
+        # confirmation readbacks, one SET, the hold readback and one STOP.
+        self.assertEqual(set(ops[:warp_at]), {'launch', 'readback'}, res['ops'])
+        self.assertEqual(ops[warp_at:], ['warp', 'readback', 'readback', 'vel_set', 'readback', 'vel_stop'], res['ops'])
         # The launch waits until game time has advanced (run 1 launched at 0.00 and never moved).
         self.assertGreaterEqual(float(self.ops('ok')[0].split('gt=')[1]), 2.0)
-        self.assertLessEqual(float(self.ops('ok')[1].split('lead=')[1].split(' ')[0]), 5.0)
+        self.assertLessEqual(float(self.ops('ok')[warp_at].split('lead=')[1].split(' ')[0]), 5.0)
+        # The ship brakes a one-shot launch to 0 about 85 m short (run 2); re-sending it every
+        # 0.25 s holds the retained speed to the boundary.
+        self.assertGreater(int(s['relaunches']), 8)
+        self.assertGreater(float(s['approach_last_mps']), 300.0)
+        self.assertGreaterEqual(int(s['approach_md_checks']), 4)
+        self.assertLessEqual(float(s['approach_md_ffi_m']), 0.01)
         self.assertIn('vel_set zone=0x195', res['ops'])
         self.assertIn('vel_stop zone=0x195', res['ops'])
         self.assertNotIn('physics_rezone', res['ops'])
@@ -214,13 +232,14 @@ class WarpCrossingFixtureTests(unittest.TestCase):
             self.assertIn(key, s, key)
         self.assertEqual((s['zone_a'], s['zone_b'], s['stop_zone']), ('0x194', '0x195', '0x195'))
         self.assertEqual(s['set_outcome'], 'dispatched')
-        self.assertAlmostEqual(float(s['boundary_s']), 120.0, delta=0.05)
+        self.assertAlmostEqual(float(s['boundary_s']), 905.844, delta=0.05)
         self.assertEqual(s['proposed'], '268.719,0.000,188.170')
         # Without an anchor write MD acts one frame (about 3.1 m) after the anchor read.
         self.assertEqual(float(s['confirm1_md_ffi_m']), 0.0)
         self.assertEqual(s['stop_verdict'], 'stop_anchor_drift')
-        self.assertAlmostEqual(float(s['anchor_drift_m']), 3.12, delta=0.05)
-        self.assertAlmostEqual(float(s['pre_stop_speed']), 328.1, delta=0.5)
+        # MD acts one frame after the anchor read, at the braked pre-stop speed.
+        self.assertTrue(300.0 < float(s['pre_stop_speed']) < 328.1, s['pre_stop_speed'])
+        self.assertAlmostEqual(float(s['anchor_drift_m']), float(s['pre_stop_speed']) * 0.0095, delta=0.05)
 
     def test_warp_into_an_unexpected_zone_halts_without_a_set(self):
         res, s = self.r['tempzone'], self.r['tempzone']['summary_map']
@@ -259,6 +278,15 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertLess(float(s['failed_elapsed_s']), 1.0)
         self.assertNotIn('warp lead', res['ops'])
         self.assertEqual(res['ops'].count('halt'), 1)
+
+    def test_a_stale_md_position_fails_in_the_approach_before_any_warp(self):
+        res, s = self.r['stale_md'], self.r['stale_md']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'md_ffi_position'), res['logs'])
+        self.assertGreater(float(s['failed_md_ffi_m']), 5.0)
+        self.assertEqual(s['failed_md_pos'], '0.000,0.000,0.000')
+        self.assertNotIn('warp lead', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
 
     @unittest.skipUnless(os.environ.get('COBALT_WARP_VERBOSE'), 'set COBALT_WARP_VERBOSE=1 for the dump')
     def test_print(self):
