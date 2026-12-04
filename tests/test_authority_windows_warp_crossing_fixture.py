@@ -1,0 +1,259 @@
+"""Offline ordering and cleanup check for the Windows stock sector-warp fixture.
+
+The fixture (tools/dev/authority_windows_warp_crossing.lua) drives one isolated ship:
+zone lookup, a dev MD launch at the retained velocity, a stock MD sector warp capped
+at 5 m of actual displacement, two MD+FFI confirmation updates in the new zone, one
+production destination SET and the production STOP. Here a fake world, fake MD and the
+real company_cockpit_velocity.lua run it frame by frame. Not game evidence.
+"""
+import os
+from pathlib import Path
+import unittest
+
+try:
+    from lupa import luajit21
+except Exception:  # pragma: no cover
+    luajit21 = None
+
+ROOT = Path(__file__).resolve().parents[1]
+
+LUA = r"""
+local kind = ...
+local root = _ROOT .. '/'
+local velocity_mod = dofile(root .. 'src/authority/lua/company_cockpit_velocity.lua')
+local fixture_mod = dofile(root .. 'tools/dev/authority_windows_warp_crossing.lua')
+
+local A, B, C = 404, 405, 406
+local S_B = 120.0                                -- boundary distance along the heading
+local DIR = {x = 0.8192, y = 0, z = 0.5735}
+local n = math.sqrt(DIR.x * DIR.x + DIR.z * DIR.z)
+DIR.x, DIR.z = DIR.x / n, DIR.z / n
+local V = {x = 268.719, y = 0, z = 188.170}
+local DT = 0.0095
+local w = {now = 0, gt = 0, frame = 0, p = {x = 0, y = 0, z = 0}, v = {x = 0, y = 0, z = 0},
+           zone = A, md_queue = {}, ops = {}, log = {}, md_lag = 1,
+           ffi_zone_override = 0, active_lease = nil, stopped_lease = 0}
+local function s_of(p) return (p.x * DIR.x + p.y * DIR.y + p.z * DIR.z) end
+local function zone_at(p) return s_of(p) < S_B and A or B end
+local function hex(z) return ('0x%x'):format(z) end
+local function op(t) w.ops[#w.ops + 1] = t end
+
+local handler
+local vel = velocity_mod.new({
+    enabled = true, slot = 'cockpit', pinned = {epoch = 'e', issued_count = 2}, own_index = 1,
+    clock = function() return w.now end,
+    register = function(cb) handler = cb; return true end,
+    issue = function(args) w.md_queue[#w.md_queue + 1] = {at = w.frame, vel = args}; return true end,
+    on_event = function(row) if w.fx then w.fx:on_velocity_row(row) end end,
+})
+
+local function reply_velocity(args)
+    local status = 'refused'
+    local before_p, before_v = {x = w.p.x, y = w.p.y, z = w.p.z}, {x = w.v.x, y = w.v.y, z = w.v.z}
+    if args.op == 'set' and args.zone == hex(w.zone) and kind ~= 'set_refused'
+            and args.lease > w.stopped_lease and (w.active_lease == nil or w.active_lease == args.lease) then
+        w.v = {x = args.vx, y = args.vy, z = args.vz}
+        w.active_lease, status = args.lease, 'set'
+        op('vel_set zone=' .. args.zone)
+    elseif args.op == 'stop' and w.active_lease == args.lease and args.zone == hex(w.zone) then
+        w.p = {x = args.ax or w.p.x, y = args.ay or w.p.y, z = args.az or w.p.z}
+        w.v = {x = 0, y = 0, z = 0}
+        w.active_lease, w.stopped_lease, status = nil, args.lease, 'stopped'
+        op('vel_stop zone=' .. args.zone)
+    else
+        op('vel_refused op=' .. args.op .. ' zone=' .. tostring(args.zone))
+    end
+    local r = ('%s|%s|%s'):format(args.request, status, args.lease)
+    if status ~= 'refused' then
+        r = r .. ('|%s|sector_a|%s|%.6f|%.6f,%.6f,%.6f|%.6f,%.6f,%.6f|1,0,0|0,1,0|0,0,1'):format(
+            args.actor, hex(w.zone), w.gt, w.p.x, w.p.y, w.p.z, w.v.x, w.v.y, w.v.z)
+        if status == 'set' then
+            r = r .. ('|%.6f,%.6f,%.6f'):format(args.vx, args.vy, args.vz)
+        else
+            r = r .. ('|%.6f,%.6f,%.6f|%.6f,%.6f,%.6f'):format(before_p.x, before_p.y, before_p.z, before_v.x, before_v.y, before_v.z)
+        end
+    end
+    handler(nil, r)
+end
+
+local function v3(v) return ('%.6f,%.6f,%.6f'):format(v.x, v.y, v.z) end
+local function reply_fixture(control, r)
+    local f
+    if control == 'Launch' then
+        w.v = {x = r.vx, y = r.vy, z = r.vz}
+        op('launch')
+        f = {r.request_id, 'Launched', hex(w.zone), v3(w.p)}
+    elseif control == 'Halt' then
+        w.v = {x = 0, y = 0, z = 0}
+        op('halt')
+        f = {r.request_id, 'Halted', hex(w.zone), v3(w.p)}
+    elseif control == 'Readback' then
+        op('readback zone=' .. hex(w.zone))
+        f = {r.request_id, 'Readback', '2', 'ship', 'sec', hex(w.zone), 'sector_a', 'TGT', ('%.6f'):format(w.gt),
+             v3(w.p), v3(w.v), '1,0,0', '0,1,0', '0,0,1', '0,0,0', '1000'}
+    elseif control == 'Warp' then
+        local before = {x = w.p.x, y = w.p.y, z = w.p.z}
+        local sm = (before.x - r.p0x) * r.dx + (before.y - r.p0y) * r.dy + (before.z - r.p0z) * r.dz
+        local lead = r.sb + r.margin - sm
+        if hex(w.zone) ~= r.zone_a then
+            f = {r.request_id, 'Refused', 'zone_not_a', hex(w.zone), ('%.4f'):format(sm)}
+        elseif sm >= r.sb then
+            f = {r.request_id, 'Refused', 'already_past', hex(w.zone), ('%.4f'):format(sm)}
+        elseif lead > r.cap then
+            f = {r.request_id, 'Refused', 'too_far', hex(w.zone), ('%.4f'):format(lead)}
+        else
+            local t = {x = before.x + r.dx * lead, y = before.y + r.dy * lead, z = before.z + r.dz * lead}
+            w.p = t
+            w.zone = (kind == 'tempzone') and C or zone_at(t)
+            if kind == 'disagree' then w.ffi_zone_override = 3 end
+            op(('warp lead=%.3f zone=%s'):format(lead, hex(w.zone)))
+            f = {r.request_id, 'Warped', r.zone_a, hex(w.zone), v3(before), v3(w.p), v3(w.v), v3(w.v),
+                 ('%.4f'):format(lead), ('%.6f'):format(w.gt)}
+        end
+    end
+    w.fx:on_md(f)
+end
+
+local function process_md()
+    local keep = {}
+    for _, q in ipairs(w.md_queue) do
+        -- 'late': MD is too busy to act on a warp before the ship flies across on its own.
+        local lag = (kind == 'late' and q.control == 'Warp') and 60 or w.md_lag
+        if w.frame - q.at >= lag then
+            if q.vel then reply_velocity(q.vel) else reply_fixture(q.control, q.args) end
+        else
+            keep[#keep + 1] = q
+        end
+    end
+    w.md_queue = keep
+end
+
+local logs = {}
+w.fx = fixture_mod.new({
+    clock = function() return w.now end,
+    read_pose = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = 0.9599, pitch = 0, roll = 0} end,
+    read_zone = function()
+        if w.ffi_zone_override > 0 then w.ffi_zone_override = w.ffi_zone_override - 1; return A end
+        return w.zone
+    end,
+    zone_at = zone_at,
+    zone_text = function(z) return z and z ~= 0 and hex(z) or nil end,
+    md = function(control, args) w.md_queue[#w.md_queue + 1] = {at = w.frame, control = control, args = args}; return true end,
+    velocity = vel,
+    binding = {epoch = 'e', index = 2, actor = '0xca', sector_macro = 'sector_a', code = 'TGT', generation = string.rep('2', 32)},
+    log = function(k, kv)
+        local parts = {k}
+        local keys = {}
+        for key in pairs(kv or {}) do keys[#keys + 1] = key end
+        table.sort(keys)
+        for _, key in ipairs(keys) do parts[#parts + 1] = key .. '=' .. tostring(kv[key]) end
+        logs[#logs + 1] = table.concat(parts, ' ')
+    end,
+    velocity_vec = V, index = 2, hold_s = 0.1,
+})
+
+for _ = 1, 3000 do
+    w.frame, w.now, w.gt = w.frame + 1, w.now + DT, w.gt + DT
+    w.p = {x = w.p.x + w.v.x * DT, y = w.p.y + w.v.y * DT, z = w.p.z + w.v.z * DT}
+    -- Stock physics re-zones a ship that flies across the boundary on its own.
+    if w.zone == A and s_of(w.p) >= S_B then w.zone = B; op('physics_rezone') end
+    process_md()
+    w.fx:tick()
+    if w.fx:done() and #w.md_queue == 0 then break end
+end
+
+local summary = w.fx:summary()
+local keys = {}
+for k in pairs(summary) do keys[#keys + 1] = k end
+table.sort(keys)
+local flat = {}
+for _, k in ipairs(keys) do flat[#flat + 1] = k .. '=' .. tostring(summary[k]) end
+return {
+    ops = table.concat(w.ops, '\n'), logs = table.concat(logs, '\n'), summary = table.concat(flat, '\n'),
+    done = w.fx:done(), speed = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2), zone = hex(w.zone),
+}
+"""
+
+
+@unittest.skipIf(luajit21 is None, 'lupa.luajit21 required')
+class WarpCrossingFixtureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.r = {}
+        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree'):
+            lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+            lua.globals()._ROOT = str(ROOT).replace('\\', '/')
+            res = lua.execute(LUA, kind)
+            cls.r[kind] = {k: res[k] for k in res.keys()}
+            cls.r[kind]['summary_map'] = dict(
+                line.split('=', 1) for line in cls.r[kind]['summary'].splitlines() if '=' in line)
+
+    def ops(self, kind):
+        return self.r[kind]['ops'].splitlines()
+
+    def test_happy_path_runs_in_order_and_ends_stopped_in_the_new_zone(self):
+        res, s = self.r['ok'], self.r['ok']['summary_map']
+        self.assertTrue(res['done'])
+        self.assertEqual(s['outcome'], 'endpoint', res['logs'])
+        ops = [o.split(' ')[0] for o in self.ops('ok')]
+        # launch, one warp, two confirmation readbacks, one SET, the hold readback, one STOP.
+        self.assertEqual(ops, ['launch', 'warp', 'readback', 'readback', 'vel_set', 'readback', 'vel_stop'], res['ops'])
+        self.assertIn('warp lead=', self.ops('ok')[1])
+        self.assertLessEqual(float(self.ops('ok')[1].split('lead=')[1].split(' ')[0]), 5.0)
+        self.assertIn('vel_set zone=0x195', res['ops'])
+        self.assertIn('vel_stop zone=0x195', res['ops'])
+        self.assertNotIn('physics_rezone', res['ops'])
+        self.assertEqual(res['speed'], 0)
+        self.assertEqual(res['zone'], '0x195')
+        for key in ('zone_a', 'zone_b', 'boundary_s', 'warp_lead', 'confirm1_md_ffi_m', 'confirm2_md_ffi_m',
+                    'proposed', 'set_outcome', 'acked', 'pre_stop_local', 'pre_stop_speed', 'stop_pos', 'stop_zone'):
+            self.assertIn(key, s, key)
+        self.assertEqual((s['zone_a'], s['zone_b'], s['stop_zone']), ('0x194', '0x195', '0x195'))
+        self.assertEqual(s['set_outcome'], 'dispatched')
+        self.assertAlmostEqual(float(s['boundary_s']), 120.0, delta=0.05)
+        self.assertEqual(s['proposed'], '268.719,0.000,188.170')
+        # Without an anchor write MD acts one frame (about 3.1 m) after the anchor read.
+        self.assertEqual(float(s['confirm1_md_ffi_m']), 0.0)
+        self.assertEqual(s['stop_verdict'], 'stop_anchor_drift')
+        self.assertAlmostEqual(float(s['anchor_drift_m']), 3.12, delta=0.05)
+        self.assertAlmostEqual(float(s['pre_stop_speed']), 328.1, delta=0.5)
+
+    def test_warp_into_an_unexpected_zone_halts_without_a_set(self):
+        res, s = self.r['tempzone'], self.r['tempzone']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'warp_zone'), res['logs'])
+        self.assertNotIn('vel_set', res['ops'])
+        self.assertEqual(self.ops('tempzone')[-1], 'halt')
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_late_md_misses_the_window_and_halts(self):
+        res, s = self.r['late'], self.r['late']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'missed_warp_window'), res['logs'])
+        self.assertEqual(s['failed_by'], 'ffi_zone')
+        self.assertIn('physics_rezone', res['ops'])
+        self.assertNotIn('warp lead', res['ops'])
+        self.assertNotIn('vel_set', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_refused_destination_set_still_ends_halted(self):
+        res, s = self.r['set_refused'], self.r['set_refused']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'destination_set_refused'), res['logs'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
+
+    def test_md_and_ffi_zone_disagreement_stops_before_the_set(self):
+        res, s = self.r['disagree'], self.r['disagree']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'confirm_update'), res['logs'])
+        self.assertNotIn('vel_set', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
+
+    @unittest.skipUnless(os.environ.get('COBALT_WARP_VERBOSE'), 'set COBALT_WARP_VERBOSE=1 for the dump')
+    def test_print(self):
+        for kind, res in self.r.items():
+            print(f'\n=== {kind}\n{res["ops"]}\n--\n{res["logs"]}\n--\n{res["summary"]}')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -83,5 +83,97 @@
     </do_else>
    </actions>
   </cue>
+  <!-- Dev-only stock sector-warp crossing fixture (authority_windows_warp_crossing.lua).
+       Launch sets the retained velocity in the zone frame, Warp moves the ship just past
+       the looked-up boundary with a stock sector warp and refuses when the actual
+       displacement at warp time would exceed the cap, and Halt zeroes the velocity. -->
+  <cue name="Launch" instantiate="true" namespace="this">
+   <conditions>
+    <event_ui_triggered screen="'X4AuthorityCockpitVelProbe'" control="'Launch'"/>
+   </conditions>
+   <actions>
+    <set_value name="$r" exact="event.param3"/>
+    <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{@$r.$index}"/>
+    <set_value name="$aligned" exact="false"/>
+    <do_if value="$r.$request_id? and $r.$epoch? and $r.$index? and md.X4AuthorityShipRegistry.State.$epoch == $r.$epoch and not @md.X4AuthorityShipRegistry.State.$faulted and @$ship.isoperational and $ship.isclass.ship and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == $r.$index and $ship.owner == faction.player and not $ship.pilot.exists and not $ship.assignedpilot.exists and @$ship.sector.isclass.sector and @$ship.parent.isclass.zone and $r.$vx? and $r.$vy? and $r.$vz? and $r.$vx ge -2800 and $r.$vx le 2800 and $r.$vy ge -2800 and $r.$vy le 2800 and $r.$vz ge -2800 and $r.$vz le 2800">
+     <do_if value="$ship.parent.parent == $ship.sector and $ship.sector.parent == $ship.cluster">
+      <set_value name="$p" exact="$ship.parent.relativerotation.{$ship.sector}"/>
+      <set_value name="$s" exact="$ship.sector.relativerotation.{$ship.cluster}"/>
+      <set_value name="$basisError" exact="$p.forward.x^2 + $p.forward.y^2 + ($p.forward.z - 1)^2 + $p.up.x^2 + ($p.up.y - 1)^2 + $p.up.z^2 + $s.forward.x^2 + $s.forward.y^2 + ($s.forward.z - 1)^2 + $s.up.x^2 + ($s.up.y - 1)^2 + $s.up.z^2"/>
+      <set_value name="$aligned" exact="$basisError lt 0.00000001"/>
+     </do_if>
+    </do_if>
+    <do_if value="$aligned">
+     <set_object_velocity object="$ship" constantvel="false"><linear x="$r.$vx" y="$r.$vy" z="$r.$vz"/></set_object_velocity>
+     <set_value name="$pos" exact="$ship.relativeposition.{$ship.sector}"/>
+     <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Launched|%s|%s,%s,%s'.[$r.$request_id,$ship.parent,$pos.x / 1m,$pos.y / 1m,$pos.z / 1m]"/>
+    </do_if>
+    <do_else>
+     <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Refused|launch_guard'.[@$r.$request_id]"/>
+    </do_else>
+   </actions>
+  </cue>
+
+  <cue name="Warp" instantiate="true" namespace="this">
+   <conditions>
+    <event_ui_triggered screen="'X4AuthorityCockpitVelProbe'" control="'Warp'"/>
+   </conditions>
+   <actions>
+    <set_value name="$r" exact="event.param3"/>
+    <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{@$r.$index}"/>
+    <do_if value="$r.$request_id? and $r.$epoch? and $r.$index? and md.X4AuthorityShipRegistry.State.$epoch == $r.$epoch and not @md.X4AuthorityShipRegistry.State.$faulted and @$ship.isoperational and $ship.isclass.ship and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == $r.$index and $ship.owner == faction.player and not $ship.pilot.exists and not $ship.assignedpilot.exists and @$ship.sector.isclass.sector and @$ship.parent.isclass.zone and $r.$p0x? and $r.$p0y? and $r.$p0z? and $r.$dx? and $r.$dy? and $r.$dz? and $r.$sb? and $r.$margin? and $r.$cap? and $r.$zone_a? and $r.$cap gt 0 and $r.$cap le 5">
+     <set_value name="$sec" exact="$ship.sector"/>
+     <set_value name="$zoneBefore" exact="$ship.parent"/>
+     <set_value name="$before" exact="$ship.relativeposition.{$sec}"/>
+     <set_value name="$rotBefore" exact="$ship.relativerotation.{$sec}"/>
+     <set_value name="$vb" exact="$ship.velocity"/>
+     <set_value name="$sm" exact="($before.x / 1m - $r.$p0x) * $r.$dx + ($before.y / 1m - $r.$p0y) * $r.$dy + ($before.z / 1m - $r.$p0z) * $r.$dz"/>
+     <set_value name="$lead" exact="$r.$sb + $r.$margin - $sm"/>
+     <do_if value="'%s'.[$zoneBefore] != $r.$zone_a">
+      <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Refused|zone_not_a|%s|%s'.[$r.$request_id,$zoneBefore,$sm]"/>
+     </do_if>
+     <do_elseif value="$sm ge $r.$sb">
+      <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Refused|already_past|%s|%s'.[$r.$request_id,$zoneBefore,$sm]"/>
+     </do_elseif>
+     <do_elseif value="$lead gt $r.$cap">
+      <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Refused|too_far|%s|%s'.[$r.$request_id,$zoneBefore,$lead]"/>
+     </do_elseif>
+     <do_else>
+      <set_value name="$tx" exact="$before.x / 1m + $r.$dx * $lead"/>
+      <set_value name="$ty" exact="$before.y / 1m + $r.$dy * $lead"/>
+      <set_value name="$tz" exact="$before.z / 1m + $r.$dz * $lead"/>
+      <!-- A sector (not a zone) defines the coordinates, as in company_ship_pose ApplyPose. -->
+      <warp object="$ship" sector="$sec">
+       <position x="$tx * 1m" y="$ty * 1m" z="$tz * 1m"/>
+      </warp>
+      <set_value name="$after" exact="$ship.relativeposition.{$sec}"/>
+      <set_value name="$rotAfter" exact="$ship.relativerotation.{$sec}"/>
+      <set_value name="$va" exact="$ship.velocity"/>
+      <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Warped|%s|%s|%s,%s,%s|%s,%s,%s|%s,%s,%s|%s,%s,%s|%s|%s|%s,%s,%s|%s,%s,%s'.[$r.$request_id,$zoneBefore,$ship.parent,$before.x / 1m,$before.y / 1m,$before.z / 1m,$after.x / 1m,$after.y / 1m,$after.z / 1m,$vb.x / 1m,$vb.y / 1m,$vb.z / 1m,$va.x / 1m,$va.y / 1m,$va.z / 1m,$lead,player.age / 1s,$rotBefore.forward.x / 1m,$rotBefore.forward.y / 1m,$rotBefore.forward.z / 1m,$rotAfter.forward.x / 1m,$rotAfter.forward.y / 1m,$rotAfter.forward.z / 1m]"/>
+     </do_else>
+    </do_if>
+    <do_else>
+     <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Refused|warp_guard'.[@$r.$request_id]"/>
+    </do_else>
+   </actions>
+  </cue>
+
+  <cue name="Halt" instantiate="true" namespace="this">
+   <conditions>
+    <event_ui_triggered screen="'X4AuthorityCockpitVelProbe'" control="'Halt'"/>
+   </conditions>
+   <actions>
+    <set_value name="$r" exact="event.param3"/>
+    <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{@$r.$index}"/>
+    <do_if value="$r.$request_id? and $r.$epoch? and $r.$index? and md.X4AuthorityShipRegistry.State.$epoch == $r.$epoch and not @md.X4AuthorityShipRegistry.State.$faulted and @$ship.isoperational and $ship.isclass.ship and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == $r.$index and $ship.owner == faction.player and not $ship.pilot.exists and not $ship.assignedpilot.exists and @$ship.sector.isclass.sector and @$ship.parent.isclass.zone">
+     <set_object_velocity object="$ship" constantvel="false"><linear x="0" y="0" z="0"/></set_object_velocity>
+     <set_value name="$pos" exact="$ship.relativeposition.{$ship.sector}"/>
+     <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Halted|%s|%s,%s,%s'.[$r.$request_id,$ship.parent,$pos.x / 1m,$pos.y / 1m,$pos.z / 1m]"/>
+    </do_if>
+    <do_else>
+     <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Refused|halt_guard'.[@$r.$request_id]"/>
+    </do_else>
+   </actions>
+  </cue>
  </cues>
 </mdscript>

@@ -1,0 +1,353 @@
+-- Dev-only Windows fixture for the stock sector-warp zone-crossing experiment.
+-- One isolated remote ship; no playback, receiver or raw cross-zone position writer.
+-- 1. Zones by lookup only: A is the ship's zone, B the first other zone along the
+--    retained heading (GetZoneAt), with the boundary bisected to 2 cm.
+-- 2. A dev MD action launches the ship at the retained velocity inside A.
+-- 3. A stock MD sector warp moves it just past the boundary. MD computes the target
+--    from the ship's position at warp time and refuses when the actual displacement
+--    would exceed cap_m, when the ship is no longer in A, or when it is already past.
+-- 4. Two later updates read MD and FFI independently; both must report B at the same
+--    position (within cap_m) before one destination SET goes through the production
+--    velocity module. The proposed, acknowledged and pre-STOP vectors are kept, and the
+--    production STOP ends the run. Every failure after the launch ends with a dev halt.
+local M = {}
+
+local function dot(a, b) return a.x * b.x + a.y * b.y + a.z * b.z end
+local function sub(a, b) return {x = a.x - b.x, y = a.y - b.y, z = a.z - b.z} end
+local function along(p, d, s) return {x = p.x + d.x * s, y = p.y + d.y * s, z = p.z + d.z * s} end
+local function norm(a) return math.sqrt(dot(a, a)) end
+local function v3(v, fmt)
+    fmt = fmt or '%.3f'
+    return v and (fmt .. ',' .. fmt .. ',' .. fmt):format(v.x, v.y, v.z) or 'none'
+end
+local function parse_vec(s)
+    local x, y, z = (s or ''):match('^([^,]+),([^,]+),([^,]+)$')
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    if x and y and z then return {x = x, y = y, z = z} end
+end
+local function to_sector(lv, right, up, fwd)
+    if not (lv and right and up and fwd) then return nil end
+    return {
+        x = lv.x * right.x + lv.y * up.x + lv.z * fwd.x,
+        y = lv.x * right.y + lv.y * up.y + lv.z * fwd.y,
+        z = lv.x * right.z + lv.y * up.z + lv.z * fwd.z,
+    }
+end
+
+function M.new(d)
+    local cap = d.cap_m or 5.0
+    local margin = d.margin_m or 0.25
+    local scan_m = d.scan_m or 4000
+    local hold_s = d.hold_s or 0.3
+    local min_approach = d.min_approach_m or 40
+    local v = d.velocity_vec
+    local speed = norm(v)
+    local dir = {x = v.x / speed, y = v.y / speed, z = v.z / speed}
+    local fx = {stage = 'scan'}
+    local out = {outcome = 'running', proposed = v3(v), speed_mps = ('%.3f'):format(speed)}
+    local rid_n, pending, basis = 0, {}, nil
+    local p0, zone_a, zone_b, at, bt, s_b
+    local stage_started, halted, stop_requested = d.clock(), false, false
+    local confirm, set_row, stop_row, hold_start
+
+    local function log(kind, kv) d.log('warp_' .. kind, kv or {}) end
+    local function goto_stage(name)
+        fx.stage, stage_started = name, d.clock()
+        log('stage', {stage = name})
+    end
+    local function request(control, args, purpose)
+        rid_n = rid_n + 1
+        args.request_id = 'wx-' .. rid_n
+        args.index = d.index
+        pending[args.request_id] = {purpose = purpose, control = control, pose = args._pose, zone = args._zone}
+        args._pose, args._zone = nil, nil
+        d.md(control, args)
+        return args.request_id
+    end
+    local function live_anchor()
+        local p = d.read_pose()
+        local zt = d.zone_text(d.read_zone())
+        if not (p and zt) then return false, 'anchor_unavailable' end
+        return {x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll,
+                zone = zt, actor = d.binding.actor, sector_macro = d.binding.sector_macro}
+    end
+
+    local function fail(check, kv)
+        if out.first_failed then return end
+        out.outcome, out.first_failed = 'failed', check
+        kv = kv or {}
+        kv.check = check
+        for k, val in pairs(kv) do out['failed_' .. k] = tostring(val) end
+        log('failed', kv)
+        if fx.stage ~= 'scan' and fx.stage ~= 'launch_pending' or fx.launch_sent then
+            if set_row and not stop_requested then
+                stop_requested = true
+                pcall(d.velocity.stop, d.velocity, live_anchor, 'fixture_failed')
+            end
+            if not halted then
+                halted = true
+                request('Halt', {}, 'halt')
+            end
+        end
+        goto_stage(halted and 'halting' or 'done')
+    end
+
+    local function scan()
+        p0 = d.read_pose()
+        zone_a = d.read_zone()
+        at = zone_a and d.zone_text(zone_a)
+        if not (p0 and at) then return fail('start_pose_or_zone') end
+        local looked = d.zone_at(p0)
+        if looked ~= zone_a then return fail('start_zone_lookup', {lookup = tostring(d.zone_text(looked))}) end
+        local hi
+        for s = 1, scan_m do
+            if d.zone_at(along(p0, dir, s)) ~= zone_a then hi = s; break end
+        end
+        if not hi then return fail('no_boundary_within_scan', {scan_m = scan_m}) end
+        local lo = hi - 1
+        while hi - lo > 0.02 do
+            local mid = (lo + hi) / 2
+            if d.zone_at(along(p0, dir, mid)) == zone_a then lo = mid else hi = mid end
+        end
+        s_b = hi
+        zone_b = d.zone_at(along(p0, dir, s_b))
+        bt = zone_b and zone_b ~= 0 and d.zone_text(zone_b)
+        if not bt then return fail('no_zone_beyond_boundary', {boundary_s = ('%.3f'):format(s_b)}) end
+        local hold_m = speed * (hold_s + 0.5) + 50
+        for s = s_b + margin, s_b + hold_m, 5 do
+            if d.zone_at(along(p0, dir, s)) ~= zone_b then
+                return fail('zone_b_too_short', {at_s = ('%.1f'):format(s)})
+            end
+        end
+        if s_b < min_approach then return fail('boundary_too_close', {boundary_s = ('%.3f'):format(s_b)}) end
+        out.zone_a, out.zone_b, out.boundary_s = at, bt, ('%.3f'):format(s_b)
+        out.start_pos, out.boundary_pos = v3(p0), v3(along(p0, dir, s_b))
+        log('zones', {zone_a = at, zone_b = bt, boundary_s = out.boundary_s, start = out.start_pos,
+                      boundary = out.boundary_pos, heading = v3(dir, '%.6f')})
+        fx.launch_sent = true
+        request('Launch', {vx = v.x, vy = v.y, vz = v.z}, 'launch')
+        goto_stage('launching')
+    end
+
+    local function approach()
+        local p = d.read_pose()
+        if not p then return fail('approach_read') end
+        local s = dot(sub(p, p0), dir)
+        if d.read_zone() ~= zone_a then return fail('missed_warp_window', {s = ('%.3f'):format(s), by = 'ffi_zone'}) end
+        if s >= s_b then return fail('missed_warp_window', {s = ('%.3f'):format(s), by = 'ffi'}) end
+        if d.clock() - stage_started > s_b / speed + 5 then return fail('approach_timeout') end
+        -- From a few frames out, ask MD every frame; MD itself enforces the cap at warp time.
+        if s >= s_b - cap - 4 * speed * 0.02 then
+            request('Warp', {p0x = p0.x, p0y = p0.y, p0z = p0.z, dx = dir.x, dy = dir.y, dz = dir.z,
+                             sb = s_b, margin = margin, cap = cap, zone_a = at}, 'warp')
+        end
+    end
+
+    local function confirm_update()
+        local n = #confirm + 1
+        if n > 2 then return end
+        if confirm[n - 1] and not confirm[n - 1].done then return end
+        if confirm.last_frame_clock == d.clock() then return end
+        confirm.last_frame_clock = d.clock()
+        local p = d.read_pose()
+        local z = d.zone_text(d.read_zone())
+        confirm[n] = {ffi = p, ffi_zone = z}
+        request('Readback', {_pose = p, _zone = z}, 'confirm' .. n)
+    end
+
+    local function on_confirm(n, f)
+        local c = confirm[n]
+        local md_pos, md_zone = parse_vec(f[10]), f[6]
+        basis = {parse_vec(f[12]), parse_vec(f[13]), parse_vec(f[14])}
+        local md_vel = to_sector(parse_vec(f[11]), basis[1], basis[2], basis[3])
+        c.done = true
+        -- Read FFI again in the reply handler, the same update in which MD answered.
+        local ffi_now = d.read_pose()
+        local ffi_now_zone = d.zone_text(d.read_zone())
+        local dist = (md_pos and ffi_now) and norm(sub(md_pos, ffi_now)) or nil
+        local dist_req = (md_pos and c.ffi) and norm(sub(md_pos, c.ffi)) or nil
+        out['confirm' .. n .. '_ffi_reply_zone'] = tostring(ffi_now_zone)
+        out['confirm' .. n .. '_ffi_reply_pos'] = v3(ffi_now)
+        out['confirm' .. n .. '_md_ffi_request_m'] = dist_req and ('%.4f'):format(dist_req) or 'none'
+        out['confirm' .. n .. '_md_zone'] = tostring(md_zone)
+        out['confirm' .. n .. '_ffi_zone'] = tostring(c.ffi_zone)
+        out['confirm' .. n .. '_md_pos'] = v3(md_pos)
+        out['confirm' .. n .. '_ffi_pos'] = v3(c.ffi)
+        out['confirm' .. n .. '_md_ffi_m'] = dist and ('%.4f'):format(dist) or 'none'
+        out['confirm' .. n .. '_md_speed'] = md_vel and ('%.3f'):format(norm(md_vel)) or 'none'
+        log('confirm', {n = n, md_zone = md_zone, ffi_zone = c.ffi_zone, ffi_reply_zone = ffi_now_zone,
+                        md_pos = v3(md_pos), ffi_request_pos = v3(c.ffi), ffi_reply_pos = v3(ffi_now),
+                        md_ffi_m = out['confirm' .. n .. '_md_ffi_m'],
+                        md_ffi_request_m = out['confirm' .. n .. '_md_ffi_request_m'], md_vel = v3(md_vel)})
+        if md_zone ~= bt or c.ffi_zone ~= bt or ffi_now_zone ~= bt or not dist or dist > cap then
+            return fail('confirm_update', {n = n, md_zone = md_zone, ffi_zone = c.ffi_zone,
+                                           md_ffi_m = out['confirm' .. n .. '_md_ffi_m']})
+        end
+        if n == 2 then
+            local ok, res = d.velocity:apply(d.binding, {x = v.x, y = v.y, z = v.z}, live_anchor, bt)
+            out.set_outcome = tostring(res)
+            log('destination_set', {proposed = v3(v), ok = ok, outcome = res, zone = bt})
+            if ok ~= true or res ~= 'dispatched' then
+                return fail('destination_set_not_dispatched', {outcome = res})
+            end
+            goto_stage('set_wait')
+        end
+    end
+
+    local function on_md(f)
+        local rid = f and f[1]
+        local p = rid and pending[rid]
+        if not p then return false end
+        pending[rid] = nil
+        local status = f[2]
+        if p.purpose == 'halt' then
+            out.halt_zone, out.halt_pos = tostring(f[3]), tostring(f[4])
+            log('halted', {zone = f[3], pos = f[4]})
+            goto_stage('done')
+            return true
+        end
+        if out.first_failed then return true end
+        if p.purpose == 'launch' then
+            if status ~= 'Launched' then return true, fail('launch_refused', {why = f[3]}) end
+            out.launch_zone, out.launch_pos = tostring(f[3]), tostring(f[4])
+            goto_stage('approach')
+        elseif p.purpose == 'warp' and fx.stage == 'approach' then
+            if status == 'Refused' then
+                if f[3] == 'too_far' then return true end
+                return true, fail('missed_warp_window', {by = 'md', why = f[3], zone = f[4], value = f[5]})
+            end
+            out.warp_zone_before, out.warp_zone_after = tostring(f[3]), tostring(f[4])
+            out.warp_pos_before, out.warp_pos_after = tostring(f[5]), tostring(f[6])
+            out.warp_vel_before_local, out.warp_vel_after_local = tostring(f[7]), tostring(f[8])
+            out.warp_lead, out.warp_game_time = tostring(f[9]), tostring(f[10])
+            out.warp_forward_before, out.warp_forward_after = tostring(f[11]), tostring(f[12])
+            log('warped', {zone_before = f[3], zone_after = f[4], before = f[5], after = f[6],
+                           vel_before = f[7], vel_after = f[8], lead = f[9], game_time = f[10],
+                           forward_before = f[11], forward_after = f[12]})
+            if f[3] ~= at or f[4] ~= bt then
+                return true, fail('warp_zone', {zone_before = f[3], zone_after = f[4], expected = bt})
+            end
+            if not (tonumber(f[9]) and tonumber(f[9]) <= cap) then
+                return true, fail('warp_displacement', {lead = f[9]})
+            end
+            confirm = {}
+            goto_stage('confirm')
+        elseif p.purpose == 'confirm1' or p.purpose == 'confirm2' then
+            if status ~= 'Readback' then return true, fail('confirm_update', {why = f[3]}) end
+            on_confirm(p.purpose == 'confirm1' and 1 or 2, f)
+        elseif p.purpose == 'hold' then
+            if status == 'Readback' then
+                basis = {parse_vec(f[12]), parse_vec(f[13]), parse_vec(f[14])}
+                local mv = to_sector(parse_vec(f[11]), basis[1], basis[2], basis[3])
+                out.hold_md_zone, out.hold_md_pos = tostring(f[6]), tostring(f[10])
+                out.hold_md_vel = v3(mv)
+                out.hold_md_speed = mv and ('%.3f'):format(norm(mv)) or 'none'
+                log('hold', {md_zone = f[6], md_pos = f[10], md_vel = out.hold_md_vel, md_speed = out.hold_md_speed})
+            end
+            stop_requested = true
+            local ok, res = d.velocity:stop(live_anchor, 'fixture_end')
+            log('stop_dispatch', {ok = ok, result = res})
+            if ok ~= true then return true, fail('stop_not_dispatched', {result = res}) end
+            goto_stage('stop_wait')
+        end
+        return true
+    end
+
+    function fx:on_velocity_row(row)
+        log('velocity_row', {op = row.op, ok = row.ok, status = row.status, zone = row.zone, request = row.request,
+                             pos = v3(row.position), local_vel = v3(row.local_velocity),
+                             dispatched = v3(row.dispatched_velocity), before_pos = v3(row.before_position),
+                             before_local_vel = v3(row.before_local_velocity),
+                             speed = row.total_speed_mps and ('%.3f'):format(row.total_speed_mps) or 'none',
+                             why = row.fail_reason, md_why = row.md_why})
+        if row.op == 'set' then
+            if row.ok then
+                set_row = row
+                out.acked = v3(row.dispatched_velocity)
+                out.acked_local_after = v3(row.local_velocity)
+                out.acked_zone = tostring(row.zone)
+            elseif not out.first_failed then
+                set_row = set_row or row
+                fail('destination_set_refused', {why = row.fail_reason, md_why = row.md_why})
+            end
+        elseif row.op == 'stop' and (row.ok or row.status == 'stopped') then
+            -- No anchor position is written here, so the module may refuse the receipt for
+            -- anchor drift (one frame of motion before MD acts). MD has still stopped the ship.
+            stop_row = row
+            out.stop_verdict = row.ok and 'accepted' or tostring(row.fail_reason)
+            out.anchor_drift_m = row.anchor_drift_m and ('%.4f'):format(row.anchor_drift_m) or 'none'
+            out.snapback_m = row.snapback_m and ('%.4f'):format(row.snapback_m) or 'none'
+            out.pre_stop_local = v3(row.before_local_velocity)
+            local bv = row.before_local_velocity
+            out.pre_stop_speed = bv and ('%.3f'):format(norm(bv)) or 'none'
+            out.pre_stop_pos = v3(row.before_position)
+            out.stop_pos, out.stop_zone = v3(row.position), tostring(row.zone)
+            out.stop_speed = row.total_speed_mps and ('%.3f'):format(row.total_speed_mps) or 'none'
+            if fx.stage == 'stop_wait' and not out.first_failed then
+                out.outcome = 'endpoint'
+                log('endpoint', {pos = out.stop_pos, zone = out.stop_zone, pre_stop_local = out.pre_stop_local,
+                                 pre_stop_speed = out.pre_stop_speed, stop_speed = out.stop_speed,
+                                 verdict = out.stop_verdict, anchor_drift_m = out.anchor_drift_m})
+                goto_stage('done')
+            end
+        end
+    end
+
+    function fx:on_md(f) return on_md(f) end
+
+    function fx:tick()
+        local st = fx.stage
+        if d.velocity.tick then pcall(d.velocity.tick, d.velocity) end
+        if st == 'scan' then
+            scan()
+        elseif st == 'launching' then
+            if d.clock() - stage_started > 5 then fail('launch_timeout') end
+        elseif st == 'approach' then
+            approach()
+        elseif st == 'confirm' then
+            if d.clock() - stage_started > 5 then return fail('confirm_timeout') end
+            confirm_update()
+        elseif st == 'set_wait' then
+            if set_row then
+                local acked = d.velocity:acknowledged_velocity(d.binding, bt)
+                out.acked_record = acked and v3(acked) or 'none'
+                hold_start = d.read_pose()
+                goto_stage('hold')
+            elseif d.clock() - stage_started > 3 then
+                fail('destination_set_unacknowledged')
+            end
+        elseif st == 'hold' then
+            local zt = d.zone_text(d.read_zone())
+            if zt ~= bt then return fail('left_zone_b_during_hold', {zone = zt}) end
+            if d.clock() - stage_started >= hold_s and not fx.hold_requested then
+                fx.hold_requested = true
+                local p = d.read_pose()
+                if p and hold_start then
+                    out.hold_ffi_mps = ('%.3f'):format(norm(sub(p, hold_start)) / math.max(1e-6, d.clock() - stage_started))
+                end
+                request('Readback', {}, 'hold')
+            end
+        elseif st == 'stop_wait' then
+            if d.clock() - stage_started > 3 then fail('stop_unacknowledged') end
+        elseif st == 'halting' then
+            if d.clock() - stage_started > 5 then
+                out.halt_zone = 'timeout'
+                goto_stage('done')
+            end
+        end
+    end
+
+    function fx:done() return fx.stage == 'done' end
+
+    function fx:summary()
+        local copy = {}
+        for k, val in pairs(out) do copy[k] = tostring(val):gsub('%s', '_') end
+        copy.stage = fx.stage
+        return copy
+    end
+
+    return fx
+end
+
+X4LAN_WARP_CROSSING_FIXTURE = M
+return M

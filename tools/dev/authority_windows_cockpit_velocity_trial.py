@@ -66,6 +66,8 @@ from authority_recorded_cockpit_flight import (  # noqa: E402
 
 EXTENSION_ID = 'x4_neon_cockpit_vel'
 LOGFILE = 'neon-cockpit-vel.log'
+# Run-6 MD-acknowledged native velocity at the last logged zone-A readback (7.27 s).
+WARP_VELOCITY = '268.71933923344449,0,188.17033954295505'
 SAVE_SLOT = 'save_009'
 _SHARED_LOCKFILE = Path(r'C:\Users\Observer\Documents\Gemini Projects\.x4-native-test.lock')
 # Agents on one machine share this lock. X4_NATIVE_TEST_LOCK names it explicitly;
@@ -302,7 +304,8 @@ def capture_window_png(hwnd, dest_path):
 
 
 def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch, udp_port,
-                      udp_lease, udp_generation, network_dll_bytes, width, height, recorded_flight=False, radar_only=False):
+                      udp_lease, udp_generation, network_dll_bytes, width, height, recorded_flight=False, radar_only=False,
+                      warp_crossing=False):
     """Compose the disposable extension directly from production client_seat_overlay sources."""
     target = Path(extensions_dir) / EXTENSION_ID
     if target.exists():
@@ -335,6 +338,7 @@ def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch,
         ('company_cockpit_observer.lua', prod_ui['company_cockpit_observer.lua']),
         ('company_cockpit_playback.lua', prod_ui['company_cockpit_playback.lua']),
         ('company_observer_stream.lua', prod_ui['company_observer_stream.lua']),
+        ('authority_windows_warp_crossing.lua', 'tools/dev/authority_windows_warp_crossing.lua'),
         ('authority_windows_cockpit_velocity_x4.lua', 'tools/dev/authority_windows_cockpit_velocity_x4.lua'),
     ]
     for dst_name, rel_src in ui_order:
@@ -361,6 +365,8 @@ def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch,
         '  trial_5000 = false,\n'
         f'  recorded_flight = {str(recorded_flight).lower()},\n'
         f'  radar_only = {str(radar_only).lower()},\n'
+        f'  warp_crossing = {str(warp_crossing).lower()},\n'
+        f'  warp_velocity = "{WARP_VELOCITY}",\n'
         '}\n'
     )
     (target / 'ui' / 'config.lua').write_text(cfg_text, encoding='ascii')
@@ -632,6 +638,26 @@ def run_recorded_flight(recorded, bridge, pump, service, source, client, receive
     }
 
 
+def run_warp_crossing(bridge, ready, save_sha):
+    """Stock sector-warp crossing fixture: one isolated ship, no playback or receiver."""
+    summary = bridge.request('warp_crossing', timeout=120.0)
+    bridge.request('finish', timeout=10.0)
+    events = []
+    for line in bridge.log_path.read_text(encoding='utf-8', errors='replace').splitlines():
+        if 'AUTH_COCKPIT_VEL kind=warp_' in line:
+            events.append(line.split('AUTH_COCKPIT_VEL ', 1)[1])
+    return {
+        'mode': 'warp_crossing',
+        'ready': ready,
+        'disposable_save': {'sha256': save_sha},
+        'warp_velocity': WARP_VELOCITY,
+        'summary': summary,
+        'events': events,
+        'first_failed': summary.get('first_failed'),
+        'passed': summary.get('outcome') == 'endpoint',
+    }
+
+
 def run_trial(view, profile_dir, out, args, network_dll_bytes, *, recorded=None):
     from authority.company_motion_client import CompanyMotionClient
     from authority.company_motion_reconnect import ReconnectingCompanyMotionClient
@@ -673,6 +699,7 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes, *, recorded=None)
             height=args.height,
             recorded_flight=recorded is not None,
             radar_only=args.radar_only,
+            warp_crossing=args.warp_crossing,
         )
         if args.stock_steam_build is not None:
             verify_fixture_exe(view, args.stock_steam_build)
@@ -697,6 +724,9 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes, *, recorded=None)
             raise RuntimeError('private world copy changed before replay')
         if save_path.is_file():
             shutil.copyfile(save_path, out / f'{SAVE_SLOT}.xml.gz')
+
+        if args.warp_crossing:
+            return run_warp_crossing(bridge, ready, save_sha)
 
         sector = ready['remote_sector']
         r0 = parse_vec(ready['remote_xyz'])
@@ -1152,12 +1182,17 @@ def main(argv=None):
     parser.add_argument('--radar-only', action='store_true',
                         help='with --recorded-flight: accept the automatic radar choice of the exact active '
                              'pilot instead of the targeted HUD; targeted HUD speed stays untested')
+    parser.add_argument('--warp-crossing', action='store_true',
+                        help='with --recorded-flight: run the stock sector-warp crossing fixture on the copied '
+                             'world (one isolated ship, no playback or receiver) instead of the flight')
     args = parser.parse_args(argv)
 
     if bool(args.recorded_flight) != bool(args.snapshot):
         parser.error('--recorded-flight and --snapshot are required together')
     if args.radar_only and not args.recorded_flight:
         parser.error('--radar-only needs --recorded-flight')
+    if args.warp_crossing and not args.recorded_flight:
+        parser.error('--warp-crossing needs --recorded-flight (for the copied world)')
     recorded_payload = args.recorded_flight.read_bytes() if args.recorded_flight else None
     recorded = load_recorded_flight(recorded_payload) if recorded_payload is not None else None
     if args.snapshot:

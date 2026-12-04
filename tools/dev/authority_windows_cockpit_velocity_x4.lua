@@ -31,6 +31,7 @@ declare('UniverseID GetContextByClass(UniverseID, const char*, bool);')
 declare('double GetCurrentGameTime(void);')
 declare('UIPosRot GetObjectPositionInSector(UniverseID);')
 declare('UniverseID GetZoneAt(UniverseID, UIPosRot*);')
+declare('bool IsComponentClass(UniverseID, const char*);')
 declare('void SetSofttarget(UniverseID componentid, const char* const connectionname);')
 declare('SofttargetDetails2 GetSofttarget2(void);')
 declare('ComponentDetails GetComponentDetails(const UniverseID componentid, const char* const connectionname);')
@@ -78,6 +79,7 @@ local pending_probe_rb = nil
 local req_counter = 0
 local failed = false
 local done = false
+local warp_fx = nil  -- dev stock sector-warp crossing fixture (cfg.warp_crossing)
 
 local function read_hud(actor_u64)
     local st = C.GetSofttarget2()
@@ -165,6 +167,10 @@ local function on_probe_result(_, raw)
     if type(raw) ~= 'string' then return end
     local f = {}
     for item in (raw .. '|'):gmatch('([^|]*)|') do f[#f + 1] = item end
+    if warp_fx and type(f[1]) == 'string' and f[1]:sub(1, 3) == 'wx-' then
+        warp_fx:on_md(f)
+        return
+    end
     if setup_req_id and f[1] == setup_req_id then
         setup_req_id = nil
         if f[2] ~= 'Ready' then
@@ -317,6 +323,53 @@ local function begin_cmd(cmd)
             finish_cmd(cmd, payload)
         end)
         return
+    elseif cmd.op == 'warp_crossing' then
+        if not cfg.warp_crossing then
+            finish_cmd(cmd, {status = 'refused', detail = 'warp_crossing_not_configured'})
+            return
+        end
+        local sector = C.GetContextByClass(remote_u64, 'sector', false)
+        local function zone_id(id)
+            if id == nil or id == 0 or not C.IsValidComponent(id) or not C.IsComponentClass(id, 'zone') then return 0 end
+            if C.GetContextByClass(id, 'sector', false) ~= sector then return 0 end
+            return tonumber(id)
+        end
+        local vx, vy, vz = parse_vec(cfg.warp_velocity)
+        local velocity = assert(X4LAN_COMPANY_COCKPIT_VELOCITY.new_x4({
+            slot = 'cockpit', pinned = {epoch = cfg.epoch, issued_count = 2, nonce = cfg.nonce}, own_index = 1,
+            clock = udp.monotonic,
+            on_event = function(row) if warp_fx then warp_fx:on_velocity_row(row) end end,
+        }))
+        warp_fx = assert(X4LAN_WARP_CROSSING_FIXTURE.new({
+            clock = udp.monotonic,
+            read_pose = function()
+                local p = C.GetObjectPositionInSector(remote_u64)
+                return {x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll}
+            end,
+            read_zone = function()
+                local z = zone_id(C.GetContextByClass(remote_u64, 'zone', false))
+                return z ~= 0 and z or nil
+            end,
+            zone_at = function(p)
+                local offset = ffi.new('UIPosRot[1]')
+                offset[0].x, offset[0].y, offset[0].z = p.x, p.y, p.z
+                return zone_id(C.GetZoneAt(sector, offset))
+            end,
+            zone_text = function(z) return z and z ~= 0 and ('0x%x'):format(z) or nil end,
+            md = function(control, args)
+                args.epoch = cfg.epoch
+                return AddUITriggeredEvent('X4AuthorityCockpitVelProbe', control, args) ~= false
+            end,
+            velocity = velocity,
+            binding = {epoch = cfg.epoch, index = 2, actor = world.remote_actor, sector_macro = world.sector_macro,
+                       code = world.remote_code, generation = string.rep('2', 32)},
+            log = log,
+            velocity_vec = {x = vx, y = vy, z = vz},
+            index = 2,
+            hold_s = 0.3,
+        }))
+        log('warp_begin', {velocity = cfg.warp_velocity, sector = tostring(sector), remote = world.remote_actor})
+        return
     elseif cmd.op == 'finish' then
         if stream then pcall(stream.close, stream); stream = nil end
         done = true
@@ -329,6 +382,15 @@ end
 
 local function step_cmd()
     if not active_cmd then return end
+    if active_cmd.op == 'warp_crossing' then
+        warp_fx:tick()
+        if warp_fx:done() then
+            local payload = warp_fx:summary()
+            payload.status = 'ok'
+            finish_cmd(active_cmd, payload)
+        end
+        return
+    end
     if active_cmd.op == 'lock_hud_and_start' then
         local mode = multi_obs and multi_obs:mode('cockpit')
         local cur = multi_obs and multi_obs.readers.cockpit:current()
