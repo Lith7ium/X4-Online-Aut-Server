@@ -235,8 +235,15 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         ops = [o.split(' ')[0] for o in self.ops('ok')]
         # Stage at rest, one verifying readback, one launch, one warp, two confirmation
         # readbacks, one SET, the hold readback and one STOP.
+        # Two later readbacks after the STOP tell a stale receipt position from a snap-back.
         self.assertEqual(ops, ['stage', 'readback', 'launch', 'warp', 'readback', 'readback', 'vel_set',
-                               'readback', 'vel_stop'], res['ops'])
+                               'readback', 'vel_stop', 'readback', 'readback'], res['ops'])
+        for n in (1, 2):
+            self.assertEqual(s[f'post_stop{n}_md_zone'], '0x195')
+            self.assertLessEqual(float(s[f'post_stop{n}_md_ffi_m']), 0.01)
+            self.assertEqual(float(s[f'post_stop{n}_md_speed']), 0.0)
+            self.assertAlmostEqual(float(s[f'post_stop{n}_from_receipt_m']), 0.0, delta=0.01)
+        self.assertGreaterEqual(float(s['post_stop2_after_s']), 0.5)
         # The launch waits until game time has advanced (run 1 launched at 0.00 and never moved).
         self.assertGreaterEqual(float(self.ops('ok')[2].split('gt=')[1]), 2.0)
         self.assertLessEqual(float(self.ops('ok')[3].split('lead=')[1].split(' ')[0]), 5.0)
@@ -349,7 +356,8 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertEqual(s['a2_confirm1_md_zone'], '0x195')
         ops = [o.split(' ')[0] for o in self.ops('retry_slow')]
         self.assertEqual(ops, ['stage', 'readback', 'launch', 'halt', 'stage', 'readback', 'launch', 'warp',
-                               'readback', 'readback', 'vel_set', 'readback', 'vel_stop'], res['ops'])
+                               'readback', 'readback', 'vel_set', 'readback', 'vel_stop', 'readback', 'readback'],
+                         res['ops'])
         self.assertIn('attempt=2', res['logs'])
         self.assertEqual(res['speed'], 0)
 

@@ -402,6 +402,27 @@ function M.new(d)
         elseif p.purpose == 'confirm1' or p.purpose == 'confirm2' then
             if status ~= 'Readback' then return true, fail('confirm_update', {why = f[3]}) end
             on_confirm(p.purpose == 'confirm1' and 1 or 2, f)
+        elseif p.purpose == 'post_stop1' or p.purpose == 'post_stop2' then
+            local k = p.purpose
+            if status == 'Readback' then
+                local md_p, md_v = parse_vec(f[10]), parse_vec(f[11])
+                local ffi = d.read_pose()
+                local rcpt, pre = stop_row and stop_row.position, stop_row and stop_row.before_position
+                local function m(a, b) return (a and b) and ('%.4f'):format(norm(sub(a, b))) or 'none' end
+                out[k .. '_md_zone'], out[k .. '_md_pos'], out[k .. '_ffi_pos'] = tostring(f[6]), v3(md_p), v3(ffi)
+                out[k .. '_md_ffi_m'] = m(md_p, ffi)
+                out[k .. '_md_speed'] = md_v and ('%.3f'):format(norm(md_v)) or 'none'
+                out[k .. '_from_receipt_m'], out[k .. '_from_pre_stop_m'] = m(md_p, rcpt), m(md_p, pre)
+                out[k .. '_after_s'] = ('%.3f'):format(d.clock() - (fx.post_stop_clock or d.clock()))
+                log(k, {md_zone = f[6], md_pos = out[k .. '_md_pos'], ffi_pos = out[k .. '_ffi_pos'],
+                        md_ffi_m = out[k .. '_md_ffi_m'], md_speed = out[k .. '_md_speed'],
+                        from_receipt_m = out[k .. '_from_receipt_m'], from_pre_stop_m = out[k .. '_from_pre_stop_m'],
+                        after_s = out[k .. '_after_s']})
+            else
+                out[k .. '_md_zone'] = 'refused:' .. tostring(f[3])
+            end
+            fx[k .. '_done'] = true
+            if k == 'post_stop2' then goto_stage('done') end
         elseif p.purpose == 'hold' then
             if status == 'Readback' then
                 basis = {parse_vec(f[12]), parse_vec(f[13]), parse_vec(f[14])}
@@ -455,7 +476,10 @@ function M.new(d)
                 log('endpoint', {pos = out.stop_pos, zone = out.stop_zone, pre_stop_local = out.pre_stop_local,
                                  pre_stop_speed = out.pre_stop_speed, stop_speed = out.stop_speed,
                                  verdict = out.stop_verdict, anchor_drift_m = out.anchor_drift_m})
-                goto_stage('done')
+                -- Run 6: the STOP receipt read the warp target 104 m back. Two later readbacks
+                -- tell a stale same-cue read from a real snap-back.
+                fx.post_stop_frame = frame()
+                goto_stage('post_stop')
             end
         end
     end
@@ -504,6 +528,18 @@ function M.new(d)
                     out.hold_ffi_mps = ('%.3f'):format(norm(sub(p, hold_start)) / math.max(1e-6, d.clock() - stage_started))
                 end
                 request('Readback', {}, 'hold')
+            end
+        elseif st == 'post_stop' then
+            if d.clock() - stage_started > 3 then
+                out.post_stop_timeout = 'true'
+                return goto_stage('done')
+            end
+            if not fx.post_stop1_sent and frame() > fx.post_stop_frame then
+                fx.post_stop1_sent, fx.post_stop_clock = true, d.clock()
+                request('Readback', {}, 'post_stop1')
+            elseif fx.post_stop1_done and not fx.post_stop2_sent and d.clock() - fx.post_stop_clock >= 0.5 then
+                fx.post_stop2_sent = true
+                request('Readback', {}, 'post_stop2')
             end
         elseif st == 'stop_wait' then
             if d.clock() - stage_started > 3 then fail('stop_unacknowledged') end
