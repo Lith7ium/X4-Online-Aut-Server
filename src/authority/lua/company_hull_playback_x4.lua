@@ -210,6 +210,11 @@ function M.new(options, engine)
             if not velocity then release_claim() end
         end
 
+            local function cobalt_refuse(reason, extra)
+                if DebugError then DebugError(('[X4LAN] COBALT_DIAG hull event=%s pending=%s confirmed=%s extra=%s'):format(
+                    tostring(reason), tostring(pending_zone), tostring(confirmed_zone), tostring(extra))) end
+                return false
+            end
         local function eligible()
             if closed then return false end
             if not owns_exclusive_binding() then
@@ -223,6 +228,9 @@ function M.new(options, engine)
                     or (target.zone ~= confirmed_zone and target.zone ~= pending_zone)
                     or ((pending_zone or fallback_stop) and not is_pilot()) then
                 mark_closed()
+                cobalt_refuse('eligible_closed', ('checked=%s cockpit_zone=%s target_zone=%s pilot=%s fallback=%s'):format(
+                    tostring(checked), tostring(checked and cockpit and cockpit.zone), tostring(checked and target and target.zone),
+                    tostring(is_pilot()), tostring(fallback_stop)))
                 return false
             end
             if has_verified_motion and is_pilot() then
@@ -248,6 +256,7 @@ function M.new(options, engine)
             -- The setter can return while the ship is still in its original zone.
             -- A later position is evidence only when read from the expected zone.
             if pending_zone and (before.zone ~= pending_zone or after.zone ~= pending_zone) then
+                cobalt_refuse('closed_read_zone_mismatch', tostring(before.zone) .. '/' .. tostring(after.zone))
                 mark_closed()
                 return nil
             end
@@ -270,8 +279,9 @@ function M.new(options, engine)
         function session:confirm_motion()
             if pending_zone then
                 local target = eligible()
-                if not target or target.zone ~= pending_zone then return false end
+                if not target or target.zone ~= pending_zone then cobalt_refuse('confirm_zone_mismatch', tostring(target and target.zone)); return false end
                 confirmed_zone, pending_zone = pending_zone, nil
+                cobalt_refuse('crossing_confirmed', tostring(target.zone))
             end
             has_verified_motion = true
             return true
@@ -347,6 +357,7 @@ function M.new(options, engine)
             if velocity and velocity.cleanup_uncertain then
                 local v_unc, v_reason = velocity:cleanup_uncertain()
                 if v_unc then
+                    cobalt_refuse('refused_cleanup_uncertain_before_dispatch', tostring(v_reason))
                     session_cleanup_uncertain = true
                     session_cleanup_reason = session_cleanup_reason or v_reason
                     fence_actor(session_cleanup_reason)
@@ -364,7 +375,7 @@ function M.new(options, engine)
         function session:write(target, before, recheck, attitude, continuous, linear_velocity, startup_step, correction_cap)
             -- An older crossing can remain unresolved after a position deviation.
             -- Refusing a new setter cannot certify that crossing.
-            if pending_zone then return false end
+            if pending_zone then return cobalt_refuse('refused_pending_zone_before_dispatch') end
             if velocity and velocity.tick then pcall(velocity.tick, velocity) end
             if velocity and velocity.cleanup_uncertain then
                 local v_unc, v_reason = velocity:cleanup_uncertain()
@@ -409,16 +420,16 @@ function M.new(options, engine)
                 rotation = X4LAN_MOTION_BUFFER.copy_attitude(attitude)
                 if not rotation then return false, nil, 'not_dispatched' end
             end
-            if crossing then pending_zone = destination_zone end
+            if crossing then pending_zone = destination_zone; cobalt_refuse('crossing_started', tostring(destination_zone)) end
             local ok, dispatched = pcall(engine.write, original_target.actor, original_target.sector, {
                 x = target.x, y = target.y, z = target.z,
                 yaw = rotation.yaw, pitch = rotation.pitch, roll = rotation.roll,
             })
             if not ok or dispatched ~= true then
-                mark_closed()  -- The native call may have had a partial effect.
+                mark_closed(); cobalt_refuse('refused_engine_write_dispatch_attempted', tostring(dispatched))  -- The native call may have had a partial effect.
                 return false
             end
-            if not self:guard() then
+            if not self:guard() then cobalt_refuse('refused_post_write_guard_after_dispatch')
                 if velocity then
                     local ok_s, stopped, s_reason = pcall(velocity.stop, velocity, anchor_live_pose, 'post_write_guard')
                     if not ok_s or stopped ~= true then
@@ -444,7 +455,7 @@ function M.new(options, engine)
                 end
                 local vok, applied, vel_reason = pcall(
                     velocity.apply, velocity, binding, linear_velocity, anchor_live_pose, expected_zone)
-                if not vok or applied ~= true then
+                if not vok or applied ~= true then cobalt_refuse('refused_velocity_apply_after_dispatch', tostring(applied) .. '/' .. tostring(vel_reason))
                     if not (velocity.cleanup_uncertain and velocity:cleanup_uncertain()) then
                         pcall(velocity.stop, velocity, anchor_live_pose, 'apply_failed')
                     end

@@ -245,6 +245,7 @@ function M.new(options)
     previous_write, uncertain = nil, false
    end
    stage = 'write_state'
+   if not (written == true and state == 'active') and DebugError then DebugError(('[X4LAN] COBALT_DIAG playback event=write_state_failed written=%s dispatch=%s state=%s'):format(tostring(written), tostring(dispatch), tostring(state))) end
    assert(written == true and state == 'active')
    check()
   end)
