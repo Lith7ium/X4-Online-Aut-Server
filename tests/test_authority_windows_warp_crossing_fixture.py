@@ -80,8 +80,9 @@ local function v3(v) return ('%.6f,%.6f,%.6f'):format(v.x, v.y, v.z) end
 local function reply_fixture(control, r)
     local f
     if control == 'Launch' then
-        w.v = {x = r.vx, y = r.vy, z = r.vz}
-        op('launch')
+        -- 'no_motion': MD acknowledges the launch but the ship does not move (Windows run 1).
+        if kind ~= 'no_motion' then w.v = {x = r.vx, y = r.vy, z = r.vz} end
+        op(('launch gt=%.2f'):format(w.gt))
         f = {r.request_id, 'Launched', hex(w.zone), v3(w.p)}
     elseif control == 'Halt' then
         w.v = {x = 0, y = 0, z = 0}
@@ -131,6 +132,7 @@ end
 local logs = {}
 w.fx = fixture_mod.new({
     clock = function() return w.now end,
+    game_time = function() return w.gt end,
     read_pose = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = 0.9599, pitch = 0, roll = 0} end,
     read_zone = function()
         if w.ffi_zone_override > 0 then w.ffi_zone_override = w.ffi_zone_override - 1; return A end
@@ -180,7 +182,7 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.r = {}
-        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree'):
+        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion'):
             lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
             lua.globals()._ROOT = str(ROOT).replace('\\', '/')
             res = lua.execute(LUA, kind)
@@ -199,6 +201,8 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         # launch, one warp, two confirmation readbacks, one SET, the hold readback, one STOP.
         self.assertEqual(ops, ['launch', 'warp', 'readback', 'readback', 'vel_set', 'readback', 'vel_stop'], res['ops'])
         self.assertIn('warp lead=', self.ops('ok')[1])
+        # The launch waits until game time has advanced (run 1 launched at 0.00 and never moved).
+        self.assertGreaterEqual(float(self.ops('ok')[0].split('gt=')[1]), 2.0)
         self.assertLessEqual(float(self.ops('ok')[1].split('lead=')[1].split(' ')[0]), 5.0)
         self.assertIn('vel_set zone=0x195', res['ops'])
         self.assertIn('vel_stop zone=0x195', res['ops'])
@@ -248,6 +252,13 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertNotIn('vel_set', res['ops'])
         self.assertEqual(res['ops'].count('halt'), 1)
         self.assertEqual(res['speed'], 0)
+
+    def test_a_launch_without_motion_fails_fast_and_halts(self):
+        res, s = self.r['no_motion'], self.r['no_motion']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'launch_no_motion'), res['logs'])
+        self.assertLess(float(s['failed_elapsed_s']), 1.0)
+        self.assertNotIn('warp lead', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
 
     @unittest.skipUnless(os.environ.get('COBALT_WARP_VERBOSE'), 'set COBALT_WARP_VERBOSE=1 for the dump')
     def test_print(self):

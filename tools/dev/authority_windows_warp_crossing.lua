@@ -40,6 +40,10 @@ function M.new(d)
     local scan_m = d.scan_m or 4000
     local hold_s = d.hold_s or 0.3
     local min_approach = d.min_approach_m or 40
+    -- Windows run 1 launched at game time 0.00, right after the load, and the ship never
+    -- moved. Wait for the game clock to advance, then require motion within motion_check_s.
+    local settle_s = d.settle_s or 2.0
+    local motion_check_s = d.motion_check_s or 0.5
     local v = d.velocity_vec
     local speed = norm(v)
     local dir = {x = v.x / speed, y = v.y / speed, z = v.z / speed}
@@ -49,6 +53,7 @@ function M.new(d)
     local p0, zone_a, zone_b, at, bt, s_b
     local stage_started, halted, stop_requested = d.clock(), false, false
     local confirm, set_row, stop_row, hold_start
+    local settle_from, approach_t0, approach_s0, last_progress_log
 
     local function log(kind, kv) d.log('warp_' .. kind, kv or {}) end
     local function goto_stage(name)
@@ -124,6 +129,14 @@ function M.new(d)
         out.start_pos, out.boundary_pos = v3(p0), v3(along(p0, dir, s_b))
         log('zones', {zone_a = at, zone_b = bt, boundary_s = out.boundary_s, start = out.start_pos,
                       boundary = out.boundary_pos, heading = v3(dir, '%.6f')})
+        settle_from = d.game_time and d.game_time() or nil
+        goto_stage('settle')
+    end
+
+    local function settle()
+        if d.clock() - stage_started > 30 then return fail('settle_timeout') end
+        if settle_from and d.game_time() - settle_from < settle_s then return end
+        out.launch_game_time = d.game_time and ('%.3f'):format(d.game_time()) or 'none'
         fx.launch_sent = true
         request('Launch', {vx = v.x, vy = v.y, vz = v.z}, 'launch')
         goto_stage('launching')
@@ -135,6 +148,19 @@ function M.new(d)
         local s = dot(sub(p, p0), dir)
         if d.read_zone() ~= zone_a then return fail('missed_warp_window', {s = ('%.3f'):format(s), by = 'ffi_zone'}) end
         if s >= s_b then return fail('missed_warp_window', {s = ('%.3f'):format(s), by = 'ffi'}) end
+        local now = d.clock()
+        if not approach_t0 then approach_t0, approach_s0, last_progress_log = now, s, now end
+        local elapsed = now - approach_t0
+        if now - last_progress_log >= 0.25 then
+            last_progress_log = now
+            log('approach', {s = ('%.3f'):format(s), elapsed_s = ('%.3f'):format(elapsed),
+                             game_time = d.game_time and ('%.3f'):format(d.game_time()) or 'none',
+                             ffi_mps = ('%.3f'):format((s - approach_s0) / math.max(1e-6, elapsed))})
+        end
+        if elapsed >= motion_check_s and s - approach_s0 < 0.25 * speed * elapsed then
+            return fail('launch_no_motion', {moved_m = ('%.3f'):format(s - approach_s0),
+                                             elapsed_s = ('%.3f'):format(elapsed)})
+        end
         if d.clock() - stage_started > s_b / speed + 5 then return fail('approach_timeout') end
         -- From a few frames out, ask MD every frame; MD itself enforces the cap at warp time.
         if s >= s_b - cap - 4 * speed * 0.02 then
@@ -300,6 +326,8 @@ function M.new(d)
         if d.velocity.tick then pcall(d.velocity.tick, d.velocity) end
         if st == 'scan' then
             scan()
+        elseif st == 'settle' then
+            settle()
         elseif st == 'launching' then
             if d.clock() - stage_started > 5 then fail('launch_timeout') end
         elseif st == 'approach' then

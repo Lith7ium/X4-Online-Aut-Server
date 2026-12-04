@@ -342,6 +342,7 @@ local function begin_cmd(cmd)
         }))
         warp_fx = assert(X4LAN_WARP_CROSSING_FIXTURE.new({
             clock = udp.monotonic,
+            game_time = function() return C.GetCurrentGameTime() end,
             read_pose = function()
                 local p = C.GetObjectPositionInSector(remote_u64)
                 return {x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll}
