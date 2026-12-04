@@ -117,6 +117,7 @@ function M.new(options)
     local native_velocity = cfg.native_velocity == true
     local last_write_requested_motion = false
     local rendered_velocity, write_acked_velocity, write_game_time = nil, nil, nil
+    local diag_write_velocity, diag_after_dropped_ack = nil, false  -- COBALT_DIAG only
     local maximum_step = velocity_steps and VELOCITY_STEP_LIMIT or MAX_STEP
     if continuous then maximum_step = SECTOR_DIAGONAL end
     local speed_limit = not continuous and cfg.wan_speed_limit == true
@@ -464,6 +465,7 @@ function M.new(options)
                 last_write_requested_motion = desired_velocity.x ~= 0 or desired_velocity.y ~= 0 or desired_velocity.z ~= 0
                 local wgt = observation and observation.game_time or nil
                 write_game_time = wgt
+                diag_write_velocity = {x = desired_velocity.x, y = desired_velocity.y, z = desired_velocity.z}
                 local acked = type(cfg.acknowledged_velocity) == 'function' and cfg.acknowledged_velocity() or nil
                 local valid_ack = acked and acked_velocity_record(acked) or nil
                 -- Allow at most MD's 6-significant-digit player.age rounding, never future timestamps.
@@ -474,6 +476,7 @@ function M.new(options)
                     if write_acked_velocity and DebugError then
                         DebugError(('[X4LAN] COBALT_DIAG hull_playback event=write_without_ack acked=%s game_time=%s'):format(
                             tostring(acked ~= nil), tostring(wgt)))
+                        diag_after_dropped_ack = true
                     end
                     write_acked_velocity = nil
                 end
@@ -496,7 +499,9 @@ function M.new(options)
             local effective_error = event.error
             local raw_error = nil
             local credited_velocity = nil
+            local diag_due, diag_dt_game, diag_valid_now = false, nil, nil
             if readback then
+                diag_due, diag_after_dropped_ack = diag_after_dropped_ack, false
                 if event.elapsed <= 0 then
                     refusal = 'readback_not_later'
                     return false
@@ -509,6 +514,7 @@ function M.new(options)
                     if valid_now and valid_now.game_time > event.game_time + clock_eps then
                         valid_now = nil
                     end
+                    diag_dt_game, diag_valid_now = dt_game, valid_now
                     if write_acked_velocity then
                         -- Require an established velocity already acknowledged at write time.
                         -- If the velocity remained unchanged across [t_w, t_r], verify against the
@@ -558,6 +564,14 @@ function M.new(options)
                             tonumber(effective_error) or -1, tonumber(event.error) or -1, tostring(write_acked_velocity ~= nil),
                             tonumber(event.elapsed) or -1))
                     end
+                end
+                if diag_due and DebugError then
+                    local function v3(v) return v and ('%.3f,%.3f,%.3f'):format(v.x, v.y, v.z) or 'none' end
+                    DebugError(('[X4LAN] COBALT_DIAG hull_playback event=readback_after_dropped_ack kind=%s dt_game=%s elapsed=%.4f delta=%s raw=%.3f proposed=%s valid_now=%s valid_req=%s'):format(
+                        tostring(kind), diag_dt_game and ('%.4f'):format(diag_dt_game) or 'none', tonumber(event.elapsed) or -1,
+                        v3({x = event.actual.x - event.target.x, y = event.actual.y - event.target.y, z = event.actual.z - event.target.z}),
+                        tonumber(event.error) or -1, v3(diag_write_velocity), v3(diag_valid_now),
+                        tostring(diag_valid_now and diag_valid_now.request)))
                 end
             else
                 observation, prior_update = event, previous_update

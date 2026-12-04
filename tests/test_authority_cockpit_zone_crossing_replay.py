@@ -8,6 +8,7 @@ transfer -> confirmation, or pending transfer -> loss or timeout, and reports
 whether the failing tick had dispatched a native position write.
 """
 import os
+import re
 from pathlib import Path
 import unittest
 
@@ -68,13 +69,18 @@ return function(kind)
         is_active_pilot = function(_, idx) return idx == target_index end,
         current_radar_range = function() return 40000 end,
     }
+    -- Capture the in-game receipt logger that new_x4 installs, so its lines are formatted here too.
+    local real_new, game_logger = velocity_mod.new, nil
+    velocity_mod.new = function(cfg) game_logger = cfg.on_event; return {} end
+    velocity_mod.new_x4({})
+    velocity_mod.new = real_new
     local vel = velocity_mod.new({
         enabled = true, slot = 'cockpit', pinned = {epoch = epoch, issued_count = 10}, own_index = own_index,
         clock = function() return st.now end,
         register = function(cb) st.md_handler = cb; return true end,
         issue = function(args) st.md_queue[#st.md_queue + 1] = args; return true end,
         on_event = function(row) st.md_rows[#st.md_rows + 1] = {op = row.op, ok = row.ok, zone = row.zone,
-            fail = row.fail_reason, tick = st.tick} end,
+            fail = row.fail_reason, tick = st.tick}; game_logger(row) end,
     })
     local adapter = native.new({
         enabled = true, pinned = {epoch = epoch, issued_count = 10}, own_index = own_index,
@@ -286,6 +292,45 @@ class CockpitZoneCrossingReplayTests(unittest.TestCase):
             res = self.results[kind]
             self.assertNotIn('stage=write_state', res['events'], kind)
             self.assertNotIn('zone=0x195', res['stops'], kind)
+
+    def _diag(self, kind, event):
+        lines = [l for l in self.results[kind]['cobalt'].splitlines() if f'event={event} ' in l]
+        self.assertTrue(lines, f'{kind}: no {event} line')
+        return dict(re.findall(r'(\w+)=(\S+)', lines[0]))
+
+    @staticmethod
+    def _vec(text):
+        return tuple(float(v) for v in text.split(','))
+
+    def test_crossing_logs_the_proposed_velocity_and_set_outcome(self):
+        for kind in ('confirm', 'slow'):
+            row = self._diag(kind, 'crossing_velocity_set')
+            self.assertEqual(row['zone'], '0x195', kind)
+            self.assertEqual(row['applied'], 'true', kind)
+            self.assertIn(row['outcome'], ('dispatched', 'throttled_eps', 'throttled_interval'), kind)
+            speed = 300.0 if kind == 'confirm' else 50.0
+            x, y, z = self._vec(row['proposed'])
+            self.assertAlmostEqual(z, speed, delta=1.0, msg=kind)
+            self.assertEqual((x, y), (0.0, 0.0), kind)
+
+    def test_first_readback_after_the_dropped_ack_logs_game_dt_and_vector(self):
+        for kind, outcome, step in (('confirm', 'position_deviation', 15.0), ('slow', 'readback', 2.5)):
+            row = self._diag(kind, 'readback_after_dropped_ack')
+            self.assertEqual(row['kind'], outcome, kind)
+            self.assertAlmostEqual(float(row['dt_game']), 0.05, places=4, msg=kind)
+            dx, dy, dz = self._vec(row['delta'])
+            self.assertAlmostEqual(dz, step, places=3, msg=kind)
+            self.assertEqual((dx, dy), (0.0, 0.0), kind)
+            self.assertAlmostEqual(self._vec(row['proposed'])[2], step / 0.05, delta=1.0, msg=kind)
+            self.assertEqual(row['valid_now'], 'none', kind)
+
+    def test_stop_receipt_logs_the_pre_stop_vector(self):
+        row = self._diag('confirm', 'stop_receipt')
+        self.assertEqual(row['zone'], '0x195')
+        self.assertEqual(row['ship'], 'TGT-002')
+        self.assertAlmostEqual(self._vec(row['before_vel'])[2], 300.0, delta=1.0)
+        self.assertAlmostEqual(float(row['before_speed']), 300.0, delta=1.0)
+        self.assertEqual(len(self._vec(row['before_pos'])), 3)
 
     @unittest.skipUnless(os.environ.get('COBALT_ZONE_REPLAY_VERBOSE'), 'set COBALT_ZONE_REPLAY_VERBOSE=1 for the evidence dump')
     def test_print_evidence(self):

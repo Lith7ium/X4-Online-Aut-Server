@@ -440,6 +440,9 @@ function M.new(options, engine)
                 end
                 return false
             end
+            if crossing and not (velocity and linear_velocity) and DebugError then
+                DebugError('[X4LAN] COBALT_DIAG hull event=crossing_velocity_set applied=nil outcome=not_requested')
+            end
             if velocity and linear_velocity then
                 local expected_zone = zone_text(crossing and destination_zone or confirmed_zone)
                 if not expected_zone then
@@ -455,6 +458,10 @@ function M.new(options, engine)
                 end
                 local vok, applied, vel_reason = pcall(
                     velocity.apply, velocity, binding, linear_velocity, anchor_live_pose, expected_zone)
+                if crossing and DebugError then DebugError(('[X4LAN] COBALT_DIAG hull event=crossing_velocity_set applied=%s outcome=%s proposed=%.3f,%.3f,%.3f zone=%s'):format(
+                    tostring(vok and applied), vok and tostring(vel_reason) or ('error:' .. tostring(applied)),
+                    tonumber(linear_velocity.x) or -1, tonumber(linear_velocity.y) or -1, tonumber(linear_velocity.z) or -1,
+                    tostring(expected_zone))) end
                 if not vok or applied ~= true then cobalt_refuse('refused_velocity_apply_after_dispatch', tostring(applied) .. '/' .. tostring(vel_reason))
                     if not (velocity.cleanup_uncertain and velocity:cleanup_uncertain()) then
                         pcall(velocity.stop, velocity, anchor_live_pose, 'apply_failed')

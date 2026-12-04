@@ -816,6 +816,11 @@ function M.new_x4(options)
                     row.snapback_m or -1, row.total_speed_mps or -1,
                     row.anchor_drift_m and ('%.6f'):format(row.anchor_drift_m) or 'none',
                     row.position.x, row.position.y, row.position.z, row.request))
+                local function v3(v) return v and ('%.3f,%.3f,%.3f'):format(v.x, v.y, v.z) or 'none' end
+                local bv = row.before_local_velocity
+                DebugError(('[X4LAN] COBALT_DIAG velocity event=stop_receipt request=%s ship=%s lease=%s zone=%s before_pos=%s before_vel=%s before_speed=%s'):format(
+                    tostring(row.request), tostring(row.code), tostring(row.lease), tostring(row.zone),
+                    v3(row.before_position), v3(bv), bv and ('%.3f'):format(norm3(bv)) or 'none'))
                 return
             end
             set_count = set_count + 1
