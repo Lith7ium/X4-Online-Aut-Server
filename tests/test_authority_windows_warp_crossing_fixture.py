@@ -98,6 +98,7 @@ local function reply_fixture(control, r)
         f = {r.request_id, 'Staged', zb, zb, v3(before), v3(before), v3(w.v)}
     elseif control == 'Halt' then
         w.v = {x = 0, y = 0, z = 0}
+        w.halted_once = true
         op('halt')
         f = {r.request_id, 'Halted', hex(w.zone), v3(md_pos())}
     elseif control == 'Readback' then
@@ -120,7 +121,7 @@ local function reply_fixture(control, r)
             local t = {x = before.x + r.dx * lead, y = before.y + r.dy * lead, z = before.z + r.dz * lead}
             local zb = hex(w.zone)
             w.p = t
-            w.zone = (kind == 'tempzone') and C or zone_at(t)
+            w.zone = (kind == 'tempzone' or kind == 'retry_hard') and C or zone_at(t)
             if kind == 'disagree' then w.ffi_zone_override = 3 end
             op(('warp lead=%.3f zone=%s'):format(lead, hex(w.zone)))
             -- Run 4: the same cue still reads the pre-warp pose and parent after the warp.
@@ -146,7 +147,12 @@ local function process_md()
 end
 
 local logs = {}
-w.fx = fixture_mod.new({
+local make = fixture_mod.new
+if kind == 'retry_slow' or kind == 'retry_hard' then
+    -- Several attempts in one launch: re-stage 45 m out after a setup failure.
+    make = function(deps) return fixture_mod.attempts(deps, {{}, {stage_before_m = 45}, {stage_before_m = 45}}) end
+end
+w.fx = make({
     clock = function() return w.now end,
     game_time = function() return w.gt end,
     read_pose = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = 0.9599, pitch = 0, roll = 0} end,
@@ -179,7 +185,8 @@ for _ = 1, 3000 do
     -- The pilotless ship brakes any set velocity at about 66 m/s^2 (Windows run 2).
     local sp = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2)
     if sp > 0 then
-        local k = math.max(0, sp - (kind == 'slow' and 400 or 66) * DT) / sp
+        local hard = kind == 'slow' or (kind == 'retry_slow' and not w.halted_once)
+        local k = math.max(0, sp - (hard and 400 or 66) * DT) / sp
         w.v = {x = w.v.x * k, y = w.v.y * k, z = w.v.z * k}
     end
     -- Stock physics re-zones a ship that flies across the boundary on its own.
@@ -207,7 +214,8 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.r = {}
-        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md', 'stage_off', 'slow'):
+        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md', 'stage_off', 'slow',
+                     'retry_slow', 'retry_hard'):
             lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
             lua.globals()._ROOT = str(ROOT).replace('\\', '/')
             res = lua.execute(LUA, kind)
@@ -328,6 +336,26 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertNotIn('warp lead', res['ops'])
         self.assertEqual(res['ops'].count('halt'), 1)
         self.assertEqual(res['speed'], 0)
+
+    def test_a_setup_failure_is_retried_from_a_re_staged_start_in_the_same_launch(self):
+        res, s = self.r['retry_slow'], self.r['retry_slow']['summary_map']
+        # Attempt 1 keeps its own first failure; attempt 2 re-stages 45 m out and crosses.
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'speed_window'), res['logs'])
+        self.assertEqual((s['attempts'], s['final_outcome']), ('2', 'endpoint'))
+        self.assertEqual(s['a2_outcome'], 'endpoint')
+        self.assertAlmostEqual(float(s['a2_boundary_s']) - float(s['a2_stage_s']), 45.0, delta=0.05)
+        self.assertEqual(s['a2_confirm1_md_zone'], '0x195')
+        ops = [o.split(' ')[0] for o in self.ops('retry_slow')]
+        self.assertEqual(ops, ['stage', 'readback', 'launch', 'halt', 'stage', 'readback', 'launch', 'warp',
+                               'readback', 'readback', 'vel_set', 'readback', 'vel_stop'], res['ops'])
+        self.assertIn('attempt=2', res['logs'])
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_failure_after_the_crossing_warp_is_not_retried(self):
+        res, s = self.r['retry_hard'], self.r['retry_hard']['summary_map']
+        self.assertEqual((s['first_failed'], s['attempts'], s['final_outcome']), ('warp_zone', '1', 'failed'))
+        self.assertEqual(res['ops'].count('stage'), 1)
+        self.assertEqual(res['ops'].count('halt'), 1)
 
     @unittest.skipUnless(os.environ.get('COBALT_WARP_VERBOSE'), 'set COBALT_WARP_VERBOSE=1 for the dump')
     def test_print(self):

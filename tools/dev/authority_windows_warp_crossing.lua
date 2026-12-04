@@ -75,7 +75,7 @@ function M.new(d)
     end
     local function request(control, args, purpose)
         rid_n = rid_n + 1
-        args.request_id = 'wx-' .. rid_n
+        args.request_id = (d.rid_prefix or 'wx-') .. rid_n
         args.index = d.index
         pending[args.request_id] = {purpose = purpose, control = control, pose = args._pose, zone = args._zone}
         args._pose, args._zone = nil, nil
@@ -137,11 +137,14 @@ function M.new(d)
                 return fail('zone_b_too_short', {at_s = ('%.1f'):format(s)})
             end
         end
-        if s_b < min_approach then return fail('boundary_too_close', {boundary_s = ('%.3f'):format(s_b)}) end
+        -- With staging the approach is stage_before_m; the stage point may lie behind the start.
+        if not stage_before_m and s_b < min_approach then
+            return fail('boundary_too_close', {boundary_s = ('%.3f'):format(s_b)})
+        end
         out.zone_a, out.zone_b, out.boundary_s = at, bt, ('%.3f'):format(s_b)
         out.start_pos, out.boundary_pos = v3(p0), v3(along(p0, dir, s_b))
         if stage_before_m then
-            if stage_before_m < min_approach or stage_before_m > s_b then
+            if stage_before_m < min_approach then
                 return fail('stage_distance', {stage_before_m = stage_before_m, boundary_s = out.boundary_s})
             end
             stage_pt = along(p0, dir, s_b - stage_before_m)
@@ -516,6 +519,62 @@ function M.new(d)
     end
 
     return fx
+end
+
+-- Several attempts in one X4 launch. plans[i] overrides d for attempt i. After a setup
+-- failure before any warp, with the ship halted in its start zone, the next plan starts from
+-- a fresh scan and re-stage. Attempt 1's keys stay unprefixed (its first failed check is the
+-- run's first result); later attempts are prefixed aN_, plus attempts and final_outcome.
+local RETRYABLE = {speed_window = true, approach_timeout = true, launch_no_motion = true,
+                   stage_verify = true, stage_timeout = true, launch_timeout = true}
+
+function M.attempts(d, plans)
+    local A = {n = 0, results = {}}
+    local cur
+    local function start(i)
+        local opts = {}
+        for k, val in pairs(d) do opts[k] = val end
+        for k, val in pairs(plans[i] or {}) do opts[k] = val end
+        opts.rid_prefix = ('wx-a%d-'):format(i)
+        opts.log = function(kind, kv)
+            kv = kv or {}
+            kv.attempt = i
+            d.log(kind, kv)
+        end
+        A.n, cur = i, M.new(opts)
+    end
+    start(1)
+
+    function A:tick()
+        if A.finished then return end
+        cur:tick()
+        if not cur:done() then return end
+        local sm = cur:summary()
+        A.results[A.n] = sm
+        local here = d.zone_text(d.read_zone())
+        if A.n < #plans and sm.outcome == 'failed' and RETRYABLE[sm.first_failed]
+                and not sm.warp_lead and here and here == sm.zone_a then
+            d.log('warp_retry', {attempt = A.n + 1, after = sm.first_failed, zone = here})
+            start(A.n + 1)
+        else
+            A.finished = true
+        end
+    end
+    function A:on_md(f) return cur:on_md(f) end
+    function A:on_velocity_row(row) return cur:on_velocity_row(row) end
+    function A:done() return A.finished == true end
+    function A:summary()
+        local copy = {}
+        for k, val in pairs(A.results[1] or cur:summary()) do copy[k] = val end
+        for i = 2, A.n do
+            for k, val in pairs(A.results[i] or {}) do copy[('a%d_%s'):format(i, k)] = val end
+        end
+        local last = A.results[A.n] or cur:summary()
+        copy.attempts, copy.final_outcome = tostring(A.n), last.outcome
+        copy.final_first_failed = last.first_failed
+        return copy
+    end
+    return A
 end
 
 X4LAN_WARP_CROSSING_FIXTURE = M

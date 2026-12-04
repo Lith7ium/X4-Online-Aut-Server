@@ -654,7 +654,11 @@ def run_warp_crossing(bridge, ready, save_sha):
         'summary': summary,
         'events': events,
         'first_failed': summary.get('first_failed'),
-        'passed': summary.get('outcome') == 'endpoint',
+        'attempts': summary.get('attempts'),
+        'final_outcome': summary.get('final_outcome'),
+        # Attempt 1's first failure stays the run's first result; a later re-staged attempt
+        # in the same launch may still reach the endpoint.
+        'passed': 'endpoint' in (summary.get('outcome'), summary.get('final_outcome')),
     }
 
 

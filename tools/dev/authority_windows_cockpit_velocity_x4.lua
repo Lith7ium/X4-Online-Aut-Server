@@ -340,7 +340,7 @@ local function begin_cmd(cmd)
             clock = udp.monotonic,
             on_event = function(row) if warp_fx then warp_fx:on_velocity_row(row) end end,
         }))
-        warp_fx = assert(X4LAN_WARP_CROSSING_FIXTURE.new({
+        warp_fx = assert(X4LAN_WARP_CROSSING_FIXTURE.attempts({
             clock = udp.monotonic,
             game_time = function() return C.GetCurrentGameTime() end,
             read_pose = function()
@@ -374,7 +374,9 @@ local function begin_cmd(cmd)
             stage_before_m = 60, brake_mps2 = 65,
             speed_min_mps = 0.95 * math.sqrt(vx * vx + vy * vy + vz * vz),
             speed_max_mps = 1.02 * math.sqrt(vx * vx + vy * vy + vz * vz),
-        }))
+        -- Up to three attempts in this launch: after a setup failure before the crossing warp,
+        -- with the ship halted in zone A, re-stage 45 m out (about 319 m/s at the boundary).
+        }, {{}, {stage_before_m = 45}, {stage_before_m = 45}}))
         log('warp_begin', {velocity = cfg.warp_velocity, sector = tostring(sector), remote = world.remote_actor})
         return
     elseif cmd.op == 'finish' then
