@@ -67,7 +67,12 @@ from authority_recorded_cockpit_flight import (  # noqa: E402
 EXTENSION_ID = 'x4_neon_cockpit_vel'
 LOGFILE = 'neon-cockpit-vel.log'
 SAVE_SLOT = 'save_009'
-LOCKFILE = Path(r'C:\Users\Observer\Documents\Gemini Projects\.x4-native-test.lock')
+_SHARED_LOCKFILE = Path(r'C:\Users\Observer\Documents\Gemini Projects\.x4-native-test.lock')
+# Agents on one machine share this lock. X4_NATIVE_TEST_LOCK names it explicitly;
+# otherwise the original shared path is kept where its folder exists, and other
+# machines use the current user's home folder.
+LOCKFILE = Path(os.environ.get('X4_NATIVE_TEST_LOCK') or (
+    _SHARED_LOCKFILE if _SHARED_LOCKFILE.parent.is_dir() else Path.home() / '.x4-native-test.lock'))
 EPOCH = '6a9cc6cc8ebb04ec5bb85fdb95b5a499'
 SESSION = 'a' * 32
 NONCE = 'd' * 32
@@ -297,7 +302,7 @@ def capture_window_png(hwnd, dest_path):
 
 
 def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch, udp_port,
-                      udp_lease, udp_generation, network_dll_bytes, width, height, recorded_flight=False):
+                      udp_lease, udp_generation, network_dll_bytes, width, height, recorded_flight=False, radar_only=False):
     """Compose the disposable extension directly from production client_seat_overlay sources."""
     target = Path(extensions_dir) / EXTENSION_ID
     if target.exists():
@@ -355,6 +360,7 @@ def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch,
         f'  copied_world = {str(recorded_flight).lower()},\n'
         '  trial_5000 = false,\n'
         f'  recorded_flight = {str(recorded_flight).lower()},\n'
+        f'  radar_only = {str(radar_only).lower()},\n'
         '}\n'
     )
     (target / 'ui' / 'config.lua').write_text(cfg_text, encoding='ascii')
@@ -666,6 +672,7 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes, *, recorded=None)
             width=args.width,
             height=args.height,
             recorded_flight=recorded is not None,
+            radar_only=args.radar_only,
         )
         if args.stock_steam_build is not None:
             verify_fixture_exe(view, args.stock_steam_build)
@@ -1142,10 +1149,15 @@ def main(argv=None):
     parser.add_argument('--timeout', type=float, default=240.0)
     parser.add_argument('--recorded-flight', type=Path, help='sanitized V4 flight JSON')
     parser.add_argument('--snapshot', type=Path, help='save_009.xml.gz from the ordinary isolated trial')
+    parser.add_argument('--radar-only', action='store_true',
+                        help='with --recorded-flight: accept the automatic radar choice of the exact active '
+                             'pilot instead of the targeted HUD; targeted HUD speed stays untested')
     args = parser.parse_args(argv)
 
     if bool(args.recorded_flight) != bool(args.snapshot):
         parser.error('--recorded-flight and --snapshot are required together')
+    if args.radar_only and not args.recorded_flight:
+        parser.error('--radar-only needs --recorded-flight')
     recorded_payload = args.recorded_flight.read_bytes() if args.recorded_flight else None
     recorded = load_recorded_flight(recorded_payload) if recorded_payload is not None else None
     if args.snapshot:
@@ -1198,6 +1210,7 @@ def main(argv=None):
         'x4_exe_sha256': exe_sha,
         'network_dll_sha256': hashlib.sha256(network_dll_bytes).hexdigest(),
         'view': str(view),
+        'hud_gate': 'untested (radar-only trial)' if args.radar_only else 'required',
         'outcome': 'started',
     }
     ctypes.windll.user32.SetProcessDPIAware()

@@ -17,6 +17,8 @@ declare('typedef struct { float x; float y; bool onScreen; } ScreenPos;')
 declare('bool IsPlayerValid(void);')
 declare('bool IsGamePaused(void);')
 declare('bool IsHUDActive(void);')
+declare('bool IsExternalTargetMode(void);')
+declare('bool IsExternalViewActive(void);')
 declare('bool IsStartmenu(void);')
 declare('void ReloadSaveList(void);')
 declare('bool IsSaveListLoadingComplete(void);')
@@ -104,6 +106,39 @@ local function read_hud(actor_u64)
         own_ffi_xyz = ('%.6f,%.6f,%.6f'):format(tonumber(own_p.x), tonumber(own_p.y), tonumber(own_p.z)),
         game_time = ('%.6f'):format(tonumber(C.GetCurrentGameTime())),
         mono_time = ('%.6f'):format(udp.monotonic()),
+    }
+end
+
+-- Why the stock HUD lock was or was not accepted: the soft target and the
+-- player target the receiver reads, HUD and camera state, screen visibility,
+-- the cockpit and the observer's current choice.
+local function hud_diag(attempts, at)
+    local st = C.GetSofttarget2()
+    local ref = GetPlayerTarget()
+    local target = ref and resolve.actor_u64(ConvertIDTo64Bit(ref)) or nil
+    local code = 'none'
+    if ref then
+        local ok, value = pcall(GetComponentData, ref, 'idcode')
+        if ok and value then code = tostring(value) end
+    end
+    local cur = multi_obs and multi_obs.readers.cockpit:current()
+    local scr = C.GetComponentScreenPosition(remote_u64, cfg.width or 800, cfg.height or 600)
+    return {
+        at = at, attempts = attempts, remote_code = world and world.remote_code or 'unknown',
+        softtarget_matches = st.softtargetID == remote_u64,
+        player_target_matches = target ~= nil and target == remote_u64,
+        player_target_code = code,
+        hud_active = C.IsHUDActive() == true,
+        external_target = C.IsExternalTargetMode() == true,
+        external_view = C.IsExternalViewActive() == true,
+        screen_on = scr.onScreen == true,
+        game_paused = C.IsGamePaused() == true,
+        own_cockpit = C.GetPlayerOccupiedShipID() == own_u64,
+        obs_mode = tostring(multi_obs and multi_obs:mode('cockpit')),
+        cur_index = tostring(cur and cur.index),
+        cur_mode = tostring(cur and cur.mode),
+        is_active_pilot = tostring(multi_obs and multi_obs.readers.cockpit:is_active_pilot(2)),
+        game_time = ('%.3f'):format(tonumber(C.GetCurrentGameTime())),
     }
 end
 
@@ -236,6 +271,7 @@ local function begin_cmd(cmd)
         C.SetSofttarget(remote_u64, '')
         start_genuine_receiver()
         cmd.started_at = udp.monotonic()
+        cmd.last_target_at, cmd.attempts = cmd.started_at, 1
         cmd.stage = 'wait_ready'
         return
     elseif cmd.op == 'probe' then
@@ -297,18 +333,30 @@ local function step_cmd()
         local mode = multi_obs and multi_obs:mode('cockpit')
         local cur = multi_obs and multi_obs.readers.cockpit:current()
         local is_pilot = multi_obs and multi_obs.readers.cockpit:is_active_pilot(2)
-        if mode == 'hud' and cur and cur.index == 2 and is_pilot == true then
+        -- A radar-only trial accepts the automatic radar selection of the exact
+        -- active pilot in the genuine cockpit slot; it makes no HUD claim.
+        local accepted = mode == 'hud' or (cfg.radar_only == true and mode == 'radar')
+        local now = udp.monotonic()
+        if not active_cmd.diag_logged then
+            active_cmd.diag_logged = true
+            log('hud_diag', hud_diag(active_cmd.attempts, 'first'))
+        end
+        if accepted and cur and cur.index == 2 and is_pilot == true then
             local hud = read_hud(remote_u64)
             hud.status = 'ok'
             hud.obs_mode = mode
             hud.is_active_pilot = 'true'
+            hud.target_attempts = active_cmd.attempts
             finish_cmd(active_cmd, hud)
-        elseif udp.monotonic() - active_cmd.started_at > 15.0 then
-            finish_cmd(active_cmd, {
-                status = 'timeout',
-                obs_mode = tostring(mode),
-                is_active_pilot = tostring(is_pilot),
-            })
+        elseif now - active_cmd.started_at > 15.0 then
+            local payload = hud_diag(active_cmd.attempts, 'timeout')
+            payload.status = 'timeout'
+            payload.is_active_pilot = tostring(is_pilot)
+            finish_cmd(active_cmd, payload)
+        elseif now - active_cmd.last_target_at >= 1.0 then
+            -- A loaded save can drop or replace the first soft target; ask again once a second.
+            C.SetSofttarget(remote_u64, '')
+            active_cmd.last_target_at, active_cmd.attempts = now, active_cmd.attempts + 1
         end
     end
 end
