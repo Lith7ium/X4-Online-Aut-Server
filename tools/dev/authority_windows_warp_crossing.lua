@@ -66,7 +66,7 @@ function M.new(d)
     local stage_started, halted, stop_requested = d.clock(), false, false
     local confirm, set_row, stop_row, hold_start
     local settle_from, approach_t0, approach_s0, last_progress_log, last_progress_s
-    local last_md_check, md_check_pending, stage_pt, staged, prev_s, prev_t
+    local last_md_check, md_check_pending, stage_pt, staged, prev_s, prev_t, warp_target
 
     local function log(kind, kv) d.log('warp_' .. kind, kv or {}) end
     local function goto_stage(name)
@@ -233,6 +233,11 @@ function M.new(d)
         request('Readback', {_pose = p, _zone = z}, 'confirm' .. n)
     end
 
+    local function md_p_target_check(md_pos)
+        local m = (md_pos and warp_target) and norm(sub(md_pos, warp_target)) or nil
+        out.confirm1_from_target_m = m and ('%.4f'):format(m) or 'none'
+    end
+
     local function on_confirm(n, f)
         local c = confirm[n]
         local md_pos, md_zone = parse_vec(f[10]), f[6]
@@ -257,6 +262,10 @@ function M.new(d)
                         md_pos = v3(md_pos), ffi_request_pos = v3(c.ffi), ffi_reply_pos = v3(ffi_now),
                         md_ffi_m = out['confirm' .. n .. '_md_ffi_m'],
                         md_ffi_request_m = out['confirm' .. n .. '_md_ffi_request_m'], md_vel = v3(md_vel)})
+        if n == 1 then md_p_target_check(md_pos) end
+        if n == 1 and md_zone ~= bt then
+            return fail('warp_zone', {by = 'confirm1', md_zone = md_zone, ffi_zone = c.ffi_zone, expected = bt})
+        end
         if md_zone ~= bt or c.ffi_zone ~= bt or ffi_now_zone ~= bt or not dist or dist > cap then
             return fail('confirm_update', {n = n, md_zone = md_zone, ffi_zone = c.ffi_zone,
                                            md_ffi_m = out['confirm' .. n .. '_md_ffi_m']})
@@ -291,16 +300,16 @@ function M.new(d)
             goto_stage('approach')
         elseif p.purpose == 'stage' then
             if status ~= 'Staged' then return true, fail('stage_verify', {by = 'md_refused', why = f[3]}) end
+            -- Windows run 4: reads in the same cue after the warp still return the pre-warp
+            -- pose; the Halt one update later found the ship on target. Record the in-cue
+            -- values only and verify the pose with the later Readback.
             local after = parse_vec(f[6])
             local off = after and norm(sub(after, stage_pt)) or nil
             out.stage_zone_before, out.stage_zone_after = tostring(f[3]), tostring(f[4])
             out.stage_md_before, out.stage_md_after, out.stage_md_vel_after = tostring(f[5]), tostring(f[6]), tostring(f[7])
             log('staged', {zone_before = f[3], zone_after = f[4], before = f[5], after = f[6], vel_after = f[7],
                            target = v3(stage_pt), target_m = off and ('%.4f'):format(off) or 'none'})
-            if f[4] ~= at or not off or off > stage_tol then
-                return true, fail('stage_verify', {by = 'md_reply', zone_after = f[4],
-                                                   target_m = off and ('%.4f'):format(off) or 'none'})
-            end
+            if f[3] ~= at then return true, fail('stage_verify', {by = 'md_reply', zone_before = f[3]}) end
             goto_stage('stage_verify')
         elseif p.purpose == 'stage_check' then
             if status ~= 'Readback' then return true, fail('stage_verify', {by = 'md_readback', why = f[3]}) end
@@ -361,16 +370,20 @@ function M.new(d)
             out.warp_vel_before_local, out.warp_vel_after_local = tostring(f[7]), tostring(f[8])
             out.warp_lead, out.warp_game_time = tostring(f[9]), tostring(f[10])
             out.warp_forward_before, out.warp_forward_after = tostring(f[11]), tostring(f[12])
-            local wb, wa = parse_vec(f[5]), parse_vec(f[6])
+            -- The in-cue after/parent/velocity reads are pre-warp (run 4). The displacement is
+            -- MD's own lead from its pre-warp position; confirm1 measures from the target.
+            local wb, lead = parse_vec(f[5]), tonumber(f[9])
             local vb, va = parse_vec(f[7]), parse_vec(f[8])
-            out.warp_displacement_m = (wb and wa) and ('%.4f'):format(norm(sub(wa, wb))) or 'none'
+            warp_target = (wb and lead) and along(wb, dir, lead) or nil
+            out.warp_target = v3(warp_target)
+            out.warp_displacement_m = out.warp_lead
             out.warp_speed_before = vb and ('%.3f'):format(norm(vb)) or 'none'
             out.warp_speed_after = va and ('%.3f'):format(norm(va)) or 'none'
             log('warped', {zone_before = f[3], zone_after = f[4], before = f[5], after = f[6],
                            vel_before = f[7], vel_after = f[8], lead = f[9], game_time = f[10],
                            forward_before = f[11], forward_after = f[12]})
-            if f[3] ~= at or f[4] ~= bt then
-                return true, fail('warp_zone', {zone_before = f[3], zone_after = f[4], expected = bt})
+            if f[3] ~= at then
+                return true, fail('warp_zone', {zone_before = f[3], expected = at})
             end
             if not (tonumber(f[9]) and tonumber(f[9]) <= cap) then
                 return true, fail('warp_displacement', {lead = f[9]})

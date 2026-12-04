@@ -94,7 +94,8 @@ local function reply_fixture(control, r)
         if kind == 'stage_off' then t.x = t.x + 2 end
         w.p, w.zone = t, zone_at(t)
         op('stage')
-        f = {r.request_id, 'Staged', zb, hex(w.zone), v3(before), v3(md_pos()), v3(w.v)}
+        -- Run 4: reads in the same cue after the warp still return the pre-warp pose.
+        f = {r.request_id, 'Staged', zb, zb, v3(before), v3(before), v3(w.v)}
     elseif control == 'Halt' then
         w.v = {x = 0, y = 0, z = 0}
         op('halt')
@@ -117,11 +118,13 @@ local function reply_fixture(control, r)
             f = {r.request_id, 'Refused', 'too_far', hex(w.zone), ('%.4f'):format(lead)}
         else
             local t = {x = before.x + r.dx * lead, y = before.y + r.dy * lead, z = before.z + r.dz * lead}
+            local zb = hex(w.zone)
             w.p = t
             w.zone = (kind == 'tempzone') and C or zone_at(t)
             if kind == 'disagree' then w.ffi_zone_override = 3 end
             op(('warp lead=%.3f zone=%s'):format(lead, hex(w.zone)))
-            f = {r.request_id, 'Warped', r.zone_a, hex(w.zone), v3(before), v3(w.p), v3(w.v), v3(w.v),
+            -- Run 4: the same cue still reads the pre-warp pose and parent after the warp.
+            f = {r.request_id, 'Warped', r.zone_a, zb, v3(before), v3(before), v3(w.v), v3(w.v),
                  ('%.4f'):format(lead), ('%.6f'):format(w.gt)}
         end
     end
@@ -237,8 +240,14 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertTrue(311.65 <= float(s['window_ffi_mps']) <= 334.6, s['window_ffi_mps'])
         self.assertTrue(311.65 <= float(s['warp_speed_before']) <= 328.1, s['warp_speed_before'])
         self.assertEqual(s['warp_speed_before'], s['warp_speed_after'])
+        # The warp is judged from later updates: the requested displacement is the lead, the
+        # first confirmation sees zone B within one frame of travel of the warp target.
         self.assertLessEqual(float(s['warp_displacement_m']), 5.0)
-        self.assertEqual((s['warp_zone_before'], s['warp_zone_after']), ('0x194', '0x195'))
+        self.assertEqual(s['warp_displacement_m'], s['warp_lead'])
+        self.assertEqual(s['warp_zone_before'], '0x194')
+        self.assertEqual(s['confirm1_md_zone'], '0x195')
+        self.assertLess(float(s['confirm1_from_target_m']), 2 * 328.1 * 0.0095)
+        self.assertEqual(s['stage_md_after'], '0.000000,0.000000,0.000000')
         self.assertIn('vel_set zone=0x195', res['ops'])
         self.assertIn('vel_stop zone=0x195', res['ops'])
         self.assertNotIn('physics_rezone', res['ops'])
