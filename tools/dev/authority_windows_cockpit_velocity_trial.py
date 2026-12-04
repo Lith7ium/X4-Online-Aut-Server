@@ -31,6 +31,11 @@ Stages verified with independent MD + FFI readbacks and live DWM PrintWindow HUD
      explicit pilot withdrawal (service.revoke(4) -> END revocation) — check immediate anchor
      + constantvel=false (0,0,0), confirmed zero, 0.000 m post-withdrawal drift, HUD 0 m/s,
      final own-ship invariance (0.000 m), and strict teardown hygiene.
+Use --recorded-flight FILE with --snapshot SAVE to feed sanitized V4 samples
+through the isolated receiver. The source clocks remain relative and the
+trajectory is translated to the fixture ship's starting position.
+Pass --stock-steam-build 27093066 to opt into that exact stock executable in
+this fixture. The default uses the ordinary launcher pin.
 """
 import argparse
 import ctypes
@@ -54,6 +59,10 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'src'), str(ROOT / 'tests'), str(ROOT / 't
 
 import authority_company_cockpit_windows as cockpit  # noqa: E402
 from authority.client_seat_overlay import company_motion_md, company_motion_ui, export_motion_buffer  # noqa: E402
+from authority_recorded_cockpit_flight import (  # noqa: E402
+    braking_probe_times, load_recorded_flight, parse_vec, place_recorded_flight,
+    vec_dist, verify_recorded_flight,
+)
 
 EXTENSION_ID = 'x4_neon_cockpit_vel'
 LOGFILE = 'neon-cockpit-vel.log'
@@ -75,6 +84,32 @@ CONTENT_XML = (
     '  <dependency version="900" />\n'
     '</content>\n'
 )
+
+
+STOCK_STEAM_BUILD = '27093066'
+STOCK_X4_EXE_SIZE = 55_413_280
+STOCK_X4_EXE_SHA256 = '747d79777ff60cea1b426be565d139acb1483a6e8ae0f2b1b28d9f3b47bda5cd'
+
+
+def verify_fixture_exe(directory, stock_build):
+    """Pin the newer stock image solely for this authority replay fixture."""
+    from lockstep.launcher import game
+
+    executable = Path(directory) / 'X4.exe'
+    if stock_build is None:
+        game.verify_exe(directory)
+    elif stock_build != STOCK_STEAM_BUILD:
+        raise SystemExit('unsupported stock Steam build for this fixture')
+    elif executable.stat().st_size != STOCK_X4_EXE_SIZE:
+        raise SystemExit(f'X4.exe size does not match stock Steam build {stock_build} ({STOCK_X4_EXE_SIZE} bytes)')
+    digest = hashlib.sha256()
+    with executable.open('rb') as image:
+        for block in iter(lambda: image.read(1 << 20), b''):
+            digest.update(block)
+    executable_sha256 = digest.hexdigest()
+    if stock_build is not None and executable_sha256 != STOCK_X4_EXE_SHA256:
+        raise SystemExit(f'X4.exe SHA-256 does not match stock Steam build {stock_build}')
+    return executable_sha256
 
 
 def pid_alive(pid):
@@ -262,7 +297,7 @@ def capture_window_png(hwnd, dest_path):
 
 
 def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch, udp_port,
-                      udp_lease, udp_generation, network_dll_bytes, width, height):
+                      udp_lease, udp_generation, network_dll_bytes, width, height, recorded_flight=False):
     """Compose the disposable extension directly from production client_seat_overlay sources."""
     target = Path(extensions_dir) / EXTENSION_ID
     if target.exists():
@@ -317,6 +352,9 @@ def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch,
         f'  udp_port = {int(udp_port)},\n'
         f'  udp_lease = "{udp_lease}",\n'
         f'  udp_generation = "{udp_generation}",\n'
+        f'  copied_world = {str(recorded_flight).lower()},\n'
+        '  trial_5000 = false,\n'
+        f'  recorded_flight = {str(recorded_flight).lower()},\n'
         '}\n'
     )
     (target / 'ui' / 'config.lua').write_text(cfg_text, encoding='ascii')
@@ -482,15 +520,6 @@ class TrialBridge:
         self._thread.join(3)
 
 
-def parse_vec(text):
-    parts = [float(x) for x in text.split(',')]
-    return {'x': parts[0], 'y': parts[1], 'z': parts[2]}
-
-
-def vec_dist(a, b):
-    return math.sqrt((a['x'] - b['x']) ** 2 + (a['y'] - b['y']) ** 2 + (a['z'] - b['z']) ** 2)
-
-
 def forward_from_yaw(yaw):
     # Confirmed in X4 9.00: +yaw rotates +Z forward toward +X right.
     return {'x': math.sin(yaw), 'y': 0.0, 'z': math.cos(yaw)}
@@ -522,7 +551,82 @@ class _QueueSource:
         return self.items.pop(0) if self.items else None
 
 
-def run_trial(view, profile_dir, out, args, network_dll_bytes):
+def run_recorded_flight(recorded, bridge, pump, service, source, client, receiver, ready, baseline, save_sha):
+    samples, brake, settled_sequence = recorded
+    if (baseline.get('status') != 'ok' or baseline.get('md_actor') != ready['remote_actor']
+            or baseline.get('md_sector') != ready['remote_sector']):
+        raise RuntimeError('recorded flight has no baseline read of the registered target')
+    start = parse_vec(baseline['md_xyz'])
+    own = parse_vec(baseline['md_own_xyz'])
+    samples, corridor = place_recorded_flight(samples, source, ready['remote_sector'], start, own,
+                                               float(baseline.get('radar_range_m', 'nan')))
+    endpoint = samples[-1]
+    end = endpoint['capture_time']
+    peak_before_brake = max(math.hypot(*row['real_velocity'].values()) for row in samples
+                            if row['capture_time'] < brake)
+    fast = [row for row in samples if row['capture_time'] < brake
+            and math.hypot(*row['real_velocity'].values()) >= .8 * peak_before_brake]
+    if not peak_before_brake or fast[-1]['capture_time'] - fast[0]['capture_time'] < .5:
+        raise ValueError('recorded flight has no sustained moving witness before braking')
+    brake_probes, brake_end = braking_probe_times(samples, brake)
+    start_clock = time.monotonic()
+    delivery = {}
+    measurements = []
+    next_sample = 0
+
+    def pump_input():
+        nonlocal next_sample
+        elapsed = time.monotonic() - start_clock
+        if next_sample < len(samples) and elapsed >= samples[next_sample]['capture_time']:
+            row = samples[next_sample]
+            source.items.append(row)
+            delivery[row['sequence']] = {'sequence': row['sequence'],
+                                         'capture_s': row['capture_time'], 'queued_s': elapsed}
+            next_sample += 1
+        pump()
+        for accepted in service.take_application_batch():
+            row = accepted.sample
+            if row['index'] == 2:
+                delivery[row['sequence']]['service_accepted_s'] = accepted.accepted_at - start_clock
+
+    def probe_at(label, offset):
+        while time.monotonic() - start_clock < offset:
+            pump_input()
+            time.sleep(.002)
+        issued = time.monotonic() - start_clock
+        answer = bridge.request('probe', pump=pump_input, timeout=2.0)
+        measurements.append({'phase': label, 'issued_s': issued,
+                             'received_s': time.monotonic() - start_clock, 'readback': answer})
+
+    probe_at('moving', fast[0]['capture_time'] + .15)
+    probe_at('moving', fast[-1]['capture_time'] + .15)
+    for brake_probe in brake_probes:
+        probe_at('brake', brake_probe)
+    probe_at('settled', end + .5)
+    probe_at('settled', end + 1)
+    bridge.request('finish', pump=pump_input, timeout=2.0)
+
+    delivery_records = list(delivery.values())
+    checks, max_delay, timing_budget = verify_recorded_flight(
+        samples, measurements, delivery_records, client.stats().get('last_acknowledged_sample', {}),
+        ready, own, fast, brake, brake_end,
+    )
+    return {
+        'mode': 'recorded', 'passed': all(checks.values()), 'checks': checks,
+        'world': ready, 'disposable_save': {'slot': SAVE_SLOT, 'sha256': save_sha},
+        'recorded_brake_capture_s': brake, 'recorded_settled_sequence': settled_sequence,
+        'recorded_brake_probe_times_s': brake_probes, 'first_near_zero_source_s': brake_end,
+        'first_grant_sample_position_only': True, 'corridor': corridor,
+        'source_delivery': delivery_records,
+        'source_delivery_delay_s_max': max_delay, 'source_delivery_timing_budget_s': timing_budget,
+        'native_readbacks': measurements, 'source_stats': client.stats(),
+        'observer_stats': receiver.observer_stats(), 'native_set_receipts': bridge.vel_sets,
+        'native_stop_receipts': bridge.vel_stops, 'native_velocity_refusals': bridge.vel_refusals,
+        'playback_events': bridge.cockpit_events,
+    }
+
+
+def run_trial(view, profile_dir, out, args, network_dll_bytes, *, recorded=None):
     from authority.company_motion_client import CompanyMotionClient
     from authority.company_motion_reconnect import ReconnectingCompanyMotionClient
     from authority.company_motion_service import CompanyMotionService
@@ -561,7 +665,10 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes):
             network_dll_bytes=network_dll_bytes,
             width=args.width,
             height=args.height,
+            recorded_flight=recorded is not None,
         )
+        if args.stock_steam_build is not None:
+            verify_fixture_exe(view, args.stock_steam_build)
         command = [
             str(view / 'X4.exe'),
             '-personalfolderid', str(args.profile),
@@ -579,6 +686,8 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes):
         ready = bridge.wait_ready(timeout=args.timeout)
         save_path = profile_dir / 'save' / f'{SAVE_SLOT}.xml.gz'
         save_sha = hashlib.sha256(save_path.read_bytes()).hexdigest() if save_path.is_file() else None
+        if recorded is not None and save_sha != args.snapshot_sha256:
+            raise RuntimeError('private world copy changed before replay')
         if save_path.is_file():
             shutil.copyfile(save_path, out / f'{SAVE_SLOT}.xml.gz')
 
@@ -631,6 +740,9 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes):
             time.sleep(0.01)
 
         base_probe = bridge.request('probe', pump=pump)
+        if recorded is not None:
+            return run_recorded_flight(recorded, bridge, pump, service, src_remote1, client_remote,
+                                       recv_source, ready, base_probe, save_sha)
         frame_00 = snap('00_baseline_stationary')
 
         sim_pos = dict(r0)
@@ -1021,12 +1133,24 @@ def main(argv=None):
     parser.add_argument('--out', required=True)
     parser.add_argument('--network-dll', required=True, help='x4lan_net_64.dll exporting monotonic()')
     parser.add_argument('--game')
+    parser.add_argument('--stock-steam-build', choices=(STOCK_STEAM_BUILD,),
+                        help='opt into this exact stock X4.exe for the isolated authority fixture')
     parser.add_argument('--profile', type=int, default=45850)
     parser.add_argument('--gamestart', default='custom_creative')
     parser.add_argument('--width', type=int, default=800)
     parser.add_argument('--height', type=int, default=600)
     parser.add_argument('--timeout', type=float, default=240.0)
+    parser.add_argument('--recorded-flight', type=Path, help='sanitized V4 flight JSON')
+    parser.add_argument('--snapshot', type=Path, help='save_009.xml.gz from the ordinary isolated trial')
     args = parser.parse_args(argv)
+
+    if bool(args.recorded_flight) != bool(args.snapshot):
+        parser.error('--recorded-flight and --snapshot are required together')
+    recorded_payload = args.recorded_flight.read_bytes() if args.recorded_flight else None
+    recorded = load_recorded_flight(recorded_payload) if recorded_payload is not None else None
+    if args.snapshot:
+        args.snapshot = args.snapshot.resolve(strict=True)
+        args.snapshot_sha256 = hashlib.sha256(args.snapshot.read_bytes()).hexdigest()
 
     if args.profile not in profile_mod.PROFILES:
         raise SystemExit(f'Profile {args.profile} is outside disposable launcher lanes')
@@ -1043,9 +1167,8 @@ def main(argv=None):
         raise SystemExit(msg)
 
     game = Path(args.game) if args.game else game_mod.find_install()
-    game_mod.verify_exe(game)
     exe_path = game / 'X4.exe'
-    exe_sha = hashlib.sha256(exe_path.read_bytes()).hexdigest()
+    exe_sha = verify_fixture_exe(game, args.stock_steam_build)
     exe_ver = pe_file_version(exe_path)
     view = Path(os.path.splitdrive(str(game.resolve()))[0] + '\\') / 'x4ls-lanes' / f'neon-cv-{out.name}'
     if view.exists():
@@ -1067,7 +1190,9 @@ def main(argv=None):
     before = protected()
     out.mkdir(parents=True)
     result = {
-        'options': vars(args),
+        'options': dict(vars(args), snapshot=str(args.snapshot) if args.snapshot else None,
+                        recorded_flight=args.recorded_flight is not None),
+        'recorded_flight_sha256': hashlib.sha256(recorded_payload).hexdigest() if recorded_payload is not None else None,
         'game': str(game),
         'x4_exe_version': exe_ver,
         'x4_exe_sha256': exe_sha,
@@ -1078,13 +1203,19 @@ def main(argv=None):
     ctypes.windll.user32.SetProcessDPIAware()
     try:
         game_mod.create_view(game, view)
-        profile_dir = profile_mod.prepare(
-            args.profile,
-            [*game_mod.dlc_ids(view), EXTENSION_ID],
-            width=args.width, height=args.height, fast=True,
-        )
-        result['trial'] = run_trial(view, profile_dir, out, args, network_dll_bytes)
-        result['outcome'] = 'done'
+        extensions = [*game_mod.dlc_ids(view), EXTENSION_ID]
+        if recorded is not None:
+            profile_dir = profile_mod.prepare_fresh(args.profile, extensions, root=documents,
+                                                     width=args.width, height=args.height, fast=True)
+            copied_save = profile_dir / 'save' / f'{SAVE_SLOT}.xml.gz'
+            with args.snapshot.open('rb') as original, copied_save.open('xb') as copy:
+                shutil.copyfileobj(original, copy)
+            if hashlib.sha256(copied_save.read_bytes()).hexdigest() != args.snapshot_sha256:
+                raise RuntimeError('private world copy differs from the donor')
+        else:
+            profile_dir = profile_mod.prepare(args.profile, extensions, width=args.width, height=args.height, fast=True)
+        result['trial'] = run_trial(view, profile_dir, out, args, network_dll_bytes, recorded=recorded)
+        result['outcome'] = 'failed_checks' if result['trial'].get('passed') is False else 'done'
     except BaseException as exc:
         result['outcome'] = 'error'
         result['error'] = f'{type(exc).__name__}: {exc}'
@@ -1102,6 +1233,10 @@ def main(argv=None):
         result['view_removed'] = not view.exists()
         result['x4_running_after'] = cockpit.x4_running()
         result['lockfile_removed'] = not LOCKFILE.exists()
+        if recorded is not None and result['outcome'] == 'done' and (
+                not result['protected_unchanged'] or not result['view_removed']
+                or result['x4_running_after'] or not result['lockfile_removed']):
+            result['outcome'] = 'failed_checks'
         (out / 'result.json').write_text(json.dumps(result, indent=2, sort_keys=True), encoding='utf-8')
 
     tr = result.get('trial', {})
@@ -1117,7 +1252,7 @@ def main(argv=None):
         'project_error_count': result['project_error_count'],
         'out': str(out),
     }, indent=2))
-    return 0
+    return 1 if result['outcome'] == 'failed_checks' else 0
 
 
 if __name__ == '__main__':

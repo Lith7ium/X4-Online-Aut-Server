@@ -4,6 +4,7 @@
 local M = {}
 local MAX_SEQUENCE = 9007199254740991
 local PI = math.pi
+local MAX_INTERIOR_POINTS, MAX_HISTORY_AGE = 3, 1
 
 local function finite(value)
  return type(value) == 'number' and value == value and value ~= math.huge and value ~= -math.huge
@@ -129,6 +130,71 @@ local function valid_capture_sample(sample, dimensions)
   vector(sample.pose, false, dimensions)
 end
 
+local function history_identity(value)
+ if type(value) ~= 'table' or getmetatable(value) ~= nil then return false end
+ for _, key in ipairs({'epoch', 'generation'}) do
+  local token = value[key]
+  if type(token) ~= 'string' or #token ~= 32 or not token:match('^[0-9a-f]+$') then return false end
+ end
+ return finite(value.index) and value.index % 1 == 0 and value.index >= 1 and value.index <= MAX_SEQUENCE
+end
+
+local function dense_array(value, size)
+ if type(value) ~= 'table' or getmetatable(value) ~= nil or #value ~= size then return false end
+ local count = 0
+ for key in pairs(value) do
+  if type(key) ~= 'number' or key % 1 ~= 0 or key < 1 or key > size then return false end
+  count = count + 1
+ end
+ return count == size
+end
+
+local function continuous_distance(last, pose, time, allowance)
+ local squared = 0
+ for axis = 1, 3 do squared = squared + (pose[axis] - last.pose[axis])^2 end
+ return math.sqrt(squared) <= allowance + speed(last.rate) * (time - last.time)
+end
+
+-- Private opt-in interface. The observer must first assess the full chain
+-- against the held live sample. Points are strict interior wire-shaped rows,
+-- with no copy of either live endpoint and no historical attitude.
+local function bracket_points(identity, bracket, last, last_source_game, sample, allowance)
+ if type(bracket) ~= 'table' or getmetatable(bracket) ~= nil or bracket.trusted ~= true
+     or bracket.epoch ~= identity.epoch or bracket.index ~= identity.index or bracket.generation ~= identity.generation
+     or bracket.frame ~= sample.frame or bracket.version ~= sample.version
+     or bracket.previous_sequence ~= last.sequence or bracket.current_sequence ~= sample.sequence
+     or not last.rate or not sample.real_rate then return nil end
+ local count = sample.sequence - last.sequence - 1
+ if count < 1 or count > MAX_INTERIOR_POINTS or not dense_array(bracket.points, count) then return nil end
+
+ local points, previous, last_game = {}, last, last_source_game
+ for index, row in ipairs(bracket.points) do
+  if not dense_array(row, 9) or row[1] ~= last.sequence + index
+      or not timestamp(row[2]) or row[2] < last_game or row[2] > sample.source_time
+      or not timestamp(row[3]) or row[3] <= previous.time or row[3] >= sample.capture_time
+      or sample.capture_time - row[3] > MAX_HISTORY_AGE then return nil end
+  local pose, rate = {}, {}
+  for axis = 1, 3 do
+   pose[axis], rate[axis] = row[3 + axis], row[6 + axis]
+   if not finite(pose[axis]) or math.abs(pose[axis]) > 1e7
+       or not finite(rate[axis]) or math.abs(rate[axis]) > 5000 then return nil end
+  end
+  if not continuous_distance(previous, pose, row[3], allowance) then return nil end
+  local point = {sequence=row[1], pose=pose, rate=rate, time=row[3]}
+  points[index], previous, last_game = point, point, row[2]
+ end
+ if not continuous_distance(previous, sample.pose, sample.capture_time, allowance) then return nil end
+ return points
+end
+
+local function position_segment(earlier, later, target_time)
+ for _, point in ipairs(later.interior) do
+  if target_time <= point.time then return earlier, point end
+  earlier = point
+ end
+ return earlier, later
+end
+
 -- A wrapped-Euler derivative is useful for extrapolation, but is not an engine
 -- native angular-velocity vector. Samples must have matching frames, increasing
 -- sequence numbers and a positive source-time interval within max_gap. Missing
@@ -154,7 +220,7 @@ function M.new(options)
  assert(type(options) == 'table', 'options must be a table')
  local known = {delay=true, horizon=true, stale=true, teleport_distance=true,
   clock_leak=true, slew=true, dimensions=true, hold_only=true, deferred_arrival=true, clock_basis=true,
-  start_at_first_pair=true}
+  start_at_first_pair=true, history_identity=true}
  for key in pairs(options) do assert(known[key], 'unknown motion option') end
  local cfg = {delay=options.delay or .15, horizon=options.horizon or .35,
   stale=options.stale or .75, teleport_distance=options.teleport_distance or 10000,
@@ -166,6 +232,11 @@ function M.new(options)
  local start_at_first_pair = options.start_at_first_pair
  assert(start_at_first_pair == nil or (type(start_at_first_pair) == 'boolean' and capture_clock),
   'first-contact startup requires capture-clock motion')
+ local identity = options.history_identity
+ if identity ~= nil then
+  assert(capture_clock and history_identity(identity), 'flight history requires capture clock and a fixed identity')
+  identity = {epoch=identity.epoch, index=identity.index, generation=identity.generation}
+ end
  local dimensions = options.dimensions or 6
  assert(not capture_clock or dimensions == 3, 'capture motion requires XYZ dimensions')
  assert(dimensions == 3 or dimensions == 6, 'invalid motion dimensions')
@@ -186,7 +257,7 @@ function M.new(options)
 
  -- The selected remote clock and local observer clock have unrelated origins.
  -- Normalize only the reconstruction timestamp; retain game time for ordering.
- function track:push(sample, arrival)
+ function track:push(sample, arrival, bracket)
   local valid
   if capture_clock then
    valid = valid_capture_sample(sample, dimensions)
@@ -208,12 +279,12 @@ function M.new(options)
    reason = 'frame'
   elseif last and sample_time - last.time > cfg.stale then
    reason = 'gap'
-  elseif last then
-   local distance_squared = 0
-   for index = 1, 3 do distance_squared = distance_squared + (sample.pose[index] - last.pose[index])^2 end
-   local distance = math.sqrt(distance_squared)
-   local allowed_distance = cfg.teleport_distance + speed(last.rate) * (sample_time - last.time)
-   if distance > allowed_distance then reason = 'teleport' end
+  elseif last and not continuous_distance(last, sample.pose, sample_time, cfg.teleport_distance) then
+   reason = 'teleport'
+  end
+  local interior
+  if identity and bracket and last and reason == 'append' then
+   interior = bracket_points(identity, bracket, last, last_source_game, sample, cfg.teleport_distance)
   end
   if reason ~= 'append' then
    -- A new continuous motion segment needs a new source-to-observer clock
@@ -231,7 +302,7 @@ function M.new(options)
   local rate = copy(sample_rate)
   if reason ~= 'append' then rate = nil end
   samples[#samples + 1] = {frame=sample.frame, sequence=sample.sequence, time=sample_time,
-                           pose=copy(sample.pose), rate=rate,
+                           pose=copy(sample.pose), rate=rate, interior=interior,
                            attitude=sample.attitude and M.copy_attitude(sample.attitude),
                            rotation=sample.attitude and quaternion(sample.attitude)}
   version = sample.version
@@ -288,34 +359,49 @@ function M.new(options)
    result.pose = copy(first.pose)
    result.attitude = M.copy_attitude(first.attitude)
    result.source_sequence = first.sequence
+   if capture_clock and target_time == first.time and first.rate then
+    result.measured_velocity = copy(first.rate)
+    result.velocity_sequence = first.sequence
+   end
    return result
   end
 
   for index = 2, #samples do
    local earlier, later = samples[index - 1], samples[index]
    if target_time <= later.time then
-    local fraction = (target_time - earlier.time) / (later.time - earlier.time)
+    local left, right = earlier, later
+    if later.interior then left, right = position_segment(earlier, later, target_time) end
+    local fraction = (target_time - left.time) / (right.time - left.time)
     for dimension = 1, dimensions do
-     local delta = later.pose[dimension] - earlier.pose[dimension]
-     result.pose[dimension] = dimension > 3 and angle(earlier.pose[dimension] + angle(delta) * fraction) or
-      earlier.pose[dimension] + delta * fraction
+     local delta = right.pose[dimension] - left.pose[dimension]
+     result.pose[dimension] = dimension > 3 and angle(left.pose[dimension] + angle(delta) * fraction) or
+      left.pose[dimension] + delta * fraction
     end
     if earlier.rotation then
-     result.attitude = fraction == 1 and M.copy_attitude(later.attitude)
-      or interpolate_attitude(earlier.rotation, later.rotation, fraction)
+     local rotation_fraction = (target_time - earlier.time) / (later.time - earlier.time)
+     result.attitude = rotation_fraction == 1 and M.copy_attitude(later.attitude)
+      or interpolate_attitude(earlier.rotation, later.rotation, rotation_fraction)
     end
     result.phase = 'interpolated'
     result.source_sequence = later.sequence
-    -- At a knot, adjacent segments may have different slopes. Never infer a
-    -- native angular vector from wrapped Euler-coordinate rates.
-    if clock_factor and target_time ~= later.time then
+    -- Adjacent slopes can disagree at a sample. Its recorded flight
+    -- velocity is still known, including for points recovered from a trail.
+    if target_time == right.time then
+     if capture_clock and right.rate then
+      result.measured_velocity = copy(right.rate)
+      result.velocity_sequence = right.sequence
+     end
+    elseif clock_factor then
      local velocity, valid = {}, true
      for dimension = 1, 3 do
-      velocity[dimension] = (later.pose[dimension] - earlier.pose[dimension]) /
-       (later.time - earlier.time) * clock_factor
+      velocity[dimension] = (right.pose[dimension] - left.pose[dimension]) /
+       (right.time - left.time) * clock_factor
       if not finite(velocity[dimension]) or math.abs(velocity[dimension]) > 100000 then valid = false end
      end
-     if valid then result.linear_velocity = velocity end
+     if valid then
+      result.linear_velocity = velocity
+      if clock_factor > 1 then result.positive_slew_factor = clock_factor end
+     end
     end
     return result
    end
@@ -323,6 +409,7 @@ function M.new(options)
 
   local prediction_seconds = math.min(cfg.horizon, math.max(0, target_time - last.time))
   if last.rate then
+   result.prediction_seconds = prediction_seconds
    for dimension = 1, dimensions do
     local value = last.pose[dimension] + last.rate[dimension] * prediction_seconds
     result.pose[dimension] = dimension > 3 and angle(value) or value
@@ -337,7 +424,10 @@ function M.new(options)
      velocity[dimension] = last.rate[dimension] * clock_factor
      if not finite(velocity[dimension]) or math.abs(velocity[dimension]) > 100000 then valid = false end
     end
-    if valid then result.linear_velocity = velocity end
+    if valid then
+     result.linear_velocity = velocity
+     if clock_factor > 1 then result.positive_slew_factor = clock_factor end
+    end
    end
   else
    result.pose = copy(last.pose)

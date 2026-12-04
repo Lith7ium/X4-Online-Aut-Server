@@ -33,6 +33,10 @@ function M.new(options)
  assert(finite(configuration.max_step) and configuration.max_step > 0 and configuration.max_step <= 50000000)
  local step_guard = configuration.step_guard
  assert(step_guard == nil or type(step_guard) == 'function')
+ local needs_write_at_current_pose = configuration.needs_write_at_current_pose
+ assert(needs_write_at_current_pose == nil or type(needs_write_at_current_pose) == 'function')
+ local defer_render = configuration.defer_render
+ assert(defer_render == nil or type(defer_render) == 'function')
  local sample_version = configuration.sample_version
  if sample_version == nil then sample_version = 1 end
  assert(sample_version == 1 or sample_version == 3 or sample_version == 4, 'invalid playback sample version')
@@ -171,7 +175,7 @@ function M.new(options)
    if not fresh_arrival and not previous_write then return end
    local previous_state = state
    stage = 'read'
-   local observed = configuration.read()
+   local observed, read_start, read_end = configuration.read(previous_write ~= nil)
    stage = 'read_pose'
    local actual = copy_pose(observed)
    assert(state == previous_state)
@@ -190,6 +194,7 @@ function M.new(options)
      source_sequence=previous_write.sequence, latest_source_time=previous_write.latest_source_time,
      latest_capture_time=previous_write.latest_capture_time,
      local_time=now, game_time=game_time, elapsed=now-previous_write.local_time,
+     native_read_start=read_start, native_read_end=read_end,
      error=distance(actual, previous_write.target)}, 'readback_record')
     previous_write = nil
     uncertain = false
@@ -198,6 +203,12 @@ function M.new(options)
    if now-fresh_arrival >= configuration.max_age then
     invalidate(now, 'stale')
     return
+   end
+   if defer_render then
+    stage = 'defer_render'
+    local deferred = defer_render()
+    assert(type(deferred) == 'boolean' and state == previous_state)
+    if deferred then return end
    end
    stage = 'render'
    local rendered = assert(buffer:render(now))
@@ -218,7 +229,9 @@ function M.new(options)
    local step = distance(actual, target)
    assert(finite(step) and step <= configuration.max_step
     and (not step_guard or step_guard(actual, target, now, rendered.phase) == true), 'correction too large')
-   if step == 0 and (not follows_attitude or not configuration.attitude_changed(actual, target)) then return end
+   if step == 0 and (not follows_attitude or not configuration.attitude_changed(actual, target)) then
+    if not needs_write_at_current_pose or needs_write_at_current_pose() ~= true then return end
+   end
    check()
    if clock()-fresh_arrival >= configuration.max_age then invalidate(clock(), 'stale'); return end
    uncertain = true -- An exception can follow a partial native effect.

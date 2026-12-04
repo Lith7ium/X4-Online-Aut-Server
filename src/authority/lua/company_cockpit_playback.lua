@@ -4,6 +4,7 @@ local M = {}
 local MAX_STEP = 50
 local FIRST_CONTACT_DISTANCE, FIRST_CONTACT_AGE = 250, .25
 local READBACK_TOLERANCE = 3
+local SPEED_LIMIT_CAP = 5000
 local COCKPIT_SLOTS = {'cockpit', 'cockpit2', 'cockpit3'}
 
 local function dist3(a, b)
@@ -20,10 +21,10 @@ local function watermark(sample, arrival)
             arrival = arrival, version = sample.version}
 end
 
-local function alignment(sample, written_at, first_contact)
+local function alignment(sample, written_at, arrival, first_contact)
     return {target = {x = sample.x, y = sample.y, z = sample.z}, sequence = sample.sequence,
             source_time = sample.source_time, capture_time = sample.capture_time, generation = sample.generation,
-            written_at = written_at, first_contact = first_contact}
+            written_at = written_at, arrival = arrival, first_contact = first_contact}
 end
 
 local function first_contact_matches(previous, sample, arrival, now)
@@ -56,6 +57,9 @@ function M.new(options)
     local factory = options.playback or X4LAN_COMPANY_HULL_PLAYBACK
     local prediction_seconds = assert(factory.MAX_PREDICTION_SECONDS)
     local allow_reacquire_align = options.allow_reacquire_align == true
+    local speed_limit = type(options.wan) == 'table' and options.wan.speed_limit == true
+    local confirmed_alignment
+    local bounded_first_contact = options.trial_first_contact == true and options.continuous_playback == true
 
     -- Shared per-ship ledgers preserve revocation, reacquisition eligibility, and monotone watermarks across slot re-entry.
     local revoked_by_index = options.revoked_by_index or {}
@@ -63,6 +67,7 @@ function M.new(options)
     local last_by_index_gen = options.last_by_index_gen or {}
 
     local binding, session, controller
+    local playback_failure_stage
     local active_index = nil
     local active_generation = nil
     local pending_align, first_contact
@@ -130,6 +135,14 @@ function M.new(options)
         return true
     end
 
+    local function stop_controller()
+        playback_failure_stage = nil
+        if not controller then return end
+        controller:stop()
+        controller = nil
+        if options.on_track_stop then pcall(options.on_track_stop, slot_name) end
+    end
+
     local function poll_velocity_uncertainty(stage)
         if options.adapter and options.adapter.tick then
             pcall(options.adapter.tick, options.adapter)
@@ -144,7 +157,7 @@ function M.new(options)
             if ok_u and u then unc, reason = true, r end
         end
         if unc then
-            if controller then controller:stop(); controller = nil end
+            stop_controller()
             if session then session:close(); session = nil end
             pending_align, first_contact = nil, nil
             return record_velocity_uncertainty(reason, stage)
@@ -157,7 +170,7 @@ function M.new(options)
             -- Its native setter may have succeeded; a second alignment is unsafe.
             closed = true
         end
-        if controller then controller:stop(); controller = nil end
+        stop_controller()
         if session then
             local closed_clean, close_reason = session:close()
             local s_unc, s_reason = false, nil
@@ -196,7 +209,7 @@ function M.new(options)
             options.fault('first_contact_readback_expired')
             return false
         end
-        local actual = session:read()
+        local actual, read_start, read_end = session:read(true)
         if not actual or (initial and not session:first_contact_in_range(actual, pending_align.target)) then
             stop_track()
             options.fault('alignment_read_failed')
@@ -216,6 +229,7 @@ function M.new(options)
             source_sequence = pending_align.sequence,
             source_time = pending_align.source_time,
             capture_time = pending_align.capture_time,
+            native_read_start = read_start, native_read_end = read_end, source_arrival = pending_align.arrival,
             local_time = now,
             game_time = options.game(),
             actual = actual,
@@ -236,8 +250,13 @@ function M.new(options)
             emit('first_contact_confirmed', {index = rec.index, error = err, sequence = rec.source_sequence})
             return true
         end
+        local aligned_binding = binding
         -- Close the alignment session so the next velocity sample opens a fresh controller on this aligned pose.
         stop_track()
+        if speed_limit and recorded == true and type(rec.capture_time) == 'number'
+                and rec.capture_time >= 0 and rec.capture_time <= 1e12 then
+            confirmed_alignment = {binding = aligned_binding, written_at = now - elapsed, capture_time = rec.capture_time}
+        end
         emit('reacquire_aligned_confirmed', {
             index = rec.index, error = err, elapsed = elapsed, sequence = rec.source_sequence,
         })
@@ -247,11 +266,12 @@ function M.new(options)
     local function retire(reason)
         local idx = binding and binding.index or active_index
         local uncertain = controller and controller:outcome_uncertain() == true
+        local stage = playback_failure_stage
         stop_track()
         if uncertain then
             closed = true
             if not velocity_cleanup_uncertain then
-                emit('closed_uncertain', {index = idx, reason = reason})
+                emit('closed_uncertain', {index = idx, reason = reason, stage = stage})
             end
             return
         end
@@ -262,10 +282,11 @@ function M.new(options)
             emit('stale_5s', {index = idx, reason = reason})
         elseif reason == 'correction_out_of_bounds' then
             stats.refusals_over_50m = stats.refusals_over_50m + 1
+            if idx and speed_limit then reacquire_by_index[idx] = true end
             emit('refused_over_50m', {index = idx, reason = reason})
         else
             if idx then reacquire_by_index[idx] = true end
-            emit('track_stopped', {index = idx, reason = reason})
+            emit('track_stopped', {index = idx, reason = reason, stage = stage})
         end
     end
 
@@ -275,24 +296,51 @@ function M.new(options)
         active_generation = verified.generation
     end
 
-    local function new_controller(verified, active_session, sample_version, start_at_first_pair)
+    local function reacquire_limit(verified, sample, now)
+        local aligned = confirmed_alignment
+        local v = sample.real_velocity
+        if not aligned or not same_hull(verified, aligned.binding)
+                or verified.generation ~= aligned.binding.generation or type(v) ~= 'table'
+                or not (now - aligned.written_at < prediction_seconds)
+                or type(sample.capture_time) ~= 'number'
+                or not (sample.capture_time >= aligned.capture_time and sample.capture_time <= 1e12) then
+            return MAX_STEP
+        end
+        local squared = 0
+        for _, axis in ipairs({'x', 'y', 'z'}) do
+            local rate = v[axis]
+            if type(rate) ~= 'number' or not (math.abs(rate) <= SPEED_LIMIT_CAP) then return MAX_STEP end
+            squared = squared + rate * rate
+        end
+        local gap = math.max(0, now - aligned.written_at, sample.capture_time - aligned.capture_time)
+        return factory.speed_correction_limit(math.sqrt(squared), gap), now - gap
+    end
+
+    local function new_controller(verified, active_session, sample_version, start_at_first_pair, anchored_start, aligned_at)
+        playback_failure_stage = nil
         stats.binds = stats.binds + 1
         local continuous = options.continuous_playback == true and active_session.tracks_active_pilot
             and active_session:tracks_active_pilot()
         return assert(factory.new({
             enabled = true, own_index = own_index, binding = verified, velocity_steps = true,
             continuous_playback = continuous,
+            flight_trail_trial = options.flight_trail_trial == true,
+            wan_speed_limit = speed_limit,
+            wan_confirmed_write_at = aligned_at,
             native_velocity = options.native_velocity == true,
             acknowledged_velocity = options.native_velocity == true and function()
                 return active_session.acknowledged_velocity and active_session:acknowledged_velocity() or nil
             end or nil,
-            sample_version = sample_version, start_at_first_pair = start_at_first_pair,
+            sample_version = sample_version, start_at_first_pair = start_at_first_pair, anchored_start = anchored_start,
             clock = options.clock, game = options.game, paused = options.paused,
             guard = function() return active_session:guard() end,
-            read = function() return active_session:read() end,
-            write = function(_, target, before, recheck, attitude, linear_velocity)
+            defer_render = options.native_velocity == true and active_session.defer_render
+                and function() return active_session:defer_render() end or nil,
+            read = function(_, timed) return active_session:read(timed) end,
+            write = function(_, target, before, recheck, attitude, linear_velocity, startup_step)
                 local ok, outside_native_limit, dispatch = active_session:write(
-                    target, before, recheck, attitude, continuous, linear_velocity)
+                    target, before, recheck, attitude, continuous, linear_velocity, startup_step,
+                    speed_limit and not continuous and SPEED_LIMIT_CAP or nil)
                 if ok == true then stats.writes = stats.writes + 1 end
                 return ok, outside_native_limit, dispatch
             end,
@@ -304,16 +352,38 @@ function M.new(options)
                 if ev.kind == 'readback' then
                     if active_session.confirm_motion and not active_session:confirm_motion() then return false end
                     stats.readbacks = stats.readbacks + 1
+                    if options.on_verified_readback then pcall(options.on_verified_readback, ev) end
                 end
                 return true
             end,
             fault = function(reason, uncertain, stage)
+                if reason == 'playback_failed' and type(stage) == 'string' and #stage <= 32
+                        and stage:match('^[a-z][a-z_]*$') then
+                    playback_failure_stage = stage
+                end
                 if reason == 'correction_out_of_bounds' then
                     stats.refusals_over_50m = stats.refusals_over_50m + 1
                 end
                 options.fault(reason, uncertain, stage)
             end,
         }))
+    end
+
+    local function start_anchored(verified, native_session, previous, sample, arrival)
+        local track = new_controller(verified, native_session, sample.version, true, true)
+        local ok, reason = track:push(verified, previous.baseline, previous.arrival)
+        if ok then ok, reason = track:push(verified, sample, arrival) end
+        if not ok then
+            track:stop()
+            native_session:close()
+            return false, reason
+        end
+        if native_session.verify_baseline then native_session:verify_baseline(previous.position) end
+        accept_binding(verified)
+        controller, session = track, native_session
+        reacquire_by_index[verified.index] = false
+        last_by_index_gen[watermark_key(verified.index, verified.generation)] = watermark(sample, arrival)
+        return true, 'anchored_pair'
     end
 
     local function start_first_contact(verified, native_session, previous, sample, arrival)
@@ -338,8 +408,7 @@ function M.new(options)
         accept_binding(verified)
         controller, session = candidate, native_session
         stats.alignments = stats.alignments + 1
-        pending_align = alignment(sample, options.clock(), true)
-        pending_align.arrival = arrival
+        pending_align = alignment(sample, options.clock(), arrival, true)
         last_by_index_gen[watermark_key(verified.index, verified.generation)] = watermark(sample, arrival)
         return true, 'aligned'
     end
@@ -555,23 +624,33 @@ function M.new(options)
             local align_allowed = reacquire_by_index[ship_index] == true or replacing_generation
             local previous = first_contact
             first_contact = nil
-            if gap > MAX_STEP then
-                local initial = previous and not align_allowed and gap <= FIRST_CONTACT_DISTANCE
-                    and previous.serial == serial and same_hull(previous, probe_binding)
-                    and previous.generation == sample.generation
+            local limit, aligned_at = reacquire_limit(probe_binding, sample, now)
+            if gap > limit then
+                local matching_contact = previous and not align_allowed and previous.serial == serial
+                    and (previous.baseline or gap <= FIRST_CONTACT_DISTANCE)
+                    and same_hull(previous, probe_binding) and previous.generation == sample.generation
                     and first_contact_matches(previous, sample, arrival, now)
-                if initial then
+                if matching_contact and previous.baseline
+                        and sample.sequence == previous.baseline.sequence + 1
+                        and sample.epoch == observed.epoch and sample.index == observed.index
+                        and sample.sector_macro == observed.sector_macro
+                        and dist3(actual, previous.position) <= READBACK_TOLERANCE
+                        and temp_session.in_radar and temp_session:in_radar(actual, sample) then
+                    return start_anchored(probe_binding, temp_session, previous, sample, arrival)
+                end
+                if matching_contact and gap <= FIRST_CONTACT_DISTANCE then
                     return start_first_contact(probe_binding, temp_session, previous, sample, arrival)
                 end
                 if not align_allowed or not allow_reacquire_align or type(temp_session.align) ~= 'function' then
                     temp_session:close()
                     stats.refusals_over_50m = stats.refusals_over_50m + 1
                     emit('refused_over_50m', {
-                        index = ship_index, dist = gap, max_step = MAX_STEP, stage = 'reacquire',
+                        index = ship_index, dist = gap, max_step = limit, stage = 'reacquire',
                     })
                     return false, 'correction_out_of_bounds'
                 end
                 -- Strictly ONE authorized post-loss/post-withdrawal alignment per episode for this ship.
+                confirmed_alignment = nil
                 reacquire_by_index[ship_index] = false
                 local ok_align = temp_session:align({x = sample.x, y = sample.y, z = sample.z})
                 if ok_align ~= true then
@@ -584,7 +663,7 @@ function M.new(options)
                 session = temp_session
                 stats.alignments = stats.alignments + 1
                 stats.reacquisitions = stats.reacquisitions + 1
-                pending_align = alignment(sample, now, false)
+                pending_align = alignment(sample, now, arrival, false)
                 last_by_index_gen[wkey] = watermark(sample, arrival)
                 emit('reacquire_aligned', {
                     index = ship_index, dist = gap, sequence = sample.sequence,
@@ -603,6 +682,15 @@ function M.new(options)
                         first_contact = probe_binding
                         first_contact.position = {x = sample.x, y = sample.y, z = sample.z}
                         first_contact.arrival, first_contact.capture_time = arrival, sample.capture_time
+                        if bounded_first_contact and not last and sample.version == 4 and gap <= READBACK_TOLERANCE then
+                            first_contact.baseline = {
+                                version = sample.version, epoch = sample.epoch, index = sample.index,
+                                sector_macro = sample.sector_macro, generation = sample.generation,
+                                sequence = sample.sequence, source_time = sample.source_time, capture_time = sample.capture_time,
+                                x = sample.x, y = sample.y, z = sample.z,
+                                attitude = X4LAN_MOTION_BUFFER.copy_attitude(sample.attitude),
+                            }
+                        end
                     end
                 else
                     accept_binding(probe_binding)
@@ -611,7 +699,7 @@ function M.new(options)
                 last_by_index_gen[wkey] = watermark(sample, arrival)
                 return true, 'baseline_recorded'
             end
-            local candidate = new_controller(probe_binding, temp_session, sample.version)
+            local candidate = new_controller(probe_binding, temp_session, sample.version, nil, nil, aligned_at)
             local ok, reason = candidate:push(probe_binding, sample, arrival)
             if not ok then
                 candidate:stop()
@@ -620,6 +708,7 @@ function M.new(options)
             end
             accept_binding(probe_binding)
             controller, session = candidate, temp_session
+            confirmed_alignment = nil
             if align_allowed then
                 stats.reacquisitions = stats.reacquisitions + 1
                 emit('reacquired_direct', {
@@ -663,12 +752,16 @@ function M.new_multi(options)
             playback = options.playback,
             trial_first_contact = options.trial_first_contact,
             continuous_playback = options.continuous_playback,
+            wan = options.wan,
+            flight_trail_trial = options.flight_trail_trial == true,
             native_velocity = options.native_velocity == true,
             adapter = adapter,
             clock = options.clock,
             game = options.game,
             paused = options.paused,
             record = options.record,
+            on_verified_readback = options.on_verified_readback,
+            on_track_stop = options.on_track_stop,
             fault = function(reason, uncertain, stage)
                 if options.fault then options.fault(reason, uncertain, stage, name) end
             end,
@@ -754,6 +847,83 @@ function M.new_multi(options)
     return api
 end
 
+-- Cumulative, fixed-size summary per bound slot. The final bucket
+-- contains all intervals above the last finite upper bound.
+local cadence_limits_ms = {25, 50, 100, 200, 500, 1000, 2000, 5000}
+local function make_apply_cadence()
+    local tracks = {}
+    local function flush(slot)
+        local track = tracks[slot]
+        if not track or not track.changed then return end
+        local function percentile(fraction)
+            if track.intervals == 0 then return 'none' end
+            local rank, seen = math.ceil(track.intervals * fraction), 0
+            for i, limit in ipairs(cadence_limits_ms) do
+                seen = seen + (track.buckets[i] or 0)
+                if seen >= rank then return limit end
+            end
+            return '>5000'
+        end
+        DebugError(string.format(
+            '[X4LAN] AUTH_COMPANY_COCKPIT_APPLY_CADENCE slot=%s index=%d generation=%s serial=%.0f segment=%d'
+            .. ' distinct=%d same_source=%d same_source_moved=%d intervals=%d'
+            .. ' median_bucket_ms=%s p95_bucket_ms=%s max_ms=%.3f',
+            slot, track.index, track.generation, track.serial, track.segment,
+            track.distinct, track.same_source, track.same_source_moved, track.intervals,
+            tostring(percentile(.50)), tostring(percentile(.95)), track.maximum))
+        track.changed = false
+    end
+    local segments = 0
+    local function record(event)
+        local now, slot = event.native_read_end, event.slot
+        if type(now) ~= 'number' or not (now >= 0 and now < math.huge) then return end
+        local seq = event.input_sequence or event.source_sequence
+        local track = tracks[slot]
+        if not track or track.serial ~= event.serial or track.epoch ~= event.epoch
+                or track.index ~= event.index or track.generation ~= event.generation
+                or track.sector ~= event.sector_macro then
+            flush(slot)
+            segments = segments + 1
+            tracks[slot] = {serial = event.serial, epoch = event.epoch, index = event.index,
+                generation = event.generation, sector = event.sector_macro, segment = segments,
+                source_seq = seq, source_at = now, last_at = now, next_log = now + 5,
+                distinct = 1, same_source = 0, same_source_moved = 0, actual = event.actual,
+                intervals = 0, maximum = 0, buckets = {}, changed = true}
+            return
+        end
+        if now <= track.last_at or seq < track.source_seq then return end
+        track.last_at, track.changed = now, true
+        if seq == track.source_seq then
+            track.same_source = track.same_source + 1
+            if dist3(track.actual, event.actual) > .001 then
+                track.same_source_moved = track.same_source_moved + 1
+            end
+        else
+            local ms = (now - track.source_at) * 1000
+            track.source_seq, track.source_at = seq, now
+            track.distinct = track.distinct + 1
+            track.intervals = track.intervals + 1
+            track.maximum = math.max(track.maximum, ms)
+            for i, limit in ipairs(cadence_limits_ms) do
+                if ms <= limit then
+                    track.buckets[i] = (track.buckets[i] or 0) + 1
+                    break
+                end
+            end
+        end
+        track.actual = event.actual
+        if now >= track.next_log then
+            track.next_log = now + 5
+            flush(slot)
+        end
+    end
+    local function stop(slot)
+        flush(slot)
+        tracks[slot] = nil
+    end
+    return record, stop
+end
+
 local function make_x4_record(readers_by_slot, clock)
     local tracks = {}
     local function decimal(value) return ('%.17g'):format(value) end
@@ -769,7 +939,7 @@ local function make_x4_record(readers_by_slot, clock)
             track = {
                 serial = event.serial, epoch = event.epoch, sector = event.sector_macro,
                 index = event.index, generation = event.generation,
-                origin = event.actual, count = 0, last_logged_at = 0,
+                origin = event.actual, count = 0, last_logged_at = 0, readbacks_since_log = 0,
             }
             tracks[slot_name] = track
         end
@@ -780,6 +950,15 @@ local function make_x4_record(readers_by_slot, clock)
         if not alignment and event.kind ~= 'readback' then return true end
 
         local now = clock()
+        if alignment then
+            track.readbacks_since_log, track.previous_readback_at, track.max_readback_gap = 0, nil, nil
+        else
+            track.readbacks_since_log = track.readbacks_since_log + 1
+            if track.previous_readback_at then
+                track.max_readback_gap = math.max(track.max_readback_gap or 0, now - track.previous_readback_at)
+            end
+            track.previous_readback_at = now
+        end
         if alignment or track.count < 3 or now - track.last_logged_at >= 0.5 then
             track.last_logged_at = now
             track.count = track.count + 1
@@ -788,6 +967,7 @@ local function make_x4_record(readers_by_slot, clock)
             local fields = {
                 '[X4LAN] AUTH_COMPANY_COCKPIT_READBACK', 'slot=' .. slot_name,
                 'kind=' .. event.kind, 'mode=' .. tostring(mode),
+                'pose_readbacks_since_log=' .. track.readbacks_since_log,
                 'ship=' .. event.code, 'epoch=' .. event.epoch, 'index=' .. event.index,
                 'sector=' .. event.sector_macro, 'generation=' .. event.generation,
                 'serial=' .. ('%.0f'):format(event.serial),
@@ -796,6 +976,18 @@ local function make_x4_record(readers_by_slot, clock)
                 'target=' .. coordinates(event.target), 'actual=' .. coordinates(event.actual),
                 'error=' .. decimal(event.error), 'displacement=' .. decimal(dist3(event.actual, track.origin)),
             }
+            local read_start, read_end = event.native_read_start, event.native_read_end
+            if type(read_start) == 'number' and type(read_end) == 'number'
+                    and read_start >= 0 and read_end >= read_start and read_end < math.huge then
+                -- These and the launcher arrival are observer-host monotonic
+                -- times. capture_time belongs to the remote source host.
+                fields[#fields + 1] = 'native_read_start_observer_monotonic_s=' .. decimal(read_start)
+                fields[#fields + 1] = 'native_read_end_observer_monotonic_s=' .. decimal(read_end)
+                if type(event.source_arrival) == 'number' and event.source_arrival >= 0
+                        and event.source_arrival < math.huge then
+                    fields[#fields + 1] = 'source_arrival_observer_monotonic_s=' .. decimal(event.source_arrival)
+                end
+            end
             if event.continuous_playback then
                 fields[#fields + 1] = 'playback=continuous'
                 fields[#fields + 1] = 'input_sequence=' .. event.input_sequence
@@ -813,6 +1005,10 @@ local function make_x4_record(readers_by_slot, clock)
                         table.concat({decimal(angles.yaw), decimal(angles.pitch), decimal(angles.roll)}, ',')
                 end
             end
+            if track.max_readback_gap then
+                fields[#fields + 1] = 'max_pose_readback_gap_s=' .. decimal(track.max_readback_gap)
+            end
+            track.readbacks_since_log, track.max_readback_gap = 0, nil
             DebugError(table.concat(fields, ' '))
         end
         return true
@@ -825,16 +1021,24 @@ function M.new_x4(config, pinned, cockpit_reader, guard, clock)
     local native_velocity = config.cockpit_native_velocity == true
     local velocity = native_velocity and assert(X4LAN_COMPANY_COCKPIT_VELOCITY).new_x4({
         enabled = true, slot = 'cockpit', pinned = pinned, own_index = config.index, clock = clock,
+        trial_5000 = config.trial_cockpit_native_velocity_5000 == true,
+        trial_cap_positive_slew = config.trial_cockpit_cap_positive_slew == true,
     }) or nil
     local adapter = X4LAN_COMPANY_HULL_PLAYBACK_X4.new_x4({
         enabled = true, pinned = pinned, own_index = config.index, observer = cockpit_reader,
-        guard = guard, velocity = velocity,
+        guard = guard, velocity = velocity, read_clock = clock,
     })
+    local on_verified_readback, on_track_stop
+    if config.flight_trail_trial == true then
+        on_verified_readback, on_track_stop = make_apply_cadence()
+    end
     return M.new({
         enabled = true,
         slot = 'cockpit',
         own_index = config.index,
         target_index = config.playback_index,
+        wan = {speed_limit = config.trial_cockpit_speed_limit == true},
+        flight_trail_trial = config.flight_trail_trial == true,
         allow_reacquire_align = true,
         native_velocity = native_velocity,
         trial_first_contact = config.trial_first_contact == true,
@@ -843,6 +1047,8 @@ function M.new_x4(config, pinned, cockpit_reader, guard, clock)
         game = function() return ffi.C.GetCurrentGameTime() end,
         paused = function() return ffi.C.IsGamePaused() end,
         record = make_x4_record({cockpit = cockpit_reader}, clock),
+        on_verified_readback = on_verified_readback,
+        on_track_stop = on_track_stop,
         fault = function(reason) DebugError('[X4LAN] AUTH_COMPANY_COCKPIT_STOP ' .. tostring(reason)) end,
         on_event = function(kind, detail)
             local parts = {'[X4LAN] AUTH_COMPANY_COCKPIT_EVENT', 'kind=' .. tostring(kind)}
@@ -857,26 +1063,34 @@ function M.new_multi_x4(config, pinned, cockpit_readers, guard, clock)
     ffi.cdef[[double GetCurrentGameTime(void); bool IsGamePaused(void);]]
     local native_velocity = config.cockpit_native_velocity == true
     local slot_names, adapters = {}, {}
-    local exclusive_claims = {by_actor = {}, by_slot = {}, fenced_actors = {}}
+    local exclusive_claims = {by_actor = {}, by_slot = {}, fenced_actors = {}, fenced_indices = {}}
     for _, name in ipairs(COCKPIT_SLOTS) do
         local reader = cockpit_readers[name]
         if reader ~= nil then
             slot_names[#slot_names + 1] = name
             local velocity = native_velocity and assert(X4LAN_COMPANY_COCKPIT_VELOCITY).new_x4({
                 enabled = true, slot = name, pinned = pinned, own_index = config.index, clock = clock,
+                trial_5000 = config.trial_cockpit_native_velocity_5000 == true,
+                trial_cap_positive_slew = config.trial_cockpit_cap_positive_slew == true,
             }) or nil
             adapters[name] = X4LAN_COMPANY_HULL_PLAYBACK_X4.new_x4({
                 enabled = true, pinned = pinned, own_index = config.index, observer = reader,
-                guard = guard, velocity = velocity, exclusive_claims = exclusive_claims,
+                guard = guard, velocity = velocity, exclusive_claims = exclusive_claims, read_clock = clock,
             })
         end
     end
-    return M.new_multi({
+    local on_verified_readback, on_track_stop
+    if config.flight_trail_trial == true then
+        on_verified_readback, on_track_stop = make_apply_cadence()
+    end
+    local playback = M.new_multi({
         enabled = true,
         slot_names = slot_names,
         own_index = config.index,
         allow_reacquire_align = true,
         continuous_playback = config.cockpit_continuous_playback == true,
+        wan = {speed_limit = config.trial_cockpit_speed_limit == true},
+        flight_trail_trial = config.flight_trail_trial == true,
         native_velocity = native_velocity,
         trial_first_contact = config.trial_first_contact == true,
         adapters = adapters,
@@ -884,6 +1098,8 @@ function M.new_multi_x4(config, pinned, cockpit_readers, guard, clock)
         game = function() return ffi.C.GetCurrentGameTime() end,
         paused = function() return ffi.C.IsGamePaused() end,
         record = make_x4_record(cockpit_readers, clock),
+        on_verified_readback = on_verified_readback,
+        on_track_stop = on_track_stop,
         fault = function(reason, _, _, slot_name)
             DebugError('[X4LAN] AUTH_COMPANY_COCKPIT_STOP slot=' .. tostring(slot_name or 'cockpit') .. ' ' .. tostring(reason))
         end,
@@ -893,6 +1109,12 @@ function M.new_multi_x4(config, pinned, cockpit_readers, guard, clock)
             DebugError(table.concat(parts, ' '))
         end,
     })
+    if native_velocity then
+        function playback:radar_placement_released(index, actor)
+            return X4LAN_COMPANY_HULL_PLAYBACK_X4.radar_placement_released(exclusive_claims, index, actor)
+        end
+    end
+    return playback
 end
 
 X4LAN_COMPANY_COCKPIT_PLAYBACK = M

@@ -18,6 +18,8 @@ declare('bool IsPlayerValid(void);')
 declare('bool IsGamePaused(void);')
 declare('bool IsHUDActive(void);')
 declare('bool IsStartmenu(void);')
+declare('void ReloadSaveList(void);')
+declare('bool IsSaveListLoadingComplete(void);')
 declare('bool IsValidComponent(UniverseID);')
 declare('bool IsComponentOperational(UniverseID);')
 declare('UniverseID GetPlayerControlledShipID(void);')
@@ -143,7 +145,7 @@ local function on_probe_result(_, raw)
         }
         own_u64 = assert(resolve.parse_hex(world.own_actor))
         remote_u64 = assert(resolve.parse_hex(world.remote_actor))
-        local ok_save = pcall(SaveGame, cfg.save_slot, 'Neon cockpit velocity trial')
+        local ok_save = not cfg.copied_world and pcall(SaveGame, cfg.save_slot, 'Neon cockpit velocity trial')
         save_started_at = udp.monotonic()
         phase = 'saving'
         log('setup_ok', {
@@ -173,7 +175,7 @@ local function start_genuine_receiver()
             and C.GetPlayerContainerID() == own_u64
     end
     multi_obs = assert(X4LAN_COMPANY_COCKPIT_OBSERVER.new_multi_x4(pinned, 1, guard, {
-        max_pilots = 3, clock = udp.monotonic,
+        max_pilots = 3, clock = udp.monotonic, read_radar_range = cfg.recorded_flight == true,
     }))
     local motion_cfg = {
         index = 1,
@@ -181,6 +183,7 @@ local function start_genuine_receiver()
         cockpit_max_pilots = 3,
         cockpit_continuous_playback = true,
         cockpit_native_velocity = true,
+        trial_cockpit_native_velocity_5000 = cfg.trial_5000 == true,
     }
     playback_ctrl = assert(X4LAN_COMPANY_COCKPIT_PLAYBACK.new_multi_x4(
         motion_cfg, pinned, multi_obs.readers, guard, udp.monotonic))
@@ -247,6 +250,9 @@ local function begin_cmd(cmd)
             local payload = {
                 status = 'ok',
                 md_age = f[9],
+                md_actor = f[4],
+                md_zone = f[6],
+                md_sector = f[7],
                 md_xyz = f[10],
                 md_local_vel = f[11],
                 md_sec_vel = ('%.6f,%.6f,%.6f'):format(vx, vy, vz),
@@ -267,6 +273,10 @@ local function begin_cmd(cmd)
                 pb_reacq = tostring(st_c.reacquisitions or 0),
                 pb_over50 = tostring(st_c.refusals_over_50m or 0),
             }
+            if cfg.recorded_flight then
+                local range = multi_obs and multi_obs.readers.cockpit:current_radar_range(2)
+                if range then payload.radar_range_m = tostring(range) end
+            end
             for k, v in pairs(hud) do payload[k] = v end
             finish_cmd(cmd, payload)
         end)
@@ -309,15 +319,31 @@ local function on_frame()
     if phase == 'boot' then
         if not launched and C.IsStartmenu() and now - boot_started >= 1.0 then
             launched = true
-            NewGame(cfg.gamestart)
+            if cfg.copied_world then
+                C.ReloadSaveList()
+                phase = 'wait_save_list'
+            else
+                NewGame(cfg.gamestart)
+            end
         elseif not C.IsStartmenu() and C.IsPlayerValid() and not C.IsGamePaused() and C.GetPlayerControlledShipID() ~= 0 then
             req_counter = req_counter + 1
             setup_req_id = 'setup-' .. tostring(req_counter)
             phase = 'setup_wait'
             AddUITriggeredEvent('X4AuthorityCockpitVelProbe', 'Setup', {
-                request_id = setup_req_id, epoch = cfg.epoch,
+                request_id = setup_req_id, epoch = cfg.epoch, reuse = cfg.copied_world == true,
             })
         end
+        return
+    end
+    if phase == 'wait_save_list' then
+        if not C.IsSaveListLoadingComplete() then return end
+        local count = 0
+        for _, entry in pairs(GetSaveList({[cfg.save_slot] = true})) do
+            if entry.filename == cfg.save_slot then count = count + 1 end
+        end
+        assert(count == 1, 'private donor is missing from the save list')
+        phase = 'boot'
+        LoadGame(cfg.save_slot)
         return
     end
     if phase == 'saving' then

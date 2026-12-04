@@ -2,6 +2,7 @@
 local M = {}
 local SCREEN = 'X4AuthorityCompanyCockpitObserver'
 local INTERVAL, FRESHNESS = 0.15, 0.45
+local CONTACT_FRESHNESS, MAX_CONTACT_RANGE = 0.25, 100000000
 local MAX_INDEX = 200000
 local MAX_PILOTS = 3
 local COCKPIT_SLOTS = {'cockpit', 'cockpit2', 'cockpit3'}
@@ -208,11 +209,13 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
 
     local pending, last, next_poll
     local slots, roster = {}, {}
+    local contact_scope, contact_revision = nil, 0
     local sequence = 0
     local closed = false
 
     local function clear_all()
         for k = 1, max_pilots do slots[k] = nil end
+        contact_scope = nil
     end
 
     local function inspect()
@@ -227,7 +230,13 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
         last = now
         local ok, probe = pcall(engine.probe)
         if not ok then probe = nil end
-        if pending and (now >= pending.deadline or probe == nil) then
+        if contact_scope and (not probe or probe.own_actor ~= contact_scope.actor
+                or probe.own_sector ~= contact_scope.sector
+                or now - contact_scope.requested_at > CONTACT_FRESHNESS) then
+            contact_scope = nil
+        end
+        if pending and (now >= pending.deadline or probe == nil or (engine.read_contact_scope
+                and (probe.own_actor ~= pending.probe.own_actor or probe.own_sector ~= pending.probe.own_sector))) then
             pending = nil
         end
         if probe == nil then
@@ -259,7 +268,7 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
     local function receive(_, row)
         if not pending or type(row) ~= 'string' or row:sub(1, #pending.id + 1) ~= pending.id .. '|' then return end
         local request = pending
-        local probe = inspect()
+        local probe, now = inspect()
         local eligible = pending == request and probe ~= nil
         pending = nil
         if not eligible or #row > 1024 then clear_all(); return end
@@ -269,6 +278,12 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             radar_range = tonumber(meters)
             if not radar_range or radar_range >= math.huge then clear_all(); return end
             row = response
+        end
+        local scope_sector, scope_radius
+        if engine.read_contact_scope then
+            local response, sector, meters = row:match('^(.*)|([^|]+)|(%d+)$')
+            if not response then clear_all(); return end
+            row, scope_sector, scope_radius = response, sector, tonumber(meters)
         end
         local id, actual_epoch, status, count_text, entries_text =
             row:match('^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]*)$')
@@ -280,6 +295,18 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             return
         end
         local candidates = {}
+        if engine.read_contact_scope then
+            if valid_sector(scope_sector) and scope_radius and scope_radius > 0 and scope_radius <= MAX_CONTACT_RANGE
+                    and now - request.requested_at <= CONTACT_FRESHNESS
+                    and probe.own_actor and probe.own_actor == request.probe.own_actor
+                    and scope_sector == request.probe.own_sector and scope_sector == probe.own_sector then
+                if not contact_scope then contact_revision = contact_revision + 1 end
+                contact_scope = {actor = probe.own_actor, sector = scope_sector, radius = scope_radius,
+                                 requested_at = request.requested_at}
+            else
+                contact_scope = nil
+            end
+        end
         local seen_index, seen_actor = {}, {}
         if reported > 0 and entries_text ~= '' and entries_text ~= '-' then
             for chunk in (entries_text .. ';'):gmatch('([^;]*);') do
@@ -367,10 +394,11 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             sequence = sequence + 1
             next_poll = now + INTERVAL
             local id = nonce .. '-m-' .. tostring(sequence)
-            pending = {id = id, probe = probe, deadline = now + FRESHNESS}
+            pending = {id = id, probe = probe, requested_at = now, deadline = now + FRESHNESS}
             local ok, issued = pcall(engine.issue, {
                 request_id = id, epoch = epoch, count = count, own = own_index,
                 read_radar_range = engine.read_radar_range,
+                read_contact_scope = engine.read_contact_scope,
                 mode = 'multi', max_pilots = max_pilots, hud_mode = probe.hud_mode or 'none',
                 pilot1 = roster[1] or 0, pilot2 = roster[2] or 0, pilot3 = roster[3] or 0,
             })
@@ -437,6 +465,17 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
     local multi = {
         slot_names = slot_names,
         readers = readers,
+        current_contact_scope = function()
+            inspect()
+            if contact_scope then
+                return {sector_macro = contact_scope.sector, radar_range_m = contact_scope.radius,
+                        requested_at = contact_scope.requested_at, revision = contact_revision,
+                        own_actor = contact_scope.actor, own_index = own_index}
+            end
+        end,
+        clear_contact_scope = function()
+            if engine.read_contact_scope then pending, contact_scope = nil, nil end
+        end,
         close = function()
             closed, pending = true, nil
             clear_all()
@@ -633,6 +672,12 @@ local function make_x4_helpers(registry_ready)
     return {
         resolve = resolve,
         cockpit_view = cockpit_view,
+        cockpit_sector = function(cockpit)
+            local sector = C.GetContextByClass(cockpit, 'sector', false)
+            if sector == 0 or not C.IsValidComponent(sector) then return nil end
+            local ref = native_ref(sector)
+            return ref and GetComponentData(ref, 'macro') or nil
+        end,
         probe_hud = probe_hud,
         verify_radar_actor = verify_radar_actor,
         validate_actor = validate_actor,
@@ -687,10 +732,12 @@ function M.new_multi_x4(pinned, own_index, registry_ready, options)
         local cockpit, map_open = h.cockpit_view()
         if not cockpit then h.clear_hud(); return nil end
         local hud_hull, hud_mode = h.probe_hud(cockpit, map_open)
-        return {mode = 'multi', hud_hull = hud_hull, hud_mode = hud_mode}
+        return {mode = 'multi', hud_hull = hud_hull, hud_mode = hud_mode, own_actor = cockpit,
+                own_sector = options.read_contact_scope and h.cockpit_sector(cockpit) or nil}
     end
     return M.new_multi(pinned, own_index, max_pilots, {
         read_radar_range = options.read_radar_range == true or nil,
+        read_contact_scope = options.read_contact_scope == true or nil,
         clock = options.clock or GetCurRealTime,
         probe = probe,
         parse_actor = h.resolve.parse_hex,

@@ -11,18 +11,27 @@
     <set_value name="$r" exact="event.param3"/>
     <do_if value="$r.$request_id? and $r.$epoch?">
      <set_value name="$epoch" exact="$r.$epoch"/>
-     <set_value name="md.X4AuthorityShipRegistry.State.$epoch" exact="$epoch"/>
-     <set_value name="md.X4AuthorityShipRegistry.State.$faulted" exact="false"/>
+     <do_if value="@$r.$reuse != true">
+      <set_value name="md.X4AuthorityShipRegistry.State.$epoch" exact="$epoch"/>
+      <set_value name="md.X4AuthorityShipRegistry.State.$faulted" exact="false"/>
+     </do_if>
      <do_if value="md.X4AuthorityShipRegistry.State.$epoch == $epoch and not @md.X4AuthorityShipRegistry.State.$faulted and @player.controlled.isclass.ship and @player.sector.isclass.sector">
       <set_value name="$own" exact="player.controlled"/>
       <set_value name="$sec" exact="player.sector"/>
-      <create_ship name="$remote" macro="macro.ship_arg_s_fighter_03_a_macro" sector="$sec" seed="7427">
-       <owner exact="faction.player" overridenpc="true"/>
-       <loadout><level exact="1.0"/><variation exact="0"/></loadout>
-       <position object="$own" x="0m" y="0m" z="1200m"/>
-       <rotation yaw="0deg" pitch="0deg" roll="0deg"/>
-      </create_ship>
-      <do_if value="@$remote.isoperational and $remote.owner == faction.player and not $remote.pilot.exists and not $remote.assignedpilot.exists and $remote.sector == $sec and @$remote.parent.isclass.zone">
+      <do_if value="@$r.$reuse == true">
+       <do_if value="@md.X4AuthorityShipRegistry.State.$ships.{1} == $own">
+        <set_value name="$remote" exact="@md.X4AuthorityShipRegistry.State.$ships.{2}"/>
+       </do_if>
+      </do_if>
+      <do_else>
+       <create_ship name="$remote" macro="macro.ship_arg_s_fighter_03_a_macro" sector="$sec" seed="7427">
+        <owner exact="faction.player" overridenpc="true"/>
+        <loadout><level exact="1.0"/><variation exact="0"/></loadout>
+        <position object="$own" x="0m" y="0m" z="1200m"/>
+        <rotation yaw="0deg" pitch="0deg" roll="0deg"/>
+       </create_ship>
+      </do_else>
+      <do_if value="@$remote.isoperational and $remote != $own and $remote.owner == faction.player and not $remote.pilot.exists and not $remote.assignedpilot.exists and $remote.sector == $sec and @$remote.parent.isclass.zone">
        <set_value name="md.X4AuthorityShipRegistry.State.$ships" exact="table[]"/>
        <set_value name="md.X4AuthorityShipRegistry.State.$byship" exact="table[]"/>
        <set_value name="md.X4AuthorityShipRegistry.State.$ships.{1}" exact="$own"/>

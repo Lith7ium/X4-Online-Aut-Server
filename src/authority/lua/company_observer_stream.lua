@@ -9,6 +9,10 @@ local MAX_COUNTER = 9007199254740991
 local MAX_LEGACY_PACKET, MAX_ORIENTED_PACKET = 576, 640
 local ROSTER_SAMPLE_SUFFIX = '|@roster|'
 local MAX_ROSTER_SUFFIX_BYTES = #ROSTER_SAMPLE_SUFFIX + 16 + MAX_PILOTS * 7
+local TRAIL_SAMPLE_SUFFIX = '|@trail|'
+local MAX_NATIVE_PACKET, TRAIL_POINT_CHARS, MAX_TRAIL_POINTS = 768, 96, 3
+local BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+local ffi
 
 local function same_binding(left, right)
     if left == nil or right == nil then return left == right end
@@ -44,18 +48,58 @@ local function valid_sample(row)
     return true
 end
 
-local function remote_sample(row, binding, attitude)
+local function decode_trail(encoded, latest)
+    local count = #encoded / TRAIL_POINT_CHARS
+    if count < 1 or count > MAX_TRAIL_POINTS or count % 1 ~= 0 or latest[12] == '-' then return nil end
+    ffi = ffi or require('ffi')
+    if not ffi.abi('le') then return nil end
+    -- Nine binary64 values per point. The fixed encoding needs no padding.
+    local values = ffi.new('double[?]', count * 9)
+    local bytes = ffi.cast('uint8_t *', values)
+    local offset = 0
+    for start = 1, #encoded, 4 do
+        local word = 0
+        for i = start, start + 3 do
+            local digit = BASE64:find(encoded:sub(i, i), 1, true)
+            if not digit then return nil end
+            word = word * 64 + digit - 1
+        end
+        bytes[offset] = math.floor(word / 65536)
+        bytes[offset + 1] = math.floor(word / 256) % 256
+        bytes[offset + 2] = word % 256
+        offset = offset + 3
+    end
+    local sequence, source, capture = tonumber(latest[7]), tonumber(latest[15]), tonumber(latest[16])
+    local points, last_source, last_capture = {}, 0, -1
+    for index = 1, count do
+        local row = {}
+        for field = 1, 9 do row[field] = values[(index - 1) * 9 + field - 1] end
+        if row[1] ~= sequence - count + index - 1 or row[1] < 1
+                or not (row[2] >= last_source and row[2] <= source)
+                or not (row[3] >= 0 and row[3] > last_capture and row[3] < capture and capture - row[3] <= 1) then
+            return nil
+        end
+        for field = 4, 9 do
+            local limit = field <= 6 and 10000000 or 5000
+            if not (row[field] >= -limit and row[field] <= limit) then return nil end
+        end
+        points[index], last_source, last_capture = row, row[2], row[3]
+    end
+    return points
+end
+
+local function remote_sample(row, binding, attitude, trail)
     local velocity
     if row[12] ~= '-' then
         velocity = {x=tonumber(row[12]), y=tonumber(row[13]), z=tonumber(row[14])}
     end
     return {version=attitude and 4 or 3, attitude=attitude, epoch=binding.epoch, index=binding.index, sector_macro=binding.sector_macro,
         generation=row[6], sequence=tonumber(row[7]), x=tonumber(row[9]), y=tonumber(row[10]), z=tonumber(row[11]),
-        real_velocity=velocity, source_time=tonumber(row[15]), capture_time=tonumber(row[16])}
+        real_velocity=velocity, source_time=tonumber(row[15]), capture_time=tonumber(row[16]), trail=trail}
 end
 
 function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster, hold_trial, cockpit_health,
-               map_marker, map_timing)
+               map_marker, map_timing, contact, flight_trail_trial)
     assert(not hold_trial or not playback_trial)
     assert(not map_marker or map_timing == true)
     local alignment = hold_trial and hold_trial.alignment_enabled
@@ -75,6 +119,75 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
     local receive_budget = 8 * #slot_names
     local api = {}
     local roster_revision, roster_packet, roster_deadline = 0, nil, nil
+    local roster_indices
+    -- The wire roster carries indices and its own revision. This local token
+    -- also rotates when the same roster becomes live after a clear or when a
+    -- cockpit view ends. The provider still verifies admission generations.
+    local active_revision, running, closed = 0, false, false
+
+    local function renew_active_revision()
+        assert(active_revision < MAX_COUNTER, 'active pilot revision exhausted')
+        active_revision = active_revision + 1
+    end
+
+    local function clear_roster()
+        if not roster_deadline then return end
+        roster_deadline, roster_indices = nil, nil
+        pilot_roster:set_pilot_roster({})
+    end
+
+    function api:clear_active_pilot_roster()
+        clear_roster()
+    end
+
+    function api:active_pilot_revision(index)
+        if running and not closed and roster_deadline and clock() < roster_deadline then
+            if slots.cockpit.reader:is_active_pilot(index) then return active_revision, true end
+            -- The cockpit filters out indices beyond its save's local registry.
+            -- A filtered pilot still occupies an index in the authenticated roster.
+            for _, reserved in ipairs(roster_indices) do
+                if reserved == index then return nil end
+            end
+            return nil, true
+        end
+    end
+    local published_contact
+    local placement
+    if contact and contact.placement then
+        placement = contact.placement(
+            function() return pilot_roster:current_contact_scope() end,
+            function(index, revision)
+                return roster_deadline ~= nil and clock() < roster_deadline and revision == roster_revision
+                    and slots.cockpit.reader:is_active_pilot(index)
+            end,
+            function(index)
+                for name in pairs(playback_slots) do
+                    local binding = slots[name].reader:current()
+                    if binding and binding.index == index then return true end
+                end
+                return false
+            end)
+    end
+
+    local function publish_contact(scope)
+        local old = published_contact
+        if (not old and not scope) or (old and scope and old.requested_at == scope.requested_at
+                and old.revision == scope.revision) then return end
+        published_contact = scope
+        local fields = {'RADAR_SCOPE', contact.nonce, epoch, tostring(contact.index),
+                        ('%.0f'):format((scope or old).revision), scope and scope.sector_macro or '-',
+                        scope and ('%.17g'):format(scope.radar_range_m) or '0',
+                        ('%.17g'):format(scope and scope.requested_at or clock())}
+        net:send(prefix .. table.concat(fields, '|'))
+    end
+
+    function api:contact_gap()
+        if contact then
+            pilot_roster:clear_contact_scope()
+            publish_contact(nil)
+        end
+        if placement then placement:gap() end
+    end
 
     local function map_display(method, ...)
         if map_marker and not pcall(map_marker[method], map_marker, ...) then
@@ -87,10 +200,12 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
         if slot.serial == 0 and not running then return end
         local changed = refresh or slot.serial == 0 or not same_binding(binding, slot.binding)
         if changed then
+            if roster_deadline and name ~= 'map' and slot.binding then renew_active_revision() end
             assert(slot.serial < MAX_COUNTER, 'company view serial exhausted')
             slot.serial = slot.serial + 1
             slot.binding = binding
             slot.map_generation, slot.map_early_ends = nil, nil
+            slot.pilot_generation = nil
         elseif not running or now < slot.next_heartbeat then
             return
         end
@@ -149,6 +264,11 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
                 return true
             end
         end
+        if #row == 4 and row[4] == '-' and not sample_received_at then
+            clear_roster()
+            roster_revision, roster_packet = revision, packet
+            return true
+        end
         local indices, previous = {}, 0
         for field = 4, #row do
             local index = counter(row[field])
@@ -156,13 +276,22 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
             indices[#indices + 1], previous = index, index
         end
         if pilot_roster:set_pilot_roster(indices) ~= true then return end
+        renew_active_revision()
         roster_revision, roster_packet, roster_deadline = revision, packet, deadline
+        roster_indices = indices
         return true
     end
 
-    local function observe(packet, now)
-        if #packet > MAX_ORIENTED_PACKET + MAX_ROSTER_SUFFIX_BYTES
-                or packet:sub(1, #prefix) ~= prefix then return end
+    local function observe(packet, now, contact_running)
+        if #packet > MAX_NATIVE_PACKET or packet:sub(1, #prefix) ~= prefix then return end
+        local trailer = packet:find(TRAIL_SAMPLE_SUFFIX, #prefix + 1, true)
+        local encoded_trail
+        if trailer then
+            if flight_trail_trial ~= true or not playback_trial then return end
+            encoded_trail = packet:sub(trailer + #TRAIL_SAMPLE_SUFFIX)
+            packet = packet:sub(1, trailer - 1)
+        end
+        if #packet > MAX_ORIENTED_PACKET + MAX_ROSTER_SUFFIX_BYTES then return end
         local marker = packet:find(ROSTER_SAMPLE_SUFFIX, #prefix + 1, true)
         local bundled
         if marker then
@@ -176,7 +305,12 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
         for field in (packet:sub(#prefix + 1) .. '|'):gmatch('([^|]*)|') do
             row[#row + 1] = field
         end
-        if bundled and row[1] ~= 'REMOTE' and row[1] ~= 'REMOTE4' then return end
+        if ((bundled or encoded_trail) and row[1] ~= 'REMOTE' and row[1] ~= 'REMOTE4')
+                or (encoded_trail and not bundled) then return end
+        if row[1] == 'RADAR_CONTACT' then
+            if placement and contact_running then placement:offer(row) end
+            return
+        end
         if cockpit_health and (row[1] == 'HEALTH' or row[1] == 'HEALTH_CLEAR') then
             cockpit_health:receive(row)
             return
@@ -196,7 +330,10 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
                     and counter(row[5]) == slot.binding.index and row[7] == slot.binding.sector_macro
                     and #row[6] == 32 and row[6]:match('^[0-9a-f]+$') then
                 if timed_map then observe_map_end(slot, row[6], now)
-                else timed_trial:end_track(slot.binding, slot.serial, row[6], row[2]) end
+                else
+                    if roster_deadline then renew_active_revision() end
+                    timed_trial:end_track(slot.binding, slot.serial, row[6], row[2])
+                end
             end
             return
         end
@@ -225,6 +362,12 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
                 or counter(row[5]) ~= binding.index or row[8] ~= binding.sector_macro
                 or not valid_sample(row) then return end
         if not slot.reader:matches(epoch, binding.sector_macro, binding.index, binding.actor, binding.code) then return end
+        local trail
+        if encoded_trail then
+            if not playback_slots[row[2]] or not received_at then return end
+            trail = decode_trail(encoded_trail, row)
+            if not trail then return end
+        end
         if bundled then
             if not playback_slots[row[2]] or not playback_trial or not received_at then return end
             local roster, includes_target = {'ROSTER', epoch}, false
@@ -254,23 +397,30 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
             for index = #row - 2, #row do receipt[#receipt + 1] = row[index] end
         end
         local confirmed = net:send(prefix .. table.concat(receipt, '|'))
+        if confirmed == true and pilot_roster and playback_slots[row[2]] then
+            local previous_generation = slot.pilot_generation
+            slot.pilot_generation = row[6]
+            if roster_deadline and previous_generation and previous_generation ~= row[6] then
+                renew_active_revision()
+            end
+        end
         if timed_map and received_at and row[6] == slot.map_generation and confirmed == true then
             map_display('sample', slot.serial, remote_sample(row, binding, attitude), received_at)
         end
         if hold_trial and confirmed == true and row[2] == 'cockpit' and not version4 then
             hold_trial:sample(binding, slot.serial, remote_sample(row, binding), received_at)
         end
-        if playback_trial and playback_slots[row[2]] and received_at and confirmed == true then
-            playback_trial:sample(binding, slot.serial, remote_sample(row, binding, attitude), received_at, row[2])
+        if playback_trial and playback_slots[row[2]] and received_at and confirmed == true
+                and not (placement and placement:holds(binding.index, binding.actor)) then
+            playback_trial:sample(binding, slot.serial, remote_sample(row, binding, attitude, trail), received_at, row[2])
         end
     end
 
-    function api:tick(running)
+    function api:tick(enabled, contact_running)
+        if closed then return end
+        running = enabled
         local now = clock()
-        if roster_deadline and now >= roster_deadline then
-            pilot_roster:set_pilot_roster({})
-            roster_deadline = nil
-        end
+        if not running or (roster_deadline and now >= roster_deadline) then clear_roster() end
         for _, name in ipairs(slot_names) do
             local slot = slots[name]
             local binding
@@ -279,18 +429,25 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
             end
             publish_view(slot, name, binding, now, running)
         end
+        if contact then
+            if running and contact_running then publish_contact(pilot_roster:current_contact_scope())
+            else self:contact_gap() end
+        end
         if playback_trial then
             for _, name in ipairs(slot_names) do
                 if playback_slots[name] then
-                    playback_trial:view(slots[name].binding, slots[name].serial, name)
+                    local binding = slots[name].binding
+                    if binding and placement and placement:holds(binding.index, binding.actor) then binding = nil end
+                    playback_trial:view(binding, slots[name].serial, name)
                 end
             end
         end
         for _ = 1, receive_budget do
             local packet = net:receive()
             if packet == nil then break end
-            if running then observe(packet, now) end
+            if running then observe(packet, now, contact_running) end
         end
+        if placement then placement:tick(running and contact_running) end
         if map_marker then
             local slot = slots.map
             map_display('tick', current_map_binding(slot), slot.serial, clock())
@@ -300,6 +457,10 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
     end
 
     function api:close()
+        if closed then return end
+        closed, running = true, false
+        clear_roster()
+        self:contact_gap()
         map_display('close')
         if hold_trial then hold_trial:close() end
         if playback_trial then playback_trial:close() end

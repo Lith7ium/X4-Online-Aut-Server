@@ -93,9 +93,15 @@
           and $ship.sector == player.sector
           and $ship.attention ge attention.visible and $ship.isphysicsready
           and @player.controlled.currentradarrange gt 0m and $ship.distanceto.{player.controlled} le player.controlled.currentradarrange
-          and $args.$vx ge -2800 and $args.$vx le 2800
-          and $args.$vy ge -2800 and $args.$vy le 2800
-          and $args.$vz ge -2800 and $args.$vz le 2800">
+          and ((@$args.$trial_5000 == true
+                and $args.$vx ge -5000 and $args.$vx le 5000
+                and $args.$vy ge -5000 and $args.$vy le 5000
+                and $args.$vz ge -5000 and $args.$vz le 5000
+                and $args.$vx^2 + $args.$vy^2 + $args.$vz^2 le 25000000)
+               or (@$args.$trial_5000 != true
+                and $args.$vx ge -2800 and $args.$vx le 2800
+                and $args.$vy ge -2800 and $args.$vy le 2800
+                and $args.$vz ge -2800 and $args.$vz le 2800))">
        <set_value name="$why" exact="'basis'"/>
        <set_value name="$aligned" exact="false"/>
        <do_if value="$ship.parent.parent == $ship.sector and $ship.sector.parent == $ship.cluster">

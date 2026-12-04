@@ -5,12 +5,16 @@
 -- behind confirmed stop cleanup, fences delayed set/stop receipts across generation and slot
 -- reuse, preserves possible prior physical motion until a matching independently confirmed
 -- near-zero receipt arrives, bounds pending receipts, preserves continuous position playback
--- above MAX_SPEED when cleanly stopped, and exposes acknowledged native velocity alongside
+-- above the configured speed limit when cleanly stopped, and exposes acknowledged native velocity alongside
 -- receipt game_time and request id for established-duration readback.
 local M = {}
 local SCREEN = 'X4AuthorityCompanyCockpitVelocity'
 local COCKPIT_SLOTS = {cockpit = true, cockpit2 = true, cockpit3 = true}
 local MAX_SPEED = 2500
+local TRIAL_MAX_SPEED = 5000
+-- Covers binary32 component rounding, squaring, and two additions
+-- in a three-axis squared norm. At 5,000 m/s this is 0.0008 m/s.
+local CAP_VECTOR_ROUNDOFF_FRACTION = 1.6e-7
 local CHANGE_EPS = 0.25
 local MIN_INTERVAL = 0.05
 local STOP_SPEED_TOLERANCE = 0.05
@@ -128,6 +132,9 @@ function M.new(options)
     local pinned = assert(options.pinned, 'pinned registry required')
     local own_index = assert(options.own_index, 'own_index required')
     local clock = assert(options.clock, 'clock required')
+    local trial_5000 = options.trial_5000 == true
+    local max_speed = trial_5000 and TRIAL_MAX_SPEED or MAX_SPEED
+    local trial_cap_positive_slew = options.trial_cap_positive_slew == true
     local issue = options.issue or function(args) return AddUITriggeredEvent(SCREEN, 'Request', args) ~= false end
     local receipt_timeout = finite(options.receipt_timeout) and options.receipt_timeout > 0
         and options.receipt_timeout or RECEIPT_TIMEOUT
@@ -330,6 +337,7 @@ function M.new(options)
         }
         if op == 'set' then
             args.vx, args.vy, args.vz = velocity.x, velocity.y, velocity.z
+            if trial_5000 then args.trial_5000 = true end
         end
 
         local meta = {
@@ -587,6 +595,8 @@ function M.new(options)
         }
     end
 
+    local stop
+
     function api:apply(binding, velocity, anchor_fn, expected_zone)
         local now = clock()
         prune_pending(now)
@@ -610,14 +620,33 @@ function M.new(options)
             return false, 'unclosed_previous_binding'
         end
 
-        local speed = norm3(velocity)
-        if speed > MAX_SPEED then
+        local selected_speed = norm3(velocity)
+        local speed = selected_speed
+        local factor = velocity.positive_slew_factor
+        if trial_cap_positive_slew and speed > max_speed and finite(speed)
+                and finite(factor) and factor > 1 and factor <= 2 and speed <= max_speed * factor then
+            -- The capture-clock vector fits. Keep the receiver's direction
+            -- and leave room for roundoff in the optional MD magnitude check.
+            local scale = max_speed * (1 - CAP_VECTOR_ROUNDOFF_FRACTION) / speed
+            velocity = {x = velocity.x * scale, y = velocity.y * scale, z = velocity.z * scale}
+            speed = norm3(velocity)
+        end
+        if speed > max_speed then
             stats.unsupported_speed_skips = stats.unsupported_speed_skips + 1
             if not lease_needs_stop(active) then
                 -- Auxiliary velocity path is already cleanly stopped: preserve continuous position track.
                 return true, 'speed_unsupported_stopped'
             end
-            local ok_s, stop_reason = self:stop(anchor_fn, 'speed_unsupported')
+            local source_speed
+            if finite(factor) and factor > 1 and factor <= 2 then
+                source_speed = selected_speed / factor
+            elseif velocity.uses_source_rate == true then
+                source_speed = selected_speed
+            end
+            local ok_s, stop_reason = stop(anchor_fn, 'speed_unsupported', nil, {
+                cap_mps=max_speed, selected_mps=selected_speed, output_mps=speed,
+                source_clock_mps=source_speed, source_sequence=velocity.source_sequence,
+            })
             if ok_s == true then
                 return true, 'speed_unsupported_stopping'
             end
@@ -688,7 +717,7 @@ function M.new(options)
         return true, 'dispatched'
     end
 
-    function api:stop(anchor_fn, reason, on_settled)
+    stop = function(anchor_fn, reason, on_settled, cap_event)
         prune_pending(clock())
         local bound = active
         local needs_stop = lease_needs_stop(bound)
@@ -713,12 +742,22 @@ function M.new(options)
             return false, fail
         end
         local anchored_pose = {x = pose.x, y = pose.y, z = pose.z}
-        local ok_d, disp_err = dispatch('stop', bound, nil, anchored_pose, pose.zone, on_settled)
+        local ok_d, dispatch_result = dispatch('stop', bound, nil, anchored_pose, pose.zone, on_settled)
         if not ok_d then
-            mark_uncertain(disp_err or 'stop_dispatch_failed', bound)
-            return false, disp_err or 'stop_dispatch_failed'
+            mark_uncertain(dispatch_result or 'stop_dispatch_failed', bound)
+            return false, dispatch_result or 'stop_dispatch_failed'
+        end
+        if cap_event then
+            cap_event.op, cap_event.reason = 'cap_stop_dispatch', reason
+            cap_event.slot, cap_event.index, cap_event.generation = slot, bound.index, bound.generation
+            cap_event.lease, cap_event.request = bound.id, dispatch_result
+            notify_event(cap_event)
         end
         return true, reason and ('stop_dispatched:' .. tostring(reason)) or 'stop_dispatched'
+    end
+
+    function api:stop(anchor_fn, reason, on_settled)
+        return stop(anchor_fn, reason, on_settled)
     end
 
     function api:stats()
@@ -746,6 +785,14 @@ function M.new_x4(options)
     if not cfg.on_event then
         local set_count = 0
         cfg.on_event = function(row)
+            if row.op == 'cap_stop_dispatch' then
+                DebugError(('[X4LAN] AUTH_COMPANY_COCKPIT_VELOCITY_CAP_STOP slot=%s index=%s generation=%s lease=%d request=%d reason=%s cap_mps=%g selected_mps=%.6f output_mps=%.6f source_clock_mps=%s source_sequence=%s'):format(
+                    row.slot, row.index, row.generation, row.lease, row.request, row.reason,
+                    row.cap_mps, row.selected_mps, row.output_mps,
+                    row.source_clock_mps and ('%.6f'):format(row.source_clock_mps) or 'unavailable',
+                    tostring(row.source_sequence or 'unavailable')))
+                return
+            end
             if row.op == 'uncertain' then
                 DebugError(('[X4LAN] AUTH_COMPANY_COCKPIT_VELOCITY_UNCERTAIN slot=%s reason=%s index=%s ship=%s lease=%s'):format(
                     tostring(row.slot), tostring(row.reason), tostring(row.index), tostring(row.code), tostring(row.lease)))
@@ -764,11 +811,11 @@ function M.new_x4(options)
                 return
             end
             if row.op == 'stop' then
-                DebugError(('[X4LAN] AUTH_COMPANY_COCKPIT_VELOCITY_STOP slot=%s index=%s ship=%s lease=%s zone=%s snapback=%.6f speed=%.6f anchor_drift=%s pos=%.6f,%.6f,%.6f'):format(
+                DebugError(('[X4LAN] AUTH_COMPANY_COCKPIT_VELOCITY_STOP slot=%s index=%s ship=%s lease=%s zone=%s snapback=%.6f speed=%.6f anchor_drift=%s pos=%.6f,%.6f,%.6f request=%d'):format(
                     tostring(row.slot), tostring(row.index), tostring(row.code), tostring(row.lease), tostring(row.zone),
                     row.snapback_m or -1, row.total_speed_mps or -1,
                     row.anchor_drift_m and ('%.6f'):format(row.anchor_drift_m) or 'none',
-                    row.position.x, row.position.y, row.position.z))
+                    row.position.x, row.position.y, row.position.z, row.request))
                 return
             end
             set_count = set_count + 1

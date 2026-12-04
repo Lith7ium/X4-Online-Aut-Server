@@ -2,6 +2,7 @@
 local M = {}
 local LIMIT = 10000000
 local MAX_STEP, VELOCITY_STEP_LIMIT = 50, 250
+local BASELINE_TOLERANCE = 3
 local COCKPIT_SLOTS = {cockpit = true, cockpit2 = true, cockpit3 = true}
 
 local function finite(value)
@@ -22,6 +23,11 @@ local function token(value)
     return type(value) == 'string' and #value == 32 and value:match('^[0-9a-f]+$') ~= nil
 end
 
+local function within_baseline(a, b)
+    local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
+    return dx * dx + dy * dy + dz * dz <= BASELINE_TOLERANCE ^ 2
+end
+
 local function same_ship_and_sector(current, original)
     return current and current.actor == original.actor and current.sector == original.sector
 end
@@ -32,6 +38,23 @@ local function default_zone_text(zone)
         return ('0x%x'):format(zone)
     end
     return nil
+end
+
+local function same_actor_text(left, right)
+    return left:lower():gsub('^0x0*', '') == right:lower():gsub('^0x0*', '')
+end
+
+function M.radar_placement_released(claims, index, actor)
+    if claims.fenced_indices[index] then return false end
+    for actor_text, claim in pairs(claims.by_actor) do
+        if claim.index == index or (actor and same_actor_text(actor_text, actor)) then return false end
+    end
+    if actor then
+        for actor_text in pairs(claims.fenced_actors) do
+            if same_actor_text(actor_text, actor) then return false end
+        end
+    end
+    return true
 end
 
 function M.new(options, engine)
@@ -48,11 +71,12 @@ function M.new(options, engine)
     local enforce_claims = velocity ~= nil or type(claims) == 'table'
     if enforce_claims then
         if type(claims) ~= 'table' then
-            claims = {by_actor = {}, by_slot = {}, fenced_actors = {}}
+            claims = {by_actor = {}, by_slot = {}, fenced_actors = {}, fenced_indices = {}}
         else
             claims.by_actor = claims.by_actor or {}
             claims.by_slot = claims.by_slot or {}
             claims.fenced_actors = claims.fenced_actors or {}
+            claims.fenced_indices = claims.fenced_indices or {}
         end
     end
     local adapter = {}
@@ -131,8 +155,10 @@ function M.new(options, engine)
         local closed, has_verified_motion = false, false
         local confirmed_cockpit_zone = original_cockpit.zone
         local confirmed_zone, pending_zone = original_target.zone, nil
+        local verified_baseline
         local session_cleanup_uncertain, session_cleanup_reason = false, nil
         local stop_watcher_attached = false
+        local fallback_stop
         local session = {}
 
         local function release_claim()
@@ -146,6 +172,7 @@ function M.new(options, engine)
             if claims.fenced_actors[actor_text] == nil then
                 claims.fenced_actors[actor_text] = reason or 'velocity_cleanup_uncertain'
             end
+            claims.fenced_indices[index] = true
             release_claim()
         end
 
@@ -194,7 +221,7 @@ function M.new(options, engine)
                     or not same_ship_and_sector(target, original_target)
                     or (cockpit.zone ~= original_cockpit.zone and not (has_verified_motion and is_pilot()))
                     or (target.zone ~= confirmed_zone and target.zone ~= pending_zone)
-                    or (pending_zone and not is_pilot()) then
+                    or ((pending_zone or fallback_stop) and not is_pilot()) then
                 mark_closed()
                 return false
             end
@@ -212,10 +239,10 @@ function M.new(options, engine)
             return is_pilot() and self:guard()
         end
 
-        function session:read()
+        function session:read(timed)
             local before = eligible()
             if not before then return nil end
-            local actual = engine.read(original_target.actor)
+            local actual, read_start, read_end = engine.read(original_target.actor, timed)
             local after = eligible()
             if not position(actual) or not after then return nil end
             -- The setter can return while the ship is still in its original zone.
@@ -224,7 +251,18 @@ function M.new(options, engine)
                 mark_closed()
                 return nil
             end
-            return actual
+            return actual, read_start, read_end
+        end
+
+        -- A verified no-op baseline can establish the current zone without
+        -- creating a pending write or confirming any movement.
+        function session:verify_baseline(expected)
+            if pending_zone or has_verified_motion or not position(expected) or not is_pilot() then return end
+            local actual = self:read()
+            if actual and within_baseline(actual, expected)
+                    and engine.destination_zone(original_target.sector, expected) == confirmed_zone then
+                verified_baseline = {x = actual.x, y = actual.y, z = actual.z}
+            end
         end
 
         -- Called only after the controller checked the later XYZ against its
@@ -317,7 +355,13 @@ function M.new(options, engine)
             return session_cleanup_uncertain, session_cleanup_reason
         end
 
-        function session:write(target, before, recheck, attitude, continuous, linear_velocity)
+        -- Called only after the normal guard, native read, and track deadline check.
+        function session:defer_render()
+            if fallback_stop == 'confirmed' then fallback_stop = nil end
+            return fallback_stop == 'pending'
+        end
+
+        function session:write(target, before, recheck, attitude, continuous, linear_velocity, startup_step, correction_cap)
             -- An older crossing can remain unresolved after a position deviation.
             -- Refusing a new setter cannot certify that crossing.
             if pending_zone then return false end
@@ -341,6 +385,7 @@ function M.new(options, engine)
             local dx, dy, dz = target.x - actual.x, target.y - actual.y, target.z - actual.z
             if recheck ~= nil and type(recheck) ~= 'function' then return false, nil, 'not_dispatched' end
             local maximum = recheck and VELOCITY_STEP_LIMIT or MAX_STEP
+            if recheck and correction_cap == 5000 then maximum = correction_cap end
             if continuous and (not recheck or not self:tracks_active_pilot()) then return false, nil, 'not_dispatched' end
             if not continuous and dx * dx + dy * dy + dz * dz > maximum * maximum then
                 return false, recheck and actual or nil, 'not_dispatched'
@@ -348,7 +393,13 @@ function M.new(options, engine)
             local destination_zone = engine.destination_zone(original_target.sector, target)
             if not destination_zone then return false, nil, 'not_dispatched' end
             local crossing = destination_zone ~= confirmed_zone
-            if crossing and (not has_verified_motion or not recheck or not is_pilot()) then return false, nil, 'not_dispatched' end
+            if crossing then
+                local qualified_baseline = startup_step and continuous and verified_baseline
+                    and within_baseline(actual, verified_baseline)
+                if (not has_verified_motion and not qualified_baseline) or not recheck or not is_pilot() then
+                    return false, nil, 'not_dispatched'
+                end
+            end
             if not eligible() then return false, nil, 'not_dispatched' end
             -- The native read can differ from the playback observation. Check the
             -- actual displacement and prediction deadline again before dispatch.
@@ -406,16 +457,30 @@ function M.new(options, engine)
                     closed = true
                     return false
                 end
+                if continuous and vel_reason == 'speed_unsupported_stopping'
+                        and velocity.on_pending_stops_settled then
+                    -- Pending STOP belongs to this session. Keep the binding and only
+                    -- resume after its receipt has passed the native velocity checks.
+                    fallback_stop = 'pending'
+                    velocity:on_pending_stops_settled(function(confirmed)
+                        if confirmed then fallback_stop = 'confirmed' end
+                    end)
+                end
             end
             return true
         end
 
-        function session:first_contact_in_range(actual, target)
+        function session:in_radar(actual, target)
             if not position(actual) or not position(target) or not is_pilot() or not eligible() then return false end
-            local dx, dy, dz = target.x - actual.x, target.y - actual.y, target.z - actual.z
             local range = observer.current_radar_range and observer:current_radar_range(index)
-            return finite(range) and range > 0 and dx * dx + dy * dy + dz * dz <= VELOCITY_STEP_LIMIT ^ 2
+            return finite(range) and range > 0
                 and engine.within_radar(original_cockpit.actor, actual, target, range)
+        end
+
+        function session:first_contact_in_range(actual, target)
+            if not position(actual) or not position(target) then return false end
+            local dx, dy, dz = target.x - actual.x, target.y - actual.y, target.z - actual.z
+            return dx * dx + dy * dy + dz * dz <= VELOCITY_STEP_LIMIT ^ 2 and self:in_radar(actual, target)
         end
 
         function session:align(target, first_contact_guard)
@@ -579,14 +644,24 @@ function M.new_x4(options)
         return u64_decimal_to_hex((tostring(u):gsub('ULL$', '')))
     end
 
+    local function read_clock()
+        local ok, seconds = pcall(options.read_clock)
+        if ok and finite(seconds) and seconds >= 0 then return seconds end
+    end
+
     return M.new(options, {
         cockpit = cockpit,
         target = target,
         zone_text = zone_text,
-        read = function(actor)
+        read = function(actor, timed)
+            timed = timed and options.read_clock ~= nil
+            local read_start = timed and read_clock() or nil
             local value = read(actor)
+            local read_end = timed and read_clock() or nil
+            if not (read_start and read_end and read_end >= read_start) then read_start, read_end = nil, nil end
             return {x = tonumber(value.x), y = tonumber(value.y), z = tonumber(value.z),
-                    yaw = tonumber(value.yaw), pitch = tonumber(value.pitch), roll = tonumber(value.roll)}
+                    yaw = tonumber(value.yaw), pitch = tonumber(value.pitch), roll = tonumber(value.roll)},
+                read_start, read_end
         end,
         within_radar = function(cockpit_actor, actual, destination, radius)
             local origin = read(cockpit_actor)
