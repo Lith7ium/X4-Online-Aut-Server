@@ -86,6 +86,15 @@ local function reply_fixture(control, r)
         if kind ~= 'no_motion' then w.v = {x = r.vx, y = r.vy, z = r.vz} end
         op(('launch gt=%.2f'):format(w.gt))
         f = {r.request_id, 'Launched', hex(w.zone), v3(md_pos())}
+    elseif control == 'Stage' then
+        -- A stock same-zone warp at rest; 'stage_off' lands 2 m beside the target.
+        local before = md_pos()
+        local zb = hex(w.zone)
+        local t = {x = r.x, y = r.y, z = r.z}
+        if kind == 'stage_off' then t.x = t.x + 2 end
+        w.p, w.zone = t, zone_at(t)
+        op('stage')
+        f = {r.request_id, 'Staged', zb, hex(w.zone), v3(before), v3(md_pos()), v3(w.v)}
     elseif control == 'Halt' then
         w.v = {x = 0, y = 0, z = 0}
         op('halt')
@@ -156,6 +165,9 @@ w.fx = fixture_mod.new({
         logs[#logs + 1] = table.concat(parts, ' ')
     end,
     velocity_vec = V, index = 2, hold_s = 0.1,
+    -- Stage 60 m before the boundary: at the measured ~65 m/s^2 the ship still crosses near
+    -- 316 m/s, inside 95-102 % of the retained 328.05 m/s.
+    stage_before_m = 60, brake_mps2 = 65, speed_min_mps = 311.65, speed_max_mps = 334.6,
 })
 
 for _ = 1, 3000 do
@@ -164,7 +176,7 @@ for _ = 1, 3000 do
     -- The pilotless ship brakes any set velocity at about 66 m/s^2 (Windows run 2).
     local sp = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2)
     if sp > 0 then
-        local k = math.max(0, sp - 66 * DT) / sp
+        local k = math.max(0, sp - (kind == 'slow' and 400 or 66) * DT) / sp
         w.v = {x = w.v.x * k, y = w.v.y * k, z = w.v.z * k}
     end
     -- Stock physics re-zones a ship that flies across the boundary on its own.
@@ -192,7 +204,7 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.r = {}
-        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md'):
+        for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md', 'stage_off', 'slow'):
             lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
             lua.globals()._ROOT = str(ROOT).replace('\\', '/')
             res = lua.execute(LUA, kind)
@@ -208,20 +220,25 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertTrue(res['done'])
         self.assertEqual(s['outcome'], 'endpoint', res['logs'])
         ops = [o.split(' ')[0] for o in self.ops('ok')]
-        warp_at = ops.index('warp')
-        # Before the warp only the held launch and the approach MD checks; then one warp, two
-        # confirmation readbacks, one SET, the hold readback and one STOP.
-        self.assertEqual(set(ops[:warp_at]), {'launch', 'readback'}, res['ops'])
-        self.assertEqual(ops[warp_at:], ['warp', 'readback', 'readback', 'vel_set', 'readback', 'vel_stop'], res['ops'])
+        # Stage at rest, one verifying readback, one launch, one warp, two confirmation
+        # readbacks, one SET, the hold readback and one STOP.
+        self.assertEqual(ops, ['stage', 'readback', 'launch', 'warp', 'readback', 'readback', 'vel_set',
+                               'readback', 'vel_stop'], res['ops'])
         # The launch waits until game time has advanced (run 1 launched at 0.00 and never moved).
-        self.assertGreaterEqual(float(self.ops('ok')[0].split('gt=')[1]), 2.0)
-        self.assertLessEqual(float(self.ops('ok')[warp_at].split('lead=')[1].split(' ')[0]), 5.0)
-        # The ship brakes a one-shot launch to 0 about 85 m short (run 2); re-sending it every
-        # 0.25 s holds the retained speed to the boundary.
-        self.assertGreater(int(s['relaunches']), 8)
-        self.assertGreater(float(s['approach_last_mps']), 300.0)
-        self.assertGreaterEqual(int(s['approach_md_checks']), 4)
-        self.assertLessEqual(float(s['approach_md_ffi_m']), 0.01)
+        self.assertGreaterEqual(float(self.ops('ok')[2].split('gt=')[1]), 2.0)
+        self.assertLessEqual(float(self.ops('ok')[3].split('lead=')[1].split(' ')[0]), 5.0)
+        # Staged 60 m before the boundary in zone A, verified by MD and FFI at rest.
+        self.assertAlmostEqual(float(s['stage_s']), 905.844 - 60, delta=0.05)
+        self.assertEqual((s['stage_md_zone'], s['stage_ffi_zone']), ('0x194', '0x194'))
+        self.assertLessEqual(float(s['stage_md_ffi_m']), 0.01)
+        self.assertLessEqual(float(s['stage_target_m']), 0.01)
+        self.assertLess(float(s['stage_md_speed']), 1.0)
+        # The braked ship still enters the crossing speed window; MD reports both sides of the warp.
+        self.assertTrue(311.65 <= float(s['window_ffi_mps']) <= 334.6, s['window_ffi_mps'])
+        self.assertTrue(311.65 <= float(s['warp_speed_before']) <= 328.1, s['warp_speed_before'])
+        self.assertEqual(s['warp_speed_before'], s['warp_speed_after'])
+        self.assertLessEqual(float(s['warp_displacement_m']), 5.0)
+        self.assertEqual((s['warp_zone_before'], s['warp_zone_after']), ('0x194', '0x195'))
         self.assertIn('vel_set zone=0x195', res['ops'])
         self.assertIn('vel_stop zone=0x195', res['ops'])
         self.assertNotIn('physics_rezone', res['ops'])
@@ -279,11 +296,26 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertNotIn('warp lead', res['ops'])
         self.assertEqual(res['ops'].count('halt'), 1)
 
-    def test_a_stale_md_position_fails_in_the_approach_before_any_warp(self):
+    def test_a_stale_md_position_fails_the_stage_check_before_the_launch(self):
         res, s = self.r['stale_md'], self.r['stale_md']['summary_map']
-        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'md_ffi_position'), res['logs'])
-        self.assertGreater(float(s['failed_md_ffi_m']), 5.0)
-        self.assertEqual(s['failed_md_pos'], '0.000,0.000,0.000')
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'stage_verify'), res['logs'])
+        self.assertNotIn('launch', res['ops'])
+        self.assertNotIn('warp lead', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_stage_off_target_is_not_launched(self):
+        res, s = self.r['stage_off'], self.r['stage_off']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'stage_verify'), res['logs'])
+        self.assertAlmostEqual(float(s['failed_target_m']), 2.0, delta=0.01)
+        self.assertNotIn('launch', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_ship_below_the_speed_window_is_not_warped(self):
+        res, s = self.r['slow'], self.r['slow']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'speed_window'), res['logs'])
+        self.assertLess(float(s['failed_ffi_mps']), 311.65)
         self.assertNotIn('warp lead', res['ops'])
         self.assertEqual(res['ops'].count('halt'), 1)
         self.assertEqual(res['speed'], 0)

@@ -44,9 +44,15 @@ function M.new(d)
     -- moved. Wait for the game clock to advance, then require motion within motion_check_s.
     local settle_s = d.settle_s or 2.0
     local motion_check_s = d.motion_check_s or 0.5
-    -- Windows run 2: the pilotless ship braked one launch at about 65 m/s^2 and stopped 85.7 m
-    -- short of the boundary. Re-send the launch every relaunch_s to hold the retained speed.
-    local relaunch_s = d.relaunch_s or 0.25
+    -- Windows runs 2 and 3: the pilotless ship braked the launch at about 65 m/s^2 and stopped
+    -- 85.7 m short of the boundary; re-sending the same launch had no effect. Optionally stage
+    -- the ship at rest stage_before_m before the boundary (stock same-zone warp, verified by
+    -- MD and FFI) and require the crossing speed window before the warp.
+    local stage_before_m = d.stage_before_m
+    local brake = d.brake_mps2
+    local speed_min, speed_max = d.speed_min_mps, d.speed_max_mps
+    local stage_tol = d.stage_tol_m or 0.5
+    local post_stage_settle_s = d.post_stage_settle_s or 0.5
     -- Run 2 also had MD read 0,0,1200 after 820 m of FFI progress, and the Warp cue measures
     -- progress from that MD position. Compare MD and FFI every md_check_s during the approach.
     local md_check_s = d.md_check_s or 0.5
@@ -60,7 +66,7 @@ function M.new(d)
     local stage_started, halted, stop_requested = d.clock(), false, false
     local confirm, set_row, stop_row, hold_start
     local settle_from, approach_t0, approach_s0, last_progress_log, last_progress_s
-    local last_relaunch, last_md_check, md_check_pending
+    local last_md_check, md_check_pending, stage_pt, staged, prev_s, prev_t
 
     local function log(kind, kv) d.log('warp_' .. kind, kv or {}) end
     local function goto_stage(name)
@@ -134,6 +140,18 @@ function M.new(d)
         if s_b < min_approach then return fail('boundary_too_close', {boundary_s = ('%.3f'):format(s_b)}) end
         out.zone_a, out.zone_b, out.boundary_s = at, bt, ('%.3f'):format(s_b)
         out.start_pos, out.boundary_pos = v3(p0), v3(along(p0, dir, s_b))
+        if stage_before_m then
+            if stage_before_m < min_approach or stage_before_m > s_b then
+                return fail('stage_distance', {stage_before_m = stage_before_m, boundary_s = out.boundary_s})
+            end
+            stage_pt = along(p0, dir, s_b - stage_before_m)
+            if d.zone_at(stage_pt) ~= zone_a then return fail('stage_zone_lookup') end
+            out.stage_s, out.stage_pos = ('%.3f'):format(s_b - stage_before_m), v3(stage_pt)
+            if brake then
+                local vb2 = speed * speed - 2 * brake * stage_before_m
+                out.predicted_boundary_mps = ('%.3f'):format(vb2 > 0 and math.sqrt(vb2) or 0)
+            end
+        end
         log('zones', {zone_a = at, zone_b = bt, boundary_s = out.boundary_s, start = out.start_pos,
                       boundary = out.boundary_pos, heading = v3(dir, '%.6f')})
         settle_from = d.game_time and d.game_time() or nil
@@ -142,7 +160,13 @@ function M.new(d)
 
     local function settle()
         if d.clock() - stage_started > 30 then return fail('settle_timeout') end
-        if settle_from and d.game_time() - settle_from < settle_s then return end
+        if settle_from and d.game_time() - settle_from < (staged and post_stage_settle_s or settle_s) then return end
+        if stage_pt and not staged then
+            fx.launch_sent = true
+            request('Stage', {x = stage_pt.x, y = stage_pt.y, z = stage_pt.z, zone_a = at}, 'stage')
+            goto_stage('staging')
+            return
+        end
         out.launch_game_time = d.game_time and ('%.3f'):format(d.game_time()) or 'none'
         fx.launch_sent = true
         request('Launch', {vx = v.x, vy = v.y, vz = v.z}, 'launch')
@@ -158,8 +182,11 @@ function M.new(d)
         local now = d.clock()
         if not approach_t0 then
             approach_t0, approach_s0, last_progress_log, last_progress_s = now, s, now, s
-            last_relaunch, last_md_check = now, now
+            last_md_check = now
         end
+        local t = d.game_time and d.game_time() or now
+        local frame_mps = (prev_t and t > prev_t) and (s - prev_s) / (t - prev_t) or nil
+        if frame_mps then prev_s, prev_t = s, t elseif not prev_t then prev_s, prev_t = s, t end
         local elapsed = now - approach_t0
         if now - last_progress_log >= 0.25 then
             local inst = (s - last_progress_s) / (now - last_progress_log)
@@ -175,16 +202,20 @@ function M.new(d)
                                              elapsed_s = ('%.3f'):format(elapsed)})
         end
         if d.clock() - stage_started > s_b / speed + 5 then return fail('approach_timeout') end
-        if now - last_relaunch >= relaunch_s then
-            last_relaunch = now
-            request('Launch', {vx = v.x, vy = v.y, vz = v.z}, 'relaunch')
-        end
         if not md_check_pending and now - last_md_check >= md_check_s then
             last_md_check, md_check_pending = now, true
             request('Readback', {}, 'approach_md')
         end
         -- From a few frames out, ask MD every frame; MD itself enforces the cap at warp time.
         if s >= s_b - cap - 4 * speed * 0.02 then
+            if speed_min and not out.window_ffi_mps then
+                if not frame_mps then return end
+                out.window_ffi_mps, out.window_s = ('%.3f'):format(frame_mps), ('%.3f'):format(s)
+                log('speed_window', {ffi_mps = out.window_ffi_mps, s = out.window_s, min = speed_min, max = speed_max})
+                if frame_mps < speed_min or (speed_max and frame_mps > speed_max) then
+                    return fail('speed_window', {ffi_mps = out.window_ffi_mps, s = out.window_s})
+                end
+            end
             request('Warp', {p0x = p0.x, p0y = p0.y, p0z = p0.z, dx = dir.x, dy = dir.y, dz = dir.z,
                              sb = s_b, margin = margin, cap = cap, zone_a = at}, 'warp')
         end
@@ -258,12 +289,45 @@ function M.new(d)
             if status ~= 'Launched' then return true, fail('launch_refused', {why = f[3]}) end
             out.launch_zone, out.launch_pos = tostring(f[3]), tostring(f[4])
             goto_stage('approach')
-        elseif p.purpose == 'relaunch' then
-            if status == 'Launched' then
-                out.relaunches = (out.relaunches or 0) + 1
-            elseif fx.stage == 'approach' then
-                return true, fail('launch_refused', {why = f[3], relaunch = out.relaunches or 0})
+        elseif p.purpose == 'stage' then
+            if status ~= 'Staged' then return true, fail('stage_verify', {by = 'md_refused', why = f[3]}) end
+            local after = parse_vec(f[6])
+            local off = after and norm(sub(after, stage_pt)) or nil
+            out.stage_zone_before, out.stage_zone_after = tostring(f[3]), tostring(f[4])
+            out.stage_md_before, out.stage_md_after, out.stage_md_vel_after = tostring(f[5]), tostring(f[6]), tostring(f[7])
+            log('staged', {zone_before = f[3], zone_after = f[4], before = f[5], after = f[6], vel_after = f[7],
+                           target = v3(stage_pt), target_m = off and ('%.4f'):format(off) or 'none'})
+            if f[4] ~= at or not off or off > stage_tol then
+                return true, fail('stage_verify', {by = 'md_reply', zone_after = f[4],
+                                                   target_m = off and ('%.4f'):format(off) or 'none'})
             end
+            goto_stage('stage_verify')
+        elseif p.purpose == 'stage_check' then
+            if status ~= 'Readback' then return true, fail('stage_verify', {by = 'md_readback', why = f[3]}) end
+            local md_p, md_zone = parse_vec(f[10]), f[6]
+            local md_v = parse_vec(f[11])
+            local ffi, ffi_zone = d.read_pose(), d.zone_text(d.read_zone())
+            local gap = (md_p and ffi) and norm(sub(md_p, ffi)) or nil
+            local off = ffi and norm(sub(ffi, stage_pt)) or nil
+            out.stage_md_zone, out.stage_ffi_zone = tostring(md_zone), tostring(ffi_zone)
+            out.stage_md_pos, out.stage_ffi_pos = v3(md_p), v3(ffi)
+            out.stage_md_ffi_m = gap and ('%.4f'):format(gap) or 'none'
+            out.stage_target_m = off and ('%.4f'):format(off) or 'none'
+            out.stage_md_speed = md_v and ('%.3f'):format(norm(md_v)) or 'none'
+            out.stage_md_dist_own = tostring(f[16])
+            log('stage_check', {md_zone = md_zone, ffi_zone = ffi_zone, md_pos = out.stage_md_pos,
+                                ffi_pos = out.stage_ffi_pos, md_ffi_m = out.stage_md_ffi_m,
+                                target_m = out.stage_target_m, md_speed = out.stage_md_speed,
+                                md_dist_own = out.stage_md_dist_own})
+            if md_zone ~= at or ffi_zone ~= at or not gap or gap > stage_tol or not off or off > stage_tol
+                    or not md_v or norm(md_v) > 1 then
+                return true, fail('stage_verify', {by = 'readback', md_zone = md_zone, ffi_zone = ffi_zone,
+                                                   md_ffi_m = out.stage_md_ffi_m, target_m = out.stage_target_m,
+                                                   md_speed = out.stage_md_speed})
+            end
+            staged = true
+            settle_from = d.game_time and d.game_time() or nil
+            goto_stage('settle')
         elseif p.purpose == 'approach_md' then
             md_check_pending = false
             if fx.stage ~= 'approach' then return true end
@@ -297,6 +361,11 @@ function M.new(d)
             out.warp_vel_before_local, out.warp_vel_after_local = tostring(f[7]), tostring(f[8])
             out.warp_lead, out.warp_game_time = tostring(f[9]), tostring(f[10])
             out.warp_forward_before, out.warp_forward_after = tostring(f[11]), tostring(f[12])
+            local wb, wa = parse_vec(f[5]), parse_vec(f[6])
+            local vb, va = parse_vec(f[7]), parse_vec(f[8])
+            out.warp_displacement_m = (wb and wa) and ('%.4f'):format(norm(sub(wa, wb))) or 'none'
+            out.warp_speed_before = vb and ('%.3f'):format(norm(vb)) or 'none'
+            out.warp_speed_after = va and ('%.3f'):format(norm(va)) or 'none'
             log('warped', {zone_before = f[3], zone_after = f[4], before = f[5], after = f[6],
                            vel_before = f[7], vel_after = f[8], lead = f[9], game_time = f[10],
                            forward_before = f[11], forward_after = f[12]})
@@ -378,6 +447,15 @@ function M.new(d)
             scan()
         elseif st == 'settle' then
             settle()
+        elseif st == 'staging' then
+            if d.clock() - stage_started > 5 then fail('stage_timeout') end
+        elseif st == 'stage_verify' then
+            if d.clock() - stage_started > 5 then return fail('stage_timeout') end
+            -- Check in a later update than the warp reply.
+            if not fx.stage_check_sent and d.clock() > stage_started then
+                fx.stage_check_sent = true
+                request('Readback', {}, 'stage_check')
+            end
         elseif st == 'launching' then
             if d.clock() - stage_started > 5 then fail('launch_timeout') end
         elseif st == 'approach' then

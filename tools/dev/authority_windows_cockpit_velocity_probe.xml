@@ -105,7 +105,8 @@
     </do_if>
     <do_if value="$aligned">
      <set_object_velocity object="$ship" constantvel="false"><linear x="$r.$vx" y="$r.$vy" z="$r.$vz"/></set_object_velocity>
-     <set_value name="$pos" exact="$ship.relativeposition.{$ship.sector}"/>
+     <set_value name="$sec" exact="$ship.sector"/>
+     <set_value name="$pos" exact="$ship.relativeposition.{$sec}"/>
      <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Launched|%s|%s,%s,%s'.[$r.$request_id,$ship.parent,$pos.x / 1m,$pos.y / 1m,$pos.z / 1m]"/>
     </do_if>
     <do_else>
@@ -158,6 +159,31 @@
    </actions>
   </cue>
 
+  <cue name="Stage" instantiate="true" namespace="this">
+   <conditions>
+    <event_ui_triggered screen="'X4AuthorityCockpitVelProbe'" control="'Stage'"/>
+   </conditions>
+   <actions>
+    <set_value name="$r" exact="event.param3"/>
+    <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{@$r.$index}"/>
+    <do_if value="$r.$request_id? and $r.$epoch? and $r.$index? and md.X4AuthorityShipRegistry.State.$epoch == $r.$epoch and not @md.X4AuthorityShipRegistry.State.$faulted and @$ship.isoperational and $ship.isclass.ship and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == $r.$index and $ship.owner == faction.player and not $ship.pilot.exists and not $ship.assignedpilot.exists and @$ship.sector.isclass.sector and @$ship.parent.isclass.zone and $r.$x? and $r.$y? and $r.$z? and $r.$zone_a? and '%s'.[$ship.parent] == $r.$zone_a">
+     <set_value name="$sec" exact="$ship.sector"/>
+     <set_value name="$zoneBefore" exact="$ship.parent"/>
+     <set_value name="$before" exact="$ship.relativeposition.{$sec}"/>
+     <!-- Stock same-zone warp of the ship at rest, sector coordinates as in the Warp cue. -->
+     <warp object="$ship" sector="$sec">
+      <position x="$r.$x * 1m" y="$r.$y * 1m" z="$r.$z * 1m"/>
+     </warp>
+     <set_value name="$after" exact="$ship.relativeposition.{$sec}"/>
+     <set_value name="$va" exact="$ship.velocity"/>
+     <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Staged|%s|%s|%s,%s,%s|%s,%s,%s|%s,%s,%s'.[$r.$request_id,$zoneBefore,$ship.parent,$before.x / 1m,$before.y / 1m,$before.z / 1m,$after.x / 1m,$after.y / 1m,$after.z / 1m,$va.x / 1m,$va.y / 1m,$va.z / 1m]"/>
+    </do_if>
+    <do_else>
+     <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Refused|stage_guard'.[@$r.$request_id]"/>
+    </do_else>
+   </actions>
+  </cue>
+
   <cue name="Halt" instantiate="true" namespace="this">
    <conditions>
     <event_ui_triggered screen="'X4AuthorityCockpitVelProbe'" control="'Halt'"/>
@@ -167,7 +193,8 @@
     <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{@$r.$index}"/>
     <do_if value="$r.$request_id? and $r.$epoch? and $r.$index? and md.X4AuthorityShipRegistry.State.$epoch == $r.$epoch and not @md.X4AuthorityShipRegistry.State.$faulted and @$ship.isoperational and $ship.isclass.ship and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == $r.$index and $ship.owner == faction.player and not $ship.pilot.exists and not $ship.assignedpilot.exists and @$ship.sector.isclass.sector and @$ship.parent.isclass.zone">
      <set_object_velocity object="$ship" constantvel="false"><linear x="0" y="0" z="0"/></set_object_velocity>
-     <set_value name="$pos" exact="$ship.relativeposition.{$ship.sector}"/>
+     <set_value name="$sec" exact="$ship.sector"/>
+     <set_value name="$pos" exact="$ship.relativeposition.{$sec}"/>
      <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Halted|%s|%s,%s,%s'.[$r.$request_id,$ship.parent,$pos.x / 1m,$pos.y / 1m,$pos.z / 1m]"/>
     </do_if>
     <do_else>

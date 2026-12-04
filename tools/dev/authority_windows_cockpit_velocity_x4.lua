@@ -368,6 +368,12 @@ local function begin_cmd(cmd)
             velocity_vec = {x = vx, y = vy, z = vz},
             index = 2,
             hold_s = 0.3,
+            -- Runs 2/3: the launched ship brakes at about 65 m/s^2 and stops 85.7 m short. Stage it
+            -- at rest 60 m before the boundary so it crosses near 316 m/s, inside 95-102 % of
+            -- the retained speed; outside that window the fixture stops before the warp.
+            stage_before_m = 60, brake_mps2 = 65,
+            speed_min_mps = 0.95 * math.sqrt(vx * vx + vy * vy + vz * vz),
+            speed_max_mps = 1.02 * math.sqrt(vx * vx + vy * vy + vz * vz),
         }))
         log('warp_begin', {velocity = cfg.warp_velocity, sector = tostring(sector), remote = world.remote_actor})
         return
