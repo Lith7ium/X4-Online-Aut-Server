@@ -69,6 +69,8 @@ function M.new(d)
     local last_md_check, md_check_pending, stage_pt, staged, prev_s, prev_t, warp_target
 
     local function log(kind, kv) d.log('warp_' .. kind, kv or {}) end
+    -- Game time is constant within one update; the real-time clock is not (run 5).
+    local function frame() return d.game_time and d.game_time() or d.clock() end
     local function goto_stage(name)
         fx.stage, stage_started = name, d.clock()
         log('stage', {stage = name})
@@ -228,8 +230,10 @@ function M.new(d)
         local n = #confirm + 1
         if n > 2 then return end
         if confirm[n - 1] and not confirm[n - 1].done then return end
-        if confirm.last_frame_clock == d.clock() then return end
-        confirm.last_frame_clock = d.clock()
+        -- Windows run 5: an FFI read in the update of the Warped reply is still pre-warp, so
+        -- each confirmation starts in a later update than the warp.
+        if frame() <= (confirm.last_frame or fx.warp_reply_frame or -math.huge) then return end
+        confirm.last_frame = frame()
         local p = d.read_pose()
         local z = d.zone_text(d.read_zone())
         confirm[n] = {ffi = p, ffi_zone = z}
@@ -313,6 +317,7 @@ function M.new(d)
             log('staged', {zone_before = f[3], zone_after = f[4], before = f[5], after = f[6], vel_after = f[7],
                            target = v3(stage_pt), target_m = off and ('%.4f'):format(off) or 'none'})
             if f[3] ~= at then return true, fail('stage_verify', {by = 'md_reply', zone_before = f[3]}) end
+            fx.stage_reply_frame = frame()
             goto_stage('stage_verify')
         elseif p.purpose == 'stage_check' then
             if status ~= 'Readback' then return true, fail('stage_verify', {by = 'md_readback', why = f[3]}) end
@@ -392,6 +397,7 @@ function M.new(d)
                 return true, fail('warp_displacement', {lead = f[9]})
             end
             confirm = {}
+            fx.warp_reply_frame = frame()
             goto_stage('confirm')
         elseif p.purpose == 'confirm1' or p.purpose == 'confirm2' then
             if status ~= 'Readback' then return true, fail('confirm_update', {why = f[3]}) end
@@ -468,7 +474,7 @@ function M.new(d)
         elseif st == 'stage_verify' then
             if d.clock() - stage_started > 5 then return fail('stage_timeout') end
             -- Check in a later update than the warp reply.
-            if not fx.stage_check_sent and d.clock() > stage_started then
+            if not fx.stage_check_sent and frame() > fx.stage_reply_frame then
                 fx.stage_check_sent = true
                 request('Readback', {}, 'stage_check')
             end

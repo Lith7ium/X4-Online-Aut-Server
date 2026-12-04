@@ -92,7 +92,8 @@ local function reply_fixture(control, r)
         local zb = hex(w.zone)
         local t = {x = r.x, y = r.y, z = r.z}
         if kind == 'stage_off' then t.x = t.x + 2 end
-        w.p, w.zone = t, zone_at(t)
+        -- Runs 4/5: the warp takes effect after this update; reads until then are pre-warp.
+        w.pending = {p = t, zone = zone_at(t)}
         op('stage')
         -- Run 4: reads in the same cue after the warp still return the pre-warp pose.
         f = {r.request_id, 'Staged', zb, zb, v3(before), v3(before), v3(w.v)}
@@ -120,10 +121,10 @@ local function reply_fixture(control, r)
         else
             local t = {x = before.x + r.dx * lead, y = before.y + r.dy * lead, z = before.z + r.dz * lead}
             local zb = hex(w.zone)
-            w.p = t
-            w.zone = (kind == 'tempzone' or kind == 'retry_hard') and C or zone_at(t)
+            local zt = (kind == 'tempzone' or kind == 'retry_hard') and C or zone_at(t)
+            w.pending = {p = t, zone = zt}
             if kind == 'disagree' then w.ffi_zone_override = 3 end
-            op(('warp lead=%.3f zone=%s'):format(lead, hex(w.zone)))
+            op(('warp lead=%.3f zone=%s'):format(lead, hex(zt)))
             -- Run 4: the same cue still reads the pre-warp pose and parent after the warp.
             f = {r.request_id, 'Warped', r.zone_a, zb, v3(before), v3(before), v3(w.v), v3(w.v),
                  ('%.4f'):format(lead), ('%.6f'):format(w.gt)}
@@ -181,6 +182,7 @@ w.fx = make({
 
 for _ = 1, 3000 do
     w.frame, w.now, w.gt = w.frame + 1, w.now + DT, w.gt + DT
+    if w.pending then w.p, w.zone, w.pending = w.pending.p, w.pending.zone, nil end
     w.p = {x = w.p.x + w.v.x * DT, y = w.p.y + w.v.y * DT, z = w.p.z + w.v.z * DT}
     -- The pilotless ship brakes any set velocity at about 66 m/s^2 (Windows run 2).
     local sp = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2)
