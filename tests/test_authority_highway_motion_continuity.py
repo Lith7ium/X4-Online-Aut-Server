@@ -520,6 +520,105 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
                     remote_b = next(m.split('|') for m in delivered if m.startswith('REMOTE|cockpit|3|'))
                     self.assertEqual((remote_b[4], remote_b[5], remote_b[7]), ('2', g_pub['generation'], sector_b))
 
+    def test_lua_sector_reentry_old_visible_ship_blocks_fresh_radar_placement(self):
+        luajit = shutil.which('luajit')
+        runner = [luajit] if luajit else [sys.executable, 'tests/run_fixture_lua.py']
+        subprocess.run([*runner, 'tests/authority_sector_reentry_radar_placement.lua'], cwd=ROOT, check=True)
+
+    def test_sector_reentry_old_visible_ship_keeps_server_subscription_and_falsely_confirms_zone2(self):
+        """An old locally visible Z1 hull keeps (sector_a, 2) subscribed across departure and Z2 return."""
+        epoch, session_epoch, local_gen = 'a' * 32, 'b' * 32, 'c' * 32
+        sector_a, sector_b = 'cluster_06_sector002_macro', 'cluster_06_sector001_macro'
+
+        for return_label, return_x in (('within_radar_zone2', 12000.0), ('outside_radar_zone2', 80000.0)):
+            with self.subTest(return_case=return_label):
+                clock = [100.0]
+                with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch('authority.company_motion_client.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch('authority.company_motion_observer.time.monotonic', side_effect=lambda: clock[0]):
+                    service = CompanyMotionService()
+                    self.addCleanup(service.close)
+                    source = CompanyMotionSource(cockpit_radar_playback=True)
+                    self.addCleanup(source.close)
+                    source.configure(epoch, 1, operational_bits='11')
+                    g_obs = service.admit(1, '1' * 32, 1, sector_a, session_epoch, epoch)
+                    g_pub = service.admit(2, '2' * 32, 2, sector_a, session_epoch, epoch)
+                    service.set_running(True)
+
+                    sink = ReconnectingCompanyMotionClient.observing(service.port, g_obs, source, lambda _: True)
+                    self.addCleanup(sink.close)
+                    observer = source._observer
+                    delivered = []
+                    observer._send = lambda msg: delivered.append(msg) or True
+
+                    pub_queue = deque()
+                    pub_src = SimpleNamespace(registry=(epoch, 2), local_generation=local_gen,
+                                              poll=lambda _: pub_queue.popleft() if pub_queue else None)
+                    pub = CompanyMotionClient(service.port, g_pub, pub_src, lambda _: True)
+                    self.addCleanup(pub.close)
+
+                    def enqueue(seq, sector, x, vx=None):
+                        pub_queue.append({
+                            'version': 4, 'epoch': epoch, 'generation': local_gen, 'index': 2,
+                            'sequence': seq, 'sector_macro': sector,
+                            'source_time': 50.0 + seq, 'capture_time': clock[0],
+                            'x': float(x), 'y': 0.0, 'z': 0.0,
+                            'real_velocity': None if vx is None else {'x': float(vx), 'y': 0.0, 'z': 0.0},
+                            'orientation': {'yaw': 0.0, 'pitch': 0.0, 'roll': 0.0},
+                        })
+
+                    _pump(service, sink, pub, until=lambda: sink._client is not None and sink._client._running and pub._running)
+                    # Observer binds old local ship 0xc8 in sector_a Zone Z1.
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                    _pump(service, sink, pub, until=lambda: sink._client._sent_view == {sector_a: frozenset({2})})
+
+                    # Initial flight in sector_a Zone Z1.
+                    clock[0] = 100.25
+                    enqueue(1, sector_a, 1000.0)
+                    _pump(service, sink, pub, until=lambda: any(m.startswith('REMOTE4|cockpit|1|') for m in delivered))
+                    delivered.clear()
+
+                    # Pilot 2 leaves sector_a -> sector_b; server clears delivered/cockpit_routes & emits motion_end.
+                    clock[0] = 101.0
+                    # Old local hull 0xc8 in Zone Z1 stays visible and keeps heartbeating VIEW serial=1!
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                    enqueue(2, sector_b, 500.0)
+                    _pump(service, sink, pub, until=lambda: any(m.startswith('END|cockpit|1|') for m in delivered))
+
+                    obs_peer = next(peer for peer in service._peers.values() if peer.grant.index == 1)
+                    self.assertNotIn(2, obs_peer.delivered)
+                    self.assertNotIn(2, obs_peer.grant.cockpit_routes)
+                    # Yet the old Z1 hull keeps all three subscription layers locked to (sector_a, 2)!
+                    self.assertEqual(observer.cockpit_binding(), (sector_a, 2, '0xc8', 'PLB-002'))
+                    self.assertEqual(sink._client._sent_view, {sector_a: frozenset({2})})
+                    self.assertEqual(obs_peer.views, {sector_a: frozenset({2})})
+                    view_updates_before_return = obs_peer.grant.traffic.view_updates
+                    delivered.clear()
+
+                    # Pilot 2 returns to sector_a via DIFFERENT zone Z2 (within radar or even 80 km outside radar!).
+                    clock[0] = 102.0
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                    enqueue(3, sector_a, return_x)
+                    _pump(service, sink, pub, until=lambda: any(m.startswith('REMOTE4|cockpit|1|') for m in delivered))
+
+                    # Server immediately fans out Zone Z2 snapshot on the old view_id=1 (zero new view updates!)
+                    # and CompanyMotionObserver re-arms _active_tracks['cockpit'] on serial=1.
+                    self.assertEqual(obs_peer.grant.traffic.view_updates, view_updates_before_return)
+                    self.assertEqual(obs_peer.delivered[2], (g_pub['generation'], sector_a))
+                    self.assertEqual(observer.resume_routes(), [(2, g_pub['generation'], sector_a)])
+
+                    remote_z2 = next(m.split('|') for m in delivered if m.startswith('REMOTE4|cockpit|1|'))
+                    self.assertEqual((remote_z2[4], remote_z2[6], remote_z2[7], remote_z2[8]),
+                                     ('2', '3', sector_a, format(return_x, '.17g')))
+
+                    # Lua echoes SEEN4 because old Zone Z1 hull 0xc8 still passes reader:matches().
+                    seen4_z2 = ['SEEN4', *remote_z2[1:8], '0xc8', 'PLB-002', *remote_z2[8:16], *remote_z2[17:20]]
+                    observer.receive(seen4_z2)
+                    stats = observer.stats()
+                    self.assertEqual(stats['samples_confirmed'], 1)
+                    self.assertEqual(stats['last_confirmed']['position']['x'], return_x)
+                    self.assertEqual(stats['last_confirmed']['serial'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

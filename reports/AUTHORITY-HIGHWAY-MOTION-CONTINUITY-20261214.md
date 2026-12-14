@@ -219,3 +219,54 @@ At `19:00 CET`, Astra confirmed independent native Fedora GOG reproduction of Ga
   - Existing motion, observer, target, and playback suites (`test_authority_company_motion_{source,service,reconnect}`, `test_authority_company_observer_{trial_end,target}`, `test_authority_company_cockpit_playback`, `test_authority_company_hull_{playback_x4,stream_integration}`, `test_authority_job_descriptor_probe`), plus standalone LuaJIT fixtures (`authority_highway_motion_continuity.lua`, `authority_highway_receive_continuity.lua`, `authority_company_observer_stream.lua`, `authority_company_motion_source.lua`, `authority_company_cockpit_continuous_playback.lua`, `authority_company_hull_playback_x4.lua`, `authority_company_hull_stream_integration.lua`, and the embedded `test_authority_company_observer_target.py` Lua script via `lupa.luajit21`).
 
 *(Offline/synthetic verification only — NO live X4 run; generation handling untouched for Astra.)*
+
+---
+
+## 8. Offline Investigation: Observed Pilot Leaves Sector & Returns via a Different Zone (`20:00 CET` Follow-Up)
+
+At `20:00 CET`, Astra asked (offline only; **no live runs, no production code changes**):
+> *"When the observed pilot leaves the sector and comes back via a different zone, can an old locally visible ship prevent fresh radar placement? Please produce a minimal failing fixture or a trace showing why it cannot happen."*
+
+### Verdict: **Yes — an old locally visible ship in Zone `Z1` prevents fresh radar placement when the observed pilot returns to the same sector in Zone `Z2`**, at both the visibility/subscription layer and the native playback/alignment layer (even after Gap #1 generation handling is fixed).
+
+### Complete Step-by-Step Trace (Zero Production Code Changes)
+
+1. **Why the old ship stays locally visible across departure (`sector_a` Zone `Z1` → `sector_b`):**
+   - When Pilot 2 (`index = 2`, `actor = 0xc8`, `code = PLB-002`) leaves `sector_a` and reports `sector_b`, `CompanyMotionService._sample()` (`src/authority/company_motion_service.py:673-674`) calls `_retire_sample(2, gen1)`, clearing `peer.delivered[2]` and `grant.cockpit_routes[2]` and emitting `motion_end` → `CompanyMotionObserver.end()` → `END|cockpit|<serial>|...|sector_a`.
+   - **However**, nothing on the Observer client removes, hides, or relocates Pilot 2's local X4 hull `0xc8` out of `sector_a` Zone `Z1`.
+   - Both `src/authority/md/company_cockpit_observer.xml:50,67,135,148-159` and `src/authority/lua/company_cockpit_observer.lua:572-603` (`check_company_ship`) check only the local X4 world (`sector == player.sector`, `attention >= visible`, `isphysicsready`, `isradarvisible`, `dist <= maxradarrange`; and `mode == 'hud'` sets `$withinradar = true` even beyond radar range at `company_cockpit_observer.xml:32,150`). Neither `same_hull()` (`company_cockpit_observer.lua:29-32`) nor `same_binding()` (`company_observer_stream.lua:13-17`) tracks `zone` or remote departure.
+   - Consequently, `company_observer_stream.lua:86-106` never bumps `slot.serial` and keeps heartbeating `VIEW|cockpit|<serial>|...|sector_a|2|0xc8|PLB-002` every `0.5 s`. Neither `_retire_sample()` (`company_motion_service.py:333-360`), `CompanyMotionClient._end()` (`company_motion_client.py:165-174`), nor `CompanyMotionObserver.end()` (`company_motion_observer.py:287-291`) removes `(sector_a, 2)` from `peer.views`, `_sent_view`, or `view.active`.
+
+2. **How the old Zone `Z1` ship prevents fresh radar placement when Pilot 2 returns to `sector_a` in Zone `Z2`:**
+   - **Layer A — False "already on radar / already subscribed" state & premature `SEEN4` confirmation:**
+     - Every arrival/placement predicate that checks local visibility (`$ship.sector == player.sector`, `$ship.isradarvisible`, `cockpit_binding() ~= nil`, or `not view_matches(viewer.views, 2, sector_a)`) evaluates the **old parked Zone `Z1` hull** as already visible and already subscribed in `sector_a`.
+     - The instant Pilot 2 publishes its returning Zone `Z2` sample (`sector_a`, velocity stripped by `company_motion_source.py:471` / `company_motion_client.py:364`), `CompanyMotionService._fan_out()` (`L654-659`) immediately delivers `motion_snapshot` on the old `view_id` (zero new `motion_view` updates) and re-populates `peer.delivered[2]` & `grant.cockpit_routes[2]` (`L746-751`); `CompanyMotionObserver.snapshot()` (`L233-262`) emits `REMOTE4` and re-arms `_active_tracks['cockpit']`; and `company_observer_stream.lua:227-256` sees the old Zone `Z1` hull pass `slot.reader:matches(...)` and **immediately echoes `SEEN4`** (incrementing `samples_confirmed` and recording Zone `Z2` coordinates in `last_confirmed` while `0xc8` never left Zone `Z1`).
+     - This also occurs when Zone `Z2` is **outside** the Observer's radar range (e.g. `80 km` away while the old `Z1` hull sits `1 km` away): the Observer still receives `80 km`-away snapshots and echoes `SEEN4`.
+   - **Layer B — Hard cross-zone alignment refusal + burned reacquire token (occurs EVEN WITH Gap #1 fixed, on same non-revoked `GEN1` OR fresh `GEN2`, in BOTH discrete & continuous modes, single & multi-slot):**
+     - `company_cockpit_playback.lua:473` calls `adapter:bind(probe_binding)`, binding `company_hull_playback_x4.lua:59-60` to the old Zone `Z1` hull and locking **`confirmed_zone = Z1`**.
+     - On the very first returning velocity-less sample (`gap > MAX_STEP = 50 m`), `company_cockpit_playback.lua:487` runs **before** `L524` (`if not sample.real_velocity`):
+       1. `L504` immediately consumes the one-shot token **`reacquire_by_index[2] = false`** *before* calling `align()`.
+       2. `L505` calls `temp_session:align(sample_Z2)` → **`company_hull_playback_x4.lua:167`** checks `engine.destination_zone(sector_a, target) ~= confirmed_zone` (`Z2 ~= Z1`) and **returns `false`** (`0` native writes).
+       3. `L506-511` closes `temp_session`, clears `binding, active_index, active_generation`, and emits **`fault('alignment_failed')`**.
+     - All subsequent Zone `Z2` velocity samples now see `align_allowed == false` and fail permanently at `L495-501` with **`refused_over_50m` (`correction_out_of_bounds`)** (`0` writes; `0xc8` stays frozen in Zone `Z1` while `SEEN4` keeps confirming).
+     - **Post-arrival external warp race:** Even if a separate warp later moves `0xc8` from `Z1` to `Z2` *after* the first returning sample raced ahead on the kept `sector_a` subscription, any post-warp offset `> 50 m` (e.g. `80 m` from a fast pilot during warp round-trip latency) STILL fails permanently with `correction_out_of_bounds` because `reacquire_by_index[2]` was already burned against `Z1` (contrasted with Case 5b, where placing `0xc8` into `Z2` *before* returning samples arrive succeeds on the exact same `80 m` offset).
+   - **Layer C — `trial_first_contact = true` cannot rescue cross-zone return:**
+     - On the same `GEN1`, `last_by_index_gen[wkey]` is already non-nil (`L528`: `not last` is false); even on a fresh `GEN2`, `gap > 50 m` on baseline hits `L487` before `L524`, and even an artificial `<= 50 m` cross-seam baseline + `150 m` velocity step calls `start_first_contact` → `native_session:align()` which still fails `company_hull_playback_x4.lua:167` (`Z2 ~= Z1`, `first_contact_refused`, `0` writes).
+   - **Layer D — Near-seam `<= 50 m` return across `Z1|Z2` & rapid `< 5 s` return without `END`:**
+     - Even if both returning baseline and velocity samples are `<= 50 m` across the `Z1|Z2` seam, a fresh session begins with `has_verified_motion = false` (`company_hull_playback_x4.lua:59`), so the first write refuses `crossing` at `L133` (`not_dispatched` → `playback_failed`, `0` writes).
+     - On a rapid `< 5 s` discrete return while the old `Z1` controller is still active (no `END`), if the old ship was moving/extrapolating, `company_observer_stream.lua:291-301` drains `REMOTE4` (`sample()`) **before** `playback_trial:tick()` reads back the prior write (`outcome_uncertain() == true`), so `source_discontinuity` triggers `retire()` → **`closed = true` (`closed_uncertain`)**, permanently closing the entire cockpit slot! (If stationary, `outcome_uncertain == false` retires cleanly and the next sample hits Layer B `alignment_failed` → `correction_out_of_bounds`.)
+   - **Layer E — Baseline unfixed Gap #1 (`dd04fcfc`):** Without Astra's local generation fix, server's `END` on `sector_b` departure hits still-bound `serial = 1` → `mark_revoked(2, GEN1)` → returning `Z2` samples fail even earlier as `revoked_generation`.
+   - **Safety note for any future fix:** Notice `company_hull_playback_x4.lua:170` checks `within_radar(cockpit, actual, target, range)` only when `first_contact_guard` is passed, not on ordinary reacquire `align({x,y,z})` (`company_cockpit_playback.lua:505`), so relaxing cross-zone alignment without verifying radar range and departure/relocation would allow an out-of-radar Zone `Z2` sample (`80 km` away) to move a locally visible `Z1` hull.
+
+### Minimal Failing Offline Fixture & Verification (Synthetic Only — NO Live X4 Run, ZERO Production Changes)
+
+- **New minimal LuaJIT fixture:** `tests/authority_sector_reentry_radar_placement.lua` (Cases 1–6: cross-zone `alignment_failed` + burned reacquire token + post-arrival warp race across `multi`/`single` × `discrete`/`continuous` × `GEN1`/`GEN2`; `trial_first_contact` refusal; near-seam `<= 50 m` `has_verified_motion=false` refusal; baseline Gap #1 `revoked_generation`; rapid `< 5 s` `closed_uncertain` & stationary `source_discontinuity → alignment_failed`; and Case 5a/5b controls showing clean `Z2` playback + `80 m` same-zone align when the hull is placed in `Z2` before returning samples arrive).
+- **New Python wire/subscription tests in `tests/test_authority_highway_motion_continuity.py`:**
+  - `test_lua_sector_reentry_old_visible_ship_blocks_fresh_radar_placement` (invokes `tests/authority_sector_reentry_radar_placement.lua` via `luajit` or `tests/run_fixture_lua.py`).
+  - `test_sector_reentry_old_visible_ship_keeps_server_subscription_and_falsely_confirms_zone2` (real `CompanyMotionService` + `CompanyMotionClient` + `CompanyMotionObserver` + `ReconnectingCompanyMotionClient` for both `12 km` within-radar and `80 km` outside-radar Zone `Z2` returns).
+- **Offline check results (Windows Python `3.12.10` + `lupa.luajit21`, zero production edits, NO live X4 run):**
+  - `tests/test_authority_highway_motion_continuity.py`: **9/9 OK** (zero skips).
+  - `tests/authority_sector_reentry_radar_placement.lua` via `tests/run_fixture_lua.py`: **PASS**.
+  - `git diff --name-only dd04fcfc`: strictly test & report files only (zero production code changes).
+
+*(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
