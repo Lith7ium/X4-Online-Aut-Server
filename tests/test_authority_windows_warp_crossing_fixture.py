@@ -56,7 +56,8 @@ local function reply_velocity(args)
         w.active_lease, status = args.lease, 'set'
         op('vel_set zone=' .. args.zone)
     elseif args.op == 'stop' and w.active_lease == args.lease and args.zone == hex(w.zone) then
-        w.p = {x = args.ax or w.p.x, y = args.ay or w.p.y, z = args.az or w.p.z}
+        -- Windows runs 6/7: zeroing the velocity returns the ship to its last explicit placement.
+        if w.placed then w.p = {x = w.placed.x, y = w.placed.y, z = w.placed.z} end
         w.v = {x = 0, y = 0, z = 0}
         w.active_lease, w.stopped_lease, status = nil, args.lease, 'stopped'
         op('vel_stop zone=' .. args.zone)
@@ -153,7 +154,28 @@ if kind == 'retry_slow' or kind == 'retry_hard' then
     -- Several attempts in one launch: re-stage 45 m out after a setup failure.
     make = function(deps) return fixture_mod.attempts(deps, {{}, {stage_before_m = 45}, {stage_before_m = 45}}) end
 end
+-- The production engine functions the real anchor_live_pose() uses (company_hull_playback_x4.lua).
+local engine
+if kind == 'anchored' or kind == 'anchor_refused' then
+    engine = {
+        cockpit = function() return {actor = 1, sector = 9, zone = B} end,
+        target = function(actor)
+            if actor ~= '0xca' then return end
+            return {actor = 0xca, sector = 9, zone = w.zone, code = 'TGT', sector_macro = 'sector_a'}
+        end,
+        zone_text = function(z) return hex(z) end,
+        read = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = 0.9599, pitch = 0, roll = 0} end,
+        destination_zone = function(_, p) return kind == 'anchor_refused' and A or zone_at(p) end,
+        write = function(actor, sector, pose)
+            assert(actor == 0xca and sector == 9 and pose.yaw == 0.9599)
+            w.p, w.placed = {x = pose.x, y = pose.y, z = pose.z}, {x = pose.x, y = pose.y, z = pose.z}
+            op('anchor_write')
+            return true
+        end,
+    }
+end
 w.fx = make({
+    anchor_engine = engine,
     clock = function() return w.now end,
     game_time = function() return w.gt end,
     read_pose = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = 0.9599, pitch = 0, roll = 0} end,
@@ -182,7 +204,7 @@ w.fx = make({
 
 for _ = 1, 3000 do
     w.frame, w.now, w.gt = w.frame + 1, w.now + DT, w.gt + DT
-    if w.pending then w.p, w.zone, w.pending = w.pending.p, w.pending.zone, nil end
+    if w.pending then w.p, w.zone, w.placed, w.pending = w.pending.p, w.pending.zone, w.pending.p, nil end
     w.p = {x = w.p.x + w.v.x * DT, y = w.p.y + w.v.y * DT, z = w.p.z + w.v.z * DT}
     -- The pilotless ship brakes any set velocity at about 66 m/s^2 (Windows run 2).
     local sp = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2)
@@ -217,7 +239,7 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     def setUpClass(cls):
         cls.r = {}
         for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md', 'stage_off', 'slow',
-                     'retry_slow', 'retry_hard'):
+                     'retry_slow', 'retry_hard', 'anchored', 'anchor_refused'):
             lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
             lua.globals()._ROOT = str(ROOT).replace('\\', '/')
             res = lua.execute(LUA, kind)
@@ -277,12 +299,60 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertEqual(s['set_outcome'], 'dispatched')
         self.assertAlmostEqual(float(s['boundary_s']), 905.844, delta=0.05)
         self.assertEqual(s['proposed'], '268.719,0.000,188.170')
-        # Without an anchor write MD acts one frame (about 3.1 m) after the anchor read.
         self.assertEqual(float(s['confirm1_md_ffi_m']), 0.0)
-        self.assertEqual(s['stop_verdict'], 'stop_anchor_drift')
-        # MD acts one frame after the anchor read, at the braked pre-stop speed.
         self.assertTrue(300.0 < float(s['pre_stop_speed']) < 328.1, s['pre_stop_speed'])
-        self.assertAlmostEqual(float(s['anchor_drift_m']), float(s['pre_stop_speed']) * 0.0095, delta=0.05)
+        # Without an anchor write the STOP returns the ship to the warp target (runs 6/7).
+        self.assertEqual(s['anchor_mode'], 'read_only')
+        self.assertEqual(s['stop_verdict'], 'stop_anchor_drift')
+        self.assertEqual(s['stop_pos'], s['warp_target'])
+        self.assertGreater(float(s['anchor_drift_m']), 25.0)
+
+    def test_the_production_anchor_write_before_the_stop_keeps_the_ship_where_it_was(self):
+        res, s = self.r['anchored'], self.r['anchored']['summary_map']
+        self.assertEqual((s['outcome'], s['anchor_mode']), ('endpoint', 'production_write'), res['logs'])
+        ops = [o.split(' ')[0] for o in self.ops('anchored')]
+        # Same order and measurements as before, with one position write right before the STOP.
+        self.assertEqual(ops, ['stage', 'readback', 'launch', 'warp', 'readback', 'readback', 'vel_set',
+                               'readback', 'anchor_write', 'vel_stop', 'readback', 'readback'], res['ops'])
+        self.assertEqual((s['stop_verdict'], s['stop_pos']), ('accepted', s['anchor_pos']))
+        self.assertLessEqual(float(s['anchor_drift_m']), 0.001)
+        # MD acts one update after the write; the ship returns only that one frame of travel.
+        self.assertAlmostEqual(float(s['snapback_m']), float(s['pre_stop_speed']) * 0.0095, delta=0.05)
+        self.assertGreater(float(s['anchor_from_warp_target_m']), 25.0)
+        for n in (1, 2):
+            self.assertEqual(s[f'post_stop{n}_md_pos'], s['anchor_pos'])
+            self.assertEqual(s[f'post_stop{n}_md_zone'], '0x195')
+            self.assertEqual(float(s[f'post_stop{n}_from_anchor_m']), 0.0)
+            self.assertEqual(float(s[f'post_stop{n}_md_speed']), 0.0)
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_refused_anchor_never_sends_an_unanchored_stop(self):
+        res, s = self.r['anchor_refused'], self.r['anchor_refused']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed']), ('failed', 'stop_not_dispatched'), res['logs'])
+        self.assertEqual(s['anchor_refusal'], 'anchor_destination_zone_mismatch')
+        self.assertNotIn('anchor_write', res['ops'])
+        self.assertNotIn('vel_stop', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+        self.assertEqual(res['speed'], 0)
+
+    def test_the_production_engine_is_captured_without_changing_the_module(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()._ROOT = str(ROOT).replace('\\', '/')
+        same, write, enabled, failed = lua.execute(r'''
+            local fx = dofile(_ROOT .. '/tools/dev/authority_windows_warp_crossing.lua')
+            local hull = {}
+            hull.new = function() error('must not start a playback session') end
+            hull.new_x4 = function(o) hull.seen = o.enabled; return hull.new(o, {write = 'production write'}) end
+            local real = hull.new
+            local engine = fx.production_engine(hull)
+            local broken = {new = real, new_x4 = function() error('no ffi') end}
+            local none = fx.production_engine(broken)
+            return hull.new == real and broken.new == real, engine.write, hull.seen, none == nil
+        ''')
+        self.assertEqual((same, write, enabled, failed), (True, 'production write', True, True))
+        # The capture relies on the production constructor handing its engine to M.new.
+        source = (ROOT / 'src/authority/lua/company_hull_playback_x4.lua').read_text(encoding='utf-8')
+        self.assertIn('return M.new(options, {', source)
 
     def test_warp_into_an_unexpected_zone_halts_without_a_set(self):
         res, s = self.r['tempzone'], self.r['tempzone']['summary_map']

@@ -84,7 +84,50 @@ function M.new(d)
         d.md(control, args)
         return args.request_id
     end
+    -- The position write production's anchor_live_pose() does just before a STOP, through the
+    -- same production engine functions (company_hull_playback_x4.lua). Runs 6/7 only read the
+    -- position here and X4 returned the ship 104 m to the warp target. The observer, guard and
+    -- exclusive-slot checks are left out: this fixture has no playback session.
+    local function production_anchor()
+        local e = d.anchor_engine
+        local ok_c, c = pcall(e.cockpit)
+        local ok_t, t = pcall(e.target, d.binding.actor)
+        if not (ok_c and c and ok_t and t) then return false, 'anchor_cockpit_or_target_unavailable' end
+        if t.actor == c.actor or t.sector ~= c.sector then return false, 'anchor_target_changed' end
+        if t.sector_macro ~= d.binding.sector_macro or t.code ~= d.binding.code then
+            return false, 'anchor_target_identity_changed'
+        end
+        local zt = e.zone_text(t.zone)
+        if not zt or zt ~= bt then return false, 'anchor_target_zone_changed' end
+        local ok_r, live = pcall(e.read, t.actor)
+        if not (ok_r and live) then return false, 'anchor_read_failed' end
+        for _, k in ipairs({'x', 'y', 'z', 'yaw', 'pitch', 'roll'}) do
+            local n = live[k]
+            if type(n) ~= 'number' or n ~= n or math.abs(n) == math.huge then return false, 'anchor_read_failed' end
+        end
+        local ok_z, zone = pcall(e.destination_zone, t.sector, live)
+        if not ok_z or zone ~= t.zone then return false, 'anchor_destination_zone_mismatch' end
+        local ok_w, written = pcall(e.write, t.actor, t.sector, live)
+        if not ok_w or written ~= true then return false, 'anchor_write_failed' end
+        fx.anchor = live
+        out.anchor_pos, out.anchor_zone = v3(live), zt
+        out.anchor_game_time = ('%.5f'):format(frame())
+        out.anchor_from_warp_target_m = warp_target and ('%.4f'):format(norm(sub(live, warp_target))) or 'none'
+        log('anchor_write', {pos = out.anchor_pos, zone = zt, game_time = out.anchor_game_time,
+                             from_warp_target_m = out.anchor_from_warp_target_m})
+        return {x = live.x, y = live.y, z = live.z, yaw = live.yaw, pitch = live.pitch, roll = live.roll,
+                zone = zt, actor = d.binding.actor, sector_macro = d.binding.sector_macro}
+    end
+    out.anchor_mode = d.anchor_engine and 'production_write' or 'read_only'
     local function live_anchor()
+        if d.anchor_engine then
+            local pose, why = production_anchor()
+            if not pose then
+                out.anchor_refusal = out.anchor_refusal or why
+                log('anchor_refused', {why = why})
+            end
+            return pose, why
+        end
         local p = d.read_pose()
         local zt = d.zone_text(d.read_zone())
         if not (p and zt) then return false, 'anchor_unavailable' end
@@ -413,11 +456,12 @@ function M.new(d)
                 out[k .. '_md_ffi_m'] = m(md_p, ffi)
                 out[k .. '_md_speed'] = md_v and ('%.3f'):format(norm(md_v)) or 'none'
                 out[k .. '_from_receipt_m'], out[k .. '_from_pre_stop_m'] = m(md_p, rcpt), m(md_p, pre)
+                out[k .. '_from_anchor_m'] = m(md_p, fx.anchor)
                 out[k .. '_after_s'] = ('%.3f'):format(d.clock() - (fx.post_stop_clock or d.clock()))
                 log(k, {md_zone = f[6], md_pos = out[k .. '_md_pos'], ffi_pos = out[k .. '_ffi_pos'],
                         md_ffi_m = out[k .. '_md_ffi_m'], md_speed = out[k .. '_md_speed'],
                         from_receipt_m = out[k .. '_from_receipt_m'], from_pre_stop_m = out[k .. '_from_pre_stop_m'],
-                        after_s = out[k .. '_after_s']})
+                        from_anchor_m = out[k .. '_from_anchor_m'], after_s = out[k .. '_after_s']})
             else
                 out[k .. '_md_zone'] = 'refused:' .. tostring(f[3])
             end
@@ -459,8 +503,9 @@ function M.new(d)
                 fail('destination_set_refused', {why = row.fail_reason, md_why = row.md_why})
             end
         elseif row.op == 'stop' and (row.ok or row.status == 'stopped') then
-            -- No anchor position is written here, so the module may refuse the receipt for
-            -- anchor drift (one frame of motion before MD acts). MD has still stopped the ship.
+            -- With anchor_engine the live position was written just before this STOP. Without it
+            -- the module refuses the receipt for anchor drift: X4 returned the ship to its last
+            -- explicit placement, the warp target (runs 6/7). MD has still stopped the ship.
             stop_row = row
             out.stop_verdict = row.ok and 'accepted' or tostring(row.fail_reason)
             out.anchor_drift_m = row.anchor_drift_m and ('%.4f'):format(row.anchor_drift_m) or 'none'
@@ -476,8 +521,7 @@ function M.new(d)
                 log('endpoint', {pos = out.stop_pos, zone = out.stop_zone, pre_stop_local = out.pre_stop_local,
                                  pre_stop_speed = out.pre_stop_speed, stop_speed = out.stop_speed,
                                  verdict = out.stop_verdict, anchor_drift_m = out.anchor_drift_m})
-                -- Run 6: the STOP receipt read the warp target 104 m back. Two later readbacks
-                -- tell a stale same-cue read from a real snap-back.
+                -- Two later readbacks tell a stale same-cue read from a real move (run 7: real).
                 fx.post_stop_frame = frame()
                 goto_stage('post_stop')
             end
@@ -617,6 +661,18 @@ function M.attempts(d, plans)
         return copy
     end
     return A
+end
+
+-- The engine functions company_hull_playback_x4.lua builds for X4 (read, write, zone lookup),
+-- taken from its own constructor. No playback session starts and the module is left as it was.
+function M.production_engine(hull)
+    local engine
+    local original = hull.new
+    hull.new = function(_, e) engine = e end
+    local ok, err = pcall(hull.new_x4, {enabled = true})
+    hull.new = original
+    if not ok then return nil, err end
+    return engine
 end
 
 X4LAN_WARP_CROSSING_FIXTURE = M

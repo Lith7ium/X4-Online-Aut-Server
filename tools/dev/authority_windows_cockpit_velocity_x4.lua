@@ -340,7 +340,11 @@ local function begin_cmd(cmd)
             clock = udp.monotonic,
             on_event = function(row) if warp_fx then warp_fx:on_velocity_row(row) end end,
         }))
+        -- Run 7: without production's position write before the STOP, X4 moved the ship 104 m
+        -- back to the warp target. Use that exact write (anchor_live_pose() in production).
+        local anchor_engine = assert(X4LAN_WARP_CROSSING_FIXTURE.production_engine(X4LAN_COMPANY_HULL_PLAYBACK_X4))
         warp_fx = assert(X4LAN_WARP_CROSSING_FIXTURE.attempts({
+            anchor_engine = anchor_engine,
             clock = udp.monotonic,
             game_time = function() return C.GetCurrentGameTime() end,
             read_pose = function()
