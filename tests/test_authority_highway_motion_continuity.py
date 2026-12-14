@@ -134,6 +134,134 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
                 self.assertEqual(snapshots[-1]['sector_macro'], 'cluster_06_sector001_macro')
                 self.assertIsNone(snapshots[-1]['real_velocity'])
 
+    def test_suspend_resume_sector_change_and_stale_udp_block_pre_suspend_leak_in_fresh_window(self):
+        """Pre-suspend sector A poses/velocities queued in UDP cannot escape into a resumed window."""
+        epoch, session_epoch = 'a' * 32, 'b' * 32
+        clock = [100.0]
+
+        def monotonic():
+            return clock[0]
+
+        with patch('authority.company_motion_service.time.monotonic', side_effect=monotonic), \
+                patch('authority.company_motion_client.time.monotonic', side_effect=monotonic), \
+                patch('authority.company_motion_source.native_capture_now', side_effect=monotonic):
+            service = CompanyMotionService()
+            self.addCleanup(service.close)
+            service.set_running(True)
+
+            traveler_cred = service.admit(1, '1' * 32, 1073, 'cluster_06_sector002_macro', session_epoch, epoch)
+            observer_cred = service.admit(2, '2' * 32, 1074, 'cluster_06_sector002_macro', session_epoch, epoch)
+
+            traveler_src = CompanyMotionSource()
+            observer_src = CompanyMotionSource()
+            self.addCleanup(traveler_src.close)
+            self.addCleanup(observer_src.close)
+            t_cfg = traveler_src.configure(epoch, 1073)
+            observer_src.configure(epoch, 1074)
+            t_dest = ('127.0.0.1', t_cfg['port'])
+            t_prefix = traveler_src._prefix()
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as owned_udp:
+                owned_udp.bind(('127.0.0.1', 0))
+                validate_t = lambda addr: addr == owned_udp.getsockname()
+                validate_o = lambda addr: False
+
+                snapshots = []
+                traveler_client = CompanyMotionClient(service.port, traveler_cred, traveler_src, validate_t)
+                observer_client = CompanyMotionClient(
+                    service.port, observer_cred, observer_src, validate_o,
+                    cockpit_playback_limit=1,
+                    on_snapshot=snapshots.append,
+                    on_end=lambda idx, gen: None,
+                    on_transport_lost=lambda idx, gen: None,
+                )
+                self.addCleanup(traveler_client.close)
+                self.addCleanup(observer_client.close)
+
+                observer_client.set_view('cluster_06_sector002_macro', [1073])
+                _pump(service, traveler_client, observer_client,
+                      until=lambda: (observer_client._window == service.window
+                                     and traveler_client._window == service.window
+                                     and observer_client._sent_view is not None))
+
+                # Window 1: establish moving velocity (160 m/s) in sector A.
+                clock[0] = 100.25
+                owned_udp.sendto(
+                    t_prefix + f'SAMPLE4|{epoch}|1073|1|cluster_06_sector002_macro|500.25|100.25|100|0|0|-|-|-|0|0|0|'.encode(),
+                    t_dest,
+                )
+                _pump(service, traveler_client, observer_client, until=lambda: service.accepted_samples == 1)
+                clock[0] = 100.50
+                owned_udp.sendto(
+                    t_prefix + f'SAMPLE4|{epoch}|1073|2|cluster_06_sector002_macro|500.50|100.50|140|0|0|160|0|0|0|0|0|'.encode(),
+                    t_dest,
+                )
+                _pump(service, traveler_client, observer_client, until=lambda: service.accepted_samples == 2)
+                self.assertEqual(service.samples_with_velocity, 1)
+
+                # Pre-suspend sample 3 (sector A, 160 m/s) is queued in local UDP just before pause.
+                clock[0] = 100.75
+                owned_udp.sendto(
+                    t_prefix + f'SAMPLE4|{epoch}|1073|3|cluster_06_sector002_macro|500.75|100.75|180|0|0|160|0|0|0|0|0|'.encode(),
+                    t_dest,
+                )
+                # Server suspends (window 2) then resumes (window 3, fresh window).
+                clock[0] = 101.00
+                service.set_running(False)
+                _pump(service, traveler_client, observer_client,
+                      until=lambda: traveler_client._window == 2 and observer_client._window == 2)
+                clock[0] = 101.25
+                service.set_running(True)
+                _pump(service, traveler_client, observer_client,
+                      until=lambda: traveler_client._window == 3 and observer_client._window == 3)
+
+                # Stale pre-suspend sample 3 (and another pre-resume capture) must not escape into window 3.
+                owned_udp.sendto(
+                    t_prefix + f'SAMPLE4|{epoch}|1073|4|cluster_06_sector002_macro|501.00|101.25|220|0|0|160|0|0|0|0|0|'.encode(),
+                    t_dest,
+                )
+                _pump(service, traveler_client, observer_client)
+                self.assertEqual(service.accepted_samples, 2)
+                self.assertEqual(service.samples_with_velocity, 1)
+                self.assertIsNone(traveler_client._awaiting_sample)
+
+                # Fresh window 3: pilot is now in destination sector B; even if a position-only
+                # baseline and a velocity sample coalesce in one UDP drain, the first sample
+                # entering window 3 must carry real_velocity=None.
+                observer_client.set_view('cluster_06_sector001_macro', [1073])
+                _pump(service, traveler_client, observer_client,
+                      until=lambda: observer_client._sent_view == {'cluster_06_sector001_macro': frozenset({1073})})
+                clock[0] = 101.50
+                owned_udp.sendto(
+                    t_prefix + f'SAMPLE4|{epoch}|1073|5|cluster_06_sector001_macro|501.50|101.50|2000|0|0|-|-|-|0|0|0|'.encode(),
+                    t_dest,
+                )
+                owned_udp.sendto(
+                    t_prefix + f'SAMPLE4|{epoch}|1073|6|cluster_06_sector001_macro|501.75|101.75|2060|0|0|240|0|0|0|0|0|'.encode(),
+                    t_dest,
+                )
+                clock[0] = 101.75
+                _pump(service, traveler_client, observer_client, until=lambda: service.accepted_samples == 3)
+                self.assertEqual(service.last_ship_position, {
+                    'index': 1073, 'sector_macro': 'cluster_06_sector001_macro', 'sequence': 6,
+                })
+                self.assertEqual(service.samples_with_velocity, 1)
+                _pump(service, traveler_client, observer_client,
+                      until=lambda: snapshots and snapshots[-1]['sector_macro'] == 'cluster_06_sector001_macro')
+                self.assertEqual(snapshots[-1]['sequence'], 6)
+                self.assertIsNone(snapshots[-1]['real_velocity'])
+
+                # Next fresh sample in sector B establishes velocity cleanly in the new window.
+                clock[0] = 102.00
+                owned_udp.sendto(
+                    t_prefix + f'SAMPLE4|{epoch}|1073|7|cluster_06_sector001_macro|502.00|102.00|2120|0|0|240|0|0|0|0|0|'.encode(),
+                    t_dest,
+                )
+                _pump(service, traveler_client, observer_client, until=lambda: service.accepted_samples == 4)
+                self.assertEqual(service.samples_with_velocity, 2)
+                _pump(service, traveler_client, observer_client, until=lambda: snapshots[-1]['sequence'] == 7)
+                self.assertEqual(snapshots[-1]['real_velocity'], {'x': 240.0, 'y': 0.0, 'z': 0.0})
+
     def test_descriptor_probe_md_limits_transit_to_superhighway_only(self):
         """MD transit branch accepts only issuperhighway (not islocalhighway), unlike server pose MD."""
         probe_root = ET.parse(ROOT / 'tools/dev/authority_job_descriptor_probe.xml').getroot()

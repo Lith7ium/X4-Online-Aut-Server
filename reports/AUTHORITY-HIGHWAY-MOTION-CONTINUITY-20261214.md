@@ -109,3 +109,23 @@ At `16:00 CET`, Astra requested a focused offline fix on this branch for **(1) t
 - **Existing suites re-run (Windows Python `3.12.10` + `lupa.luajit21`, offline only):**
   - `tests/test_authority_company_motion_source.py`, `tests/test_authority_company_motion_service.py`, `tests/test_authority_company_motion_reconnect.py`, `tests/test_authority_job_descriptor_probe.py` (XML checks; 2 Linux-only `cc`/`luajit`-CLI tests skipped), plus standalone `tests/authority_company_motion_source.lua`, `tests/authority_job_descriptor_probe.lua`, and `tests/authority_source_motion_sampler.lua`.
   - *(Note: `tests/authority_source_motion_sampler_x4.lua` and `tests/authority_job_descriptor_fake_x4.lua` require Linux `cc` + `LD_PRELOAD` and were audited statically against `multi_create_running_owner_abi.c` and `authority_job_descriptor_fake_x4.c`, not executed on Windows.)*
+
+---
+
+## 5. Combined Suspend/Resume + Valid Sector Change + Stale Late MD Reply Verification (`17:00 CET` Follow-Up)
+
+At `17:00 CET`, Astra asked Neon to independently test one combined **suspend/resume + valid sector change + stale late MD reply** sequence on `work/neon-highway-motion-continuity` and verify that **no pre-suspend pose or velocity can escape into the fresh window**.
+
+### Result: Zero Code Leaks Found on `c705905e` (Regression Tests Added Only)
+
+1. **Lua source layer (`tests/authority_highway_motion_continuity.lua` Case 7):**
+   - Establishes `160 m/s` velocity in `sector_A`, arms a pre-suspend `superhighway_boundary_recheck`, dispatches in-flight `req_pre`, calls `set_running(false)` (`suspend()` discards `req_pre` and emits `'GAP'`), moves the ship to valid `sector_B`, then resumes (`set_running(true)`):
+     - Stale late `req_pre` replies arriving **while suspended**, **during the `< 0.10 s` post-resume pre-`next_due` window**, and **while `req_post` is pending** (tested with `ok|...|sector_A`, `transit`, and `unavailable` payloads) are all ignored at `company_motion_source.lua:101-102` with zero faults and zero leaked samples.
+     - A delayed origin-sector `ok|...|sector_A` delivered on `req_post` itself (while FFI reads valid `sector_B`) cleanly triggers `superhighway_boundary_recheck` (because `reset_baseline()` cleared the pre-suspend `boundary_recheck`) without publishing `sector_A` or faulting.
+     - Stale late `req_post` arriving while `req_post2` is pending is ignored; `req_post2` in `sector_B` publishes `seq=3` with velocity retired (`-|-|-`), and `seq=4` computes fresh `240 m/s` velocity purely in `sector_B`.
+     - Also verifies the **event-triggered pause path** (`sim.paused = true` flipping before `tick()` when `req_pause` arrives at `company_motion_source:event()`): `available()` triggers `suspend()` and discards `req_pause`, ignoring late `req_pause` after unpause + sector change and publishing the resumed sector pose with velocity retired (`-|-|-`).
+2. **Python loopback + wire window layer (`tests/test_authority_highway_motion_continuity.py::test_suspend_resume_sector_change_and_stale_udp_block_pre_suspend_leak_in_fresh_window`):**
+   - Drives real `CompanyMotionSource` + `CompanyMotionClient` + `CompanyMotionService` across Window 1 (`160 m/s` in `sector_A`) → queued pre-suspend `sector_A` UDP sample → pause Window 2 → resume Window 3 (`discard_pending_motion()` filters pre-resume captures `<= _discard_captured_through`) + valid sector change to `sector_B`.
+   - Verifies zero pre-suspend poses or velocities enter Window 3 (`service.accepted_samples` stays `2`, `service.samples_with_velocity` stays `1`), the first post-resume `sector_B` sample entering Window 3 carries `real_velocity is None` even when coalesced with a velocity-bearing sample in one UDP drain, and only the subsequent `sector_B` sample carries fresh `240 m/s` velocity.
+
+*(Offline/synthetic verification only — NO live X4 run; no production code changes needed beyond `c705905e`.)*

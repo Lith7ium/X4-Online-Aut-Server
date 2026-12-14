@@ -485,4 +485,96 @@ for _, bad in ipairs({
     assert(#rig.packets == 3 and rig.packets[2] == 'GAP' and rig.packets[3] == 'GAP')
 end
 
+-- Case 7: Combined suspend/resume + valid sector change + stale late MD replies:
+-- Exercises pre-suspend boundary_recheck + pending req_pre + suspend() + valid sector
+-- change (sector A -> sector B) + stale late req_pre replies (while suspended, during
+-- <0.10 s pre-due resume, and while req_post is pending) + stale origin-sector reply
+-- on req_post + stale late req_post + fresh req_post2 in sector B, plus event-triggered
+-- pause suspend. Verifies zero pre-suspend poses or velocities escape into the fresh window.
+do
+    local rig = make_rig()
+    rig.step_ok(0.25, 100, SECTOR_A_HEX, 'cluster_06_sector002_macro')
+    rig.step_ok(0.25, 140, SECTOR_A_HEX, 'cluster_06_sector002_macro')
+    assert(#rig.packets == 2 and rig.packets[2]:match('|160|0|0|'))
+
+    -- Arm pre-suspend boundary_recheck, then issue an in-flight pre-suspend request req_pre.
+    local req_br = rig.issue_probe(0.25, 180)
+    sim.sector, sim.zone, sim.highway = u64(0), HIGHWAY_ID, HIGHWAY_ID
+    rig.deliver(req_br, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_A_HEX .. '|cluster_06_sector002_macro')
+    assert(#rig.faults == 0 and rig.gaps[1] == 'superhighway_boundary_recheck' and rig.packets[3] == 'GAP')
+
+    local req_pre = rig.issue_probe(0.25, 220)
+    assert(req_pre ~= req_br)
+
+    -- Suspend while req_pre is in flight, then complete a valid sector transfer to sector B.
+    rig.owner:set_running(false)
+    assert(#rig.packets == 4 and rig.packets[4] == 'GAP')
+    sim.sector, sim.zone, sim.highway = SECTOR_B_ID, u64(0), u64(0)
+    sim.x = 2000
+
+    -- Stale late req_pre arrives while suspended: ignored without emitting pose or faulting.
+    rig.deliver(req_pre, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_A_HEX .. '|cluster_06_sector002_macro')
+    assert(#rig.packets == 4 and #rig.faults == 0)
+
+    -- Resume within <0.10 s of previous completion (reset_baseline runs before next_due):
+    -- stale late req_pre arrives before req_post is even dispatched: still ignored.
+    rig.owner:set_running(true)
+    sim.now = sim.now + 0.05
+    sim.game = sim.game + 0.05
+    rig.owner:tick()
+    rig.deliver(req_pre, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_A_HEX .. '|cluster_06_sector002_macro')
+    assert(#rig.packets == 4 and #rig.faults == 0)
+
+    -- Fresh window dispatches req_post; stale late req_pre replies (ok, transit, unavailable)
+    -- arriving while req_post is pending are all ignored with zero faults or leaked poses.
+    local req_post = rig.issue_probe(0.20, 2000)
+    assert(req_post ~= req_pre)
+    for _, stale_body in ipairs({
+        'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_A_HEX .. '|cluster_06_sector002_macro',
+        'transit|' .. TARGET_HEX,
+        'unavailable',
+    }) do
+        rig.deliver(req_pre, stale_body)
+    end
+    assert(#rig.packets == 4 and #rig.faults == 0)
+
+    -- Even if req_post itself receives a delayed origin-sector reply while ship is now in
+    -- valid sector B, cleared boundary_recheck lets it recover cleanly as a pose-free GAP.
+    rig.deliver(req_post, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_A_HEX .. '|cluster_06_sector002_macro')
+    assert(#rig.faults == 0 and rig.gaps[2] == 'superhighway_boundary_recheck')
+    assert(#rig.packets == 5 and rig.packets[5] == 'GAP')
+
+    -- Next probe req_post2 in fresh window ignores stale req_post and publishes the first
+    -- sector B pose with velocity retired (-|-|-), then computes fresh sector B velocity.
+    local req_post2 = rig.issue_probe(0.25, 2000)
+    assert(req_post2 ~= req_post)
+    rig.deliver(req_post, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_B_HEX .. '|cluster_06_sector001_macro')
+    assert(#rig.packets == 5 and #rig.faults == 0)
+
+    rig.deliver(req_post2, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_B_HEX .. '|cluster_06_sector001_macro')
+    assert(#rig.faults == 0 and #rig.packets == 6)
+    assert(rig.packets[6]:match('^SAMPLE4|.*|3|cluster_06_sector001_macro|.*|2000|0|0|%-|%-|%-|'))
+
+    rig.step_ok(0.25, 2060, SECTOR_B_HEX, 'cluster_06_sector001_macro')
+    assert(#rig.faults == 0 and #rig.packets == 7)
+    assert(rig.packets[7]:match('^SAMPLE4|.*|4|cluster_06_sector001_macro|.*|2060|0|0|240|0|0|'))
+
+    -- Event-triggered pause suspend: req_pause arrives after sim.paused flips true (before tick),
+    -- so company_motion_source suspends and discards req_pause instead of publishing it.
+    local req_pause = rig.issue_probe(0.25, 2120)
+    sim.paused = true
+    rig.deliver(req_pause, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_B_HEX .. '|cluster_06_sector001_macro')
+    assert(#rig.faults == 0 and #rig.packets == 8 and rig.packets[8] == 'GAP')
+
+    sim.paused = false
+    sim.sector = SECTOR_A_ID
+    local req_after_pause = rig.issue_probe(0.25, 300)
+    assert(req_after_pause ~= req_pause)
+    rig.deliver(req_pause, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_B_HEX .. '|cluster_06_sector001_macro')
+    assert(#rig.packets == 8 and #rig.faults == 0)
+    rig.deliver(req_after_pause, 'ok|' .. TARGET_HEX .. '|ship_macro|player|' .. SECTOR_A_HEX .. '|cluster_06_sector002_macro')
+    assert(#rig.faults == 0 and #rig.packets == 9)
+    assert(rig.packets[9]:match('^SAMPLE4|.*|5|cluster_06_sector002_macro|.*|300|0|0|%-|%-|%-|'))
+end
+
 print('highway motion continuity fix and adversarial offline checks passed')
