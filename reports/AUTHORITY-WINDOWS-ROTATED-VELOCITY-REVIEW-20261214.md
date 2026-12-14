@@ -90,5 +90,5 @@ launch, and records the nose, converted and raw velocity headings after the warp
 STOP. It also records the ship's travel between two MD positions, which does not depend on a velocity read.
 The crossing warp itself still gets no rotation, as in `ApplyPose`. Without the option nothing changes.
 
-Offline tests only, against a fake world: 22 fixture tests pass (1 skipped), 182 `test_authority_windows*`
-tests pass (2 skipped). The new Stage branch has not run in X4. A run needs one launch and a go.
+Offline tests only, against a fake world: 21 fixture tests pass and 1 is skipped; of 182
+`test_authority_windows*` tests 180 pass and 2 are skipped. The new Stage branch has not run in X4. A run needs one launch and a go.
