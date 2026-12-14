@@ -2,12 +2,15 @@
 
 Synthetic/mocked FFI, LuaJIT, and loopback socket checks only; never launches X4.
 """
+from collections import deque
+import json
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -17,6 +20,8 @@ sys.path.insert(0, str(ROOT / 'src'))
 
 from authority.company_motion_client import CompanyMotionClient
 from authority.company_motion_frames import MAX_SAMPLE_AGE
+from authority.company_motion_observer import CompanyMotionObserver
+from authority.company_motion_reconnect import ReconnectingCompanyMotionClient
 from authority.company_motion_service import CompanyMotionService
 from authority.company_motion_source import CompanyMotionSource
 
@@ -276,6 +281,244 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
         pose_xml = (ROOT / 'src/authority/md/company_ship_pose.xml').read_text(encoding='utf-8')
         self.assertIn('@$ship.zone.islocalhighway', pose_xml)
         self.assertIn('@$ship.zone.issuperhighway', pose_xml)
+
+    def test_lua_receive_side_delayed_acks_radar_eligibility_and_end_revocation(self):
+        luajit = shutil.which('luajit')
+        runner = [luajit] if luajit else [sys.executable, 'tests/run_fixture_lua.py']
+        subprocess.run([*runner, 'tests/authority_highway_receive_continuity.lua'], cwd=ROOT, check=True)
+
+    def test_receive_side_delayed_pre_suspend_tcp_and_udp_acks_after_fresh_new_sector_packet(self):
+        """Delayed pre-suspend TCP motion_received and UDP SEEN4 ACKs cannot corrupt a fresh new-sector packet."""
+        epoch, session_epoch = 'a' * 32, 'b' * 32
+        sector_a, sector_b, sector_c = (
+            'cluster_06_sector002_macro', 'cluster_06_sector001_macro', 'cluster_01_sector001_macro',
+        )
+
+        def sample_for(grant, seq, sector, x, vx=None):
+            return {
+                'version': 4, 'epoch': grant['epoch'], 'generation': grant['generation'],
+                'index': grant['index'], 'sequence': seq, 'sector_macro': sector,
+                'source_time': 10.0 + seq, 'capture_time': 20.0 + seq,
+                'x': float(x), 'y': 0.0, 'z': 0.0,
+                'real_velocity': None if vx is None else {'x': float(vx), 'y': 0.0, 'z': 0.0},
+                'orientation': {'yaw': 0.1, 'pitch': 0.2, 'roll': 0.3},
+            }
+
+        # (1) TCP motion_received across server pause/resume (window 1 -> 2 -> 3) and same-window replay.
+        service = CompanyMotionService()
+        self.addCleanup(service.close)
+        g_obs = service.admit(1, '1' * 32, 1, sector_a, session_epoch, epoch)
+        g_pub = service.admit(2, '2' * 32, 2, sector_a, session_epoch, epoch)
+        service.set_running(True)
+
+        def raw_bind(grant, **caps):
+            sock = socket.create_connection(('127.0.0.1', service.port), timeout=1)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.addCleanup(sock.close)
+            stream = sock.makefile('rb')
+            self.addCleanup(stream.close)
+            sock.sendall(json.dumps({'kind': 'bind_motion', 'ticket': grant['ticket'], **caps}).encode() + b'\n')
+            service.poll()
+            self.assertEqual(json.loads(stream.readline())['kind'], 'motion_bound')
+            return sock, stream
+
+        def raw_send(sock, msg):
+            sock.sendall(json.dumps(msg).encode() + b'\n')
+            service.poll()
+
+        pub_sock, pub_stream = raw_bind(g_pub)
+        obs_sock, obs_stream = raw_bind(g_obs, loss_notifications=True, cockpit_playback_limit=3)
+
+        # Window 1: subscribe sector A, receive seq 1, leave its window-1 ACK delayed.
+        raw_send(obs_sock, {'kind': 'motion_view', 'window': 1, 'view_id': 1, 'sector_macro': sector_a, 'indices': [2]})
+        raw_send(pub_sock, {'kind': 'motion_sample', 'window': 1, 'sample': sample_for(g_pub, 1, sector_a, 100)})
+        self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_sampled')
+        snap1 = json.loads(obs_stream.readline())
+        self.assertEqual((snap1['kind'], snap1['window'], snap1['sample']['sector_macro']), ('motion_snapshot', 1, sector_a))
+
+        # Server pause (window 2) -> resume (window 3).
+        service.set_running(False)
+        service.poll()
+        self.assertEqual(json.loads(obs_stream.readline()), {'kind': 'motion_state', 'window': 2, 'running': False})
+        service.set_running(True)
+        service.poll()
+        self.assertEqual(json.loads(obs_stream.readline()), {'kind': 'motion_state', 'window': 3, 'running': True})
+
+        # Window 3: fresh sector B view & snapshot arrive before the delayed window-1 ACK.
+        raw_send(obs_sock, {'kind': 'motion_view', 'window': 3, 'view_id': 1, 'sector_macro': sector_b, 'indices': [2]})
+        raw_send(pub_sock, {'kind': 'motion_sample', 'window': 3, 'sample': sample_for(g_pub, 2, sector_b, 500)})
+        snap2 = json.loads(obs_stream.readline())
+        self.assertEqual((snap2['kind'], snap2['window'], snap2['sample']['sector_macro'], snap2['sample']['sequence']),
+                         ('motion_snapshot', 3, sector_b, 2))
+
+        # Delayed pre-suspend window-1 ACK arriving AFTER fresh sector B snapshot is dropped harmlessly.
+        raw_send(obs_sock, {'kind': 'motion_received', 'window': 1, 'view_id': 1, 'index': 2,
+                            'generation': g_pub['generation'], 'sequence': 1})
+        peer_obs = next(peer for peer in service._peers.values() if peer.grant.index == 1)
+        self.assertEqual(peer_obs.awaiting_ack, (1, 2, g_pub['generation'], 2))
+        self.assertEqual(peer_obs.grant.traffic.snapshot_receipts, 0)
+
+        # Fresh window-3 ACK clears awaiting_ack and delivers seq 3 cleanly.
+        raw_send(pub_sock, {'kind': 'motion_sample', 'window': 3, 'sample': sample_for(g_pub, 3, sector_b, 520, vx=20)})
+        raw_send(obs_sock, {'kind': 'motion_received', 'window': 3, 'view_id': 1, 'index': 2,
+                            'generation': g_pub['generation'], 'sequence': 2})
+        snap3 = json.loads(obs_stream.readline())
+        self.assertEqual((snap3['sample']['sector_macro'], snap3['sample']['sequence']), (sector_b, 3))
+
+        # Same-window replay of an older view_id ACK after a fresh new-sector snapshot fails closed.
+        raw_send(obs_sock, {'kind': 'motion_view', 'window': 3, 'view_id': 2, 'sector_macro': sector_c, 'indices': [2]})
+        raw_send(pub_sock, {'kind': 'motion_sample', 'window': 3, 'sample': sample_for(g_pub, 4, sector_c, 900)})
+        raw_send(obs_sock, {'kind': 'motion_received', 'window': 3, 'view_id': 1, 'index': 2,
+                            'generation': g_pub['generation'], 'sequence': 3})
+        snap4 = json.loads(obs_stream.readline())
+        self.assertEqual((snap4['view_id'], snap4['sample']['sector_macro'], snap4['sample']['sequence']), (2, sector_c, 4))
+        raw_send(obs_sock, {'kind': 'motion_received', 'window': 3, 'view_id': 1, 'index': 2,
+                            'generation': g_pub['generation'], 'sequence': 3})
+        self.assertEqual(obs_stream.readline(), b'')
+
+        # (2) Same-window CompanyMotionClient local suspend (sector_a -> none -> sector_b) while
+        # pre-suspend view_id=1 snapshot is in flight: drops stale sector_a delivery while ACKing it
+        # so the fresh sector_b snapshot unblocks cleanly.
+        g_obs2 = service.admit(3, '3' * 32, 3, sector_c, session_epoch, epoch)
+        obs2_snaps = []
+        obs2_src = SimpleNamespace(registry=(epoch, 3), local_generation='d' * 32, poll=lambda _: None)
+        obs2 = CompanyMotionClient(service.port, g_obs2, obs2_src, lambda _: True,
+                                   on_snapshot=obs2_snaps.append, on_end=lambda *_: None)
+        self.addCleanup(obs2.close)
+        obs2.set_view(sector_c, [2])
+        _pump(service, obs2, until=lambda: obs2._sent_view == {sector_c: frozenset({2})} and len(obs2_snaps) == 1)
+        # Queue a new sector_c snapshot on server while obs2 locally suspends and switches to sector_b.
+        raw_send(pub_sock, {'kind': 'motion_sample', 'window': 3, 'sample': sample_for(g_pub, 5, sector_c, 920, vx=20)})
+        service.poll()  # Sends motion_snapshot(view_id=1, sector_c, seq=5) into TCP buffer before obs2 reads it.
+        obs2.set_views([])
+        obs2.set_view(sector_b, [2])
+        raw_send(pub_sock, {'kind': 'motion_sample', 'window': 3, 'sample': sample_for(g_pub, 6, sector_b, 600)})
+        _pump(service, obs2, until=lambda: any(s['sector_macro'] == sector_b for s in obs2_snaps))
+        self.assertEqual([(s['sector_macro'], s['sequence']) for s in obs2_snaps],
+                         [(sector_c, 4), (sector_b, 6)])
+
+        # (3) Local UDP SEEN4 at CompanyMotionObserver after suspend/resume + sector change + fresh REMOTE4.
+        sent = []
+        views = []
+        observer = CompanyMotionObserver((epoch, 1), lambda msg: sent.append(msg.split('|')) or True,
+                                         cockpit_playback_slots=1)
+        observer.bind_views(views.append)
+        observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+        observer.snapshot(sample_for(g_pub, 1, sector_a, 100, vx=160))
+        remote_a = sent[-1]
+        self.assertEqual((remote_a[0], remote_a[2], remote_a[7]), ('REMOTE4', '1', sector_a))
+        delayed_seen4_a = ['SEEN4', *remote_a[1:8], '0xc8', 'PLB-002', *remote_a[8:16], *remote_a[17:20]]
+
+        # Suspend (reset_world + clear VIEW) -> resume in sector B -> fresh REMOTE4 pending.
+        observer.reset_world()
+        observer.receive(['VIEW', 'cockpit', '2', epoch, '-', '0', '-', '-'])
+        observer.receive(['VIEW', 'cockpit', '3', epoch, sector_b, '2', '0xc8', 'PLB-002'])
+        observer.snapshot(sample_for(g_pub, 2, sector_b, 500, vx=None))
+        remote_b = sent[-1]
+        self.assertEqual((remote_b[0], remote_b[2], remote_b[7]), ('REMOTE4', '3', sector_b))
+
+        # Delayed pre-suspend SEEN4 (old serial, forged serial/old sector, forged serial/new sector/old seq).
+        observer.receive(delayed_seen4_a)
+        observer.receive(['SEEN4', 'cockpit', '3', *delayed_seen4_a[3:]])
+        observer.receive(['SEEN4', 'cockpit', '3', epoch, '2', g_pub['generation'], '1', sector_b,
+                          '0xc8', 'PLB-002', *remote_a[8:16], *remote_a[17:20]])
+        self.assertEqual(observer.stats()['samples_confirmed'], 0)
+
+        # Genuine fresh sector B SEEN4 confirms cleanly (pending entry was not popped by stale ACKs).
+        fresh_seen4_b = ['SEEN4', *remote_b[1:8], '0xc8', 'PLB-002', *remote_b[8:16], *remote_b[17:20]]
+        observer.receive(fresh_seen4_b)
+        stats = observer.stats()
+        self.assertEqual(stats['samples_confirmed'], 1)
+        self.assertEqual((stats['last_confirmed']['sector_macro'], stats['last_confirmed']['sequence'],
+                          stats['last_confirmed']['serial']), (sector_b, 2, 3))
+
+    def test_receive_side_live_grant_end_emitted_on_sector_change_and_server_pause_resume(self):
+        """Documents Gap #1 wire trigger: both sector change and pause/resume emit END for a still-live grant."""
+        epoch, session_epoch, local_gen = 'a' * 32, 'b' * 32, 'c' * 32
+        sector_a, sector_b = 'cluster_06_sector002_macro', 'cluster_06_sector001_macro'
+
+        for trigger in ('sector_change_same_window', 'sector_change_after_3s_hidden', 'server_pause_resume'):
+            with self.subTest(trigger=trigger):
+                clock = [100.0]
+                with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch('authority.company_motion_client.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch('authority.company_motion_observer.time.monotonic', side_effect=lambda: clock[0]):
+                    service = CompanyMotionService()
+                    self.addCleanup(service.close)
+                    source = CompanyMotionSource(cockpit_radar_playback=True)
+                    self.addCleanup(source.close)
+                    source.configure(epoch, 1, operational_bits='11')
+                    g_obs = service.admit(1, '1' * 32, 1, sector_a, session_epoch, epoch)
+                    g_pub = service.admit(2, '2' * 32, 2, sector_a, session_epoch, epoch)
+                    service.set_running(True)
+
+                    sink = ReconnectingCompanyMotionClient.observing(service.port, g_obs, source, lambda _: True)
+                    self.addCleanup(sink.close)
+                    observer = source._observer
+                    delivered = []
+                    observer._send = lambda msg: delivered.append(msg) or True
+
+                    pub_queue = deque()
+                    pub_src = SimpleNamespace(registry=(epoch, 2), local_generation=local_gen,
+                                              poll=lambda _: pub_queue.popleft() if pub_queue else None)
+                    pub = CompanyMotionClient(service.port, g_pub, pub_src, lambda _: True)
+                    self.addCleanup(pub.close)
+
+                    def enqueue(seq, sector, x, vx=None):
+                        pub_queue.append({
+                            'version': 3, 'epoch': epoch, 'generation': local_gen, 'index': 2,
+                            'sequence': seq, 'sector_macro': sector,
+                            'source_time': 50.0 + seq, 'capture_time': clock[0],
+                            'x': float(x), 'y': 0.0, 'z': 0.0,
+                            'real_velocity': None if vx is None else {'x': float(vx), 'y': 0.0, 'z': 0.0},
+                        })
+
+                    _pump(service, sink, pub, until=lambda: sink._client is not None and sink._client._running and pub._running)
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                    _pump(service, sink, pub, until=lambda: sink._client._sent_view == {sector_a: frozenset({2})})
+
+                    clock[0] = 100.25
+                    enqueue(1, sector_a, 100.0)
+                    _pump(service, sink, pub, until=lambda: any(m.startswith('REMOTE|cockpit|1|') for m in delivered))
+                    delivered.clear()
+
+                    if trigger == 'sector_change_same_window':
+                        clock[0] = 100.50
+                        enqueue(2, sector_b, 500.0)
+                        _pump(service, sink, pub, until=lambda: any(m.startswith('END|cockpit|1|') for m in delivered))
+                    elif trigger == 'sector_change_after_3s_hidden':
+                        # Keep observer's local VIEW heartbeat fresh (0.5 s cadence in Lua) while
+                        # the >3.0 s transit expires server visible_until as motion_hidden first;
+                        # arrival in sector_b STILL emits motion_end -> END|cockpit|1|...!
+                        clock[0] = 102.0
+                        observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                        clock[0] = 100.25 + MAX_SAMPLE_AGE + 0.2
+                        _pump(service, sink, pub, until=lambda: 2 in sink._client._hidden)
+                        self.assertFalse(any(m.startswith('END|cockpit|') for m in delivered))
+                        clock[0] += 0.2
+                        enqueue(2, sector_b, 500.0)
+                        _pump(service, sink, pub, until=lambda: any(m.startswith('END|cockpit|1|') for m in delivered))
+                    else:
+                        clock[0] = 100.50
+                        service.set_running(False)
+                        _pump(service, sink, until=lambda: any(m.startswith('END|cockpit|1|') for m in delivered))
+                        clock[0] = 100.75
+                        service.set_running(True)
+                        _pump(service, sink, pub, until=lambda: sink._client._running and pub._running)
+
+                    end_frames = [m for m in delivered if m.startswith('END|cockpit|1|')]
+                    self.assertEqual(end_frames, [f'END|cockpit|1|{epoch}|2|{g_pub["generation"]}|{sector_a}'])
+                    delivered.clear()
+
+                    # Observer moves to sector B and subscribes; server continues streaming under the SAME live generation!
+                    observer.receive(['VIEW', 'cockpit', '2', epoch, '-', '0', '-', '-'])
+                    observer.receive(['VIEW', 'cockpit', '3', epoch, sector_b, '2', '0xc8', 'PLB-002'])
+                    _pump(service, sink, pub, until=lambda: sink._client._sent_view == {sector_b: frozenset({2})})
+                    clock[0] += 0.25
+                    enqueue(3, sector_b, 504.0, vx=None if trigger == 'server_pause_resume' else 20.0)
+                    _pump(service, sink, pub, until=lambda: any(m.startswith('REMOTE|cockpit|3|') for m in delivered))
+                    remote_b = next(m.split('|') for m in delivered if m.startswith('REMOTE|cockpit|3|'))
+                    self.assertEqual((remote_b[4], remote_b[5], remote_b[7]), ('2', g_pub['generation'], sector_b))
 
 
 if __name__ == '__main__':

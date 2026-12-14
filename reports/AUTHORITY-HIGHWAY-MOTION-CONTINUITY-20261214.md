@@ -129,3 +129,55 @@ At `17:00 CET`, Astra asked Neon to independently test one combined **suspend/re
    - Verifies zero pre-suspend poses or velocities enter Window 3 (`service.accepted_samples` stays `2`, `service.samples_with_velocity` stays `1`), the first post-resume `sector_B` sample entering Window 3 carries `real_velocity is None` even when coalesced with a velocity-bearing sample in one UDP drain, and only the subsequent `sector_B` sample carries fresh `240 m/s` velocity.
 
 *(Offline/synthetic verification only — NO live X4 run; no production code changes needed beyond `c705905e`.)*
+
+---
+
+## 6. Offline Receive-Side Audit: Delayed Pre-Suspend ACKs After Fresh New-Sector Packets & Radar Eligibility (`18:00 CET` Follow-Up)
+
+At `18:00 CET`, Astra asked Neon to check the **offline receive side** for a **delayed pre-suspend ACK arriving after a fresh new-sector packet, including radar eligibility**, and report only if there is new evidence or a gap in the previous cases (no live X4 runs, no unrequested production edits).
+
+### Summary: Core ACK Correlation Is Fenced (Previously Untested Combined), Plus 2 Real Receive-Side Gaps Found
+
+#### A. What Is Already Cleanly Fenced (Newly Covered by Combined Offline Tests)
+
+1. **TCP `motion_received` ACK (`src/authority/company_motion_service.py:705-715`, `src/authority/company_motion_client.py:297-315`):**
+   - **Across server pause/resume (`Window 1 → 2 → 3`):** A delayed pre-suspend `motion_received(window=1, view_id=1, ...)` arriving **after** a fresh new-sector `motion_snapshot(window=3, view_id=1, sector_b, ...)` is dropped harmlessly at `company_motion_service.py:705` (`window < self.window`). `peer.awaiting_ack` stays intact for the `sector_b` snapshot, `snapshot_receipts` does not advance, the peer stays connected, and the fresh Window 3 `motion_received` unblocks subsequent `sector_b` samples.
+   - **Within the same running window (`window=1`, local suspend `sector_a → none → sector_b`):** An in-flight pre-suspend `motion_snapshot(view_id=1, sector_a)` is not forwarded to `on_snapshot` (`company_motion_client.py:311`, because `set_views` pruned `(index, sector_a)` from `_route_revisions`), while `CompanyMotionClient` still emits `motion_received(view_id=1)` to clear `peer.awaiting_ack` and unblock the fresh `view_id=3, sector_b` packet. Any stale/replayed same-window `motion_received(view_id=1)` arriving **after** `motion_snapshot(view_id=3, sector_b)` fails closed (`ValueError` → peer dropped at `company_motion_service.py:711`).
+2. **Local UDP `SEEN` / `SEEN4` ACK (`src/authority/company_motion_observer.py:160-200, 293-297`, `src/authority/lua/company_observer_stream.lua:224-227`):**
+   - Delayed pre-suspend `SEEN`/`SEEN4` (`serial=1, sector_a, seq=1`) — as well as forged-serial stale-sector or stale-sequence `SEEN4` frames — arriving at `CompanyMotionObserver` **after** suspend (`reset_world()` + `VIEW|cockpit|2|-`) + resume in `sector_b` (`VIEW|cockpit|3|sector_b`) + fresh `sector_b` `REMOTE4` (`serial=3, seq=2`) are all rejected (`serial != view.serial`, `(sector, ...) != view.active`, cleared `view.pending`) without confirming `sector_a` or popping `seq=2` from `view.pending`.
+   - Delayed pre-suspend `REMOTE`/`REMOTE4` (`serial=1, sector_a`) arriving at `company_observer_stream.lua` after `sector_b` eligibility is rejected by `slot.serial`, `binding.sector_macro`, and `slot.reader:matches(...)`.
+3. **Radar eligibility stale-sector certification fence (`src/authority/lua/company_cockpit_observer.lua:107, 131, 260, 305, 597-600, 615-631`):**
+   - Once `sector_b` radar eligibility and a fresh `sector_b` packet are established, a delayed pre-suspend MD `X4AuthorityCompanyCockpitObserver.Result` (`req_pre`, `sector_a`) is ignored by `pending.id` mismatch (`L107`/`L260`) without clearing `sector_b` radar eligibility or disrupting `SEEN4`/playback.
+   - Even while `req_pre` is still `pending` on resume in `sector_b`, `verify_radar_actor()` (`L615-624`) re-checks live FFI `hull.sector_macro == expected_sector` and `space == cockpit_sector`, rejecting `sector_a` (zero stale-sector radar leak). Likewise, `probe_hud()` (`L597-600`) rejects a stale `sector_a` `last_hud_target` in `hudmap` mode after moving to `sector_b`.
+
+#### B. Gap #1 (Functional Receive-Side Bug): `END` on Sector Change or Server Pause/Resume Permanently Revokes a Still-Live Pilot Grant Generation in `company_cockpit_playback.lua`
+
+- **Exact code path (reproduced offline in both multi-pilot `M.new_multi` and single-target `M.new`):**
+  1. Neither a remote pilot's sector change (`src/authority/company_motion_service.py:673-674` → `_retire_sample(grant.index, grant.generation)` with default `transport_lost=False` → `motion_end`, including even after a `> 3.0 s` `motion_hidden` expiry because `viewer.delivered[index]` is retained!) nor a server pause/resume (`company_motion_service.py:407-411`, `company_motion_client.py:243` `_retire_outside({})` → `observer.end` / `observer.reset_world()`) rotates the remote pilot's live `grant.generation` (`gen1`).
+  2. Both paths emit `END|cockpit|<serial>|<epoch>|<index>|<gen1>|sector_a` over local UDP (`src/authority/company_motion_observer.py:132`).
+  3. Whenever Lua ticks while still on `<serial>` in `sector_a` — the normal ordering when Pilot 2 exits a superhighway/gate into `sector_b` while Pilot 1 is still in `sector_a`, or when `motion_state(running=False)` reaches Python before X4's control pause ticks Lua — `src/authority/lua/company_observer_stream.lua:193-200` forwards `END` to `playback_trial:end_track(slot.binding, slot.serial, gen1, slot)`.
+  4. `src/authority/lua/company_cockpit_playback.lua:331-334` unconditionally calls `mark_revoked(observed.index, generation)`, keying `revoked_by_index` solely by `(index, generation)` (shared across all 3 cockpit slots in `new_multi`) for the remainder of the session.
+  5. When Pilot 1 follows Pilot 2 into `sector_b` (or resumes in Window 3) and reacquires Pilot 2 on radar (`VIEW|cockpit|<new_serial>|sector_b|...`), fresh `sector_b` packets arrive under the **same live `gen1`**:
+     - `company_observer_stream.lua:256` verifies live `sector_b` radar eligibility and **sends `SEEN`/`SEEN4` confirming them to Python** (so `CompanyMotionObserver.stats()['samples_confirmed']` climbs),
+     - **Yet `company_cockpit_playback.lua:417-423` permanently rejects every fresh `sector_b` sample with `'revoked_generation'` (`writes` stays frozen, `generation_rejections` increments on every packet)** until Pilot 2 disconnects and re-admits for a new grant generation.
+  - *(Note: `company_motion_observer.py:142` `expire()` TTL can hit the same path if Lua stayed on the same `serial`. By contrast, `company_map_marker.lua:195-200` scopes `withdrawn` per `selected_serial`, and if Lua suspends/bumps `slot.serial` **before** the old-serial `END` arrives, `company_observer_stream.lua:195` ignores it and fresh `sector_b` playback under `gen1` succeeds.)*
+
+#### C. Gap #2 (Radar-Eligibility Suspend Gap): Pre-Suspend `pending` MD Query Is Not Cleared on `observe(false)` in `company_cockpit_observer.lua`
+
+- **Exact code path (reproduced offline in both `M.new_multi_x4` and `M.new_x4`):**
+  1. On suspend (`src/authority/lua/company_observer_stream.lua:277`: `if running then binding = slot.reader:tick() end`), `slot.reader` (`company_cockpit_observer.lua`) is neither ticked nor reset.
+  2. An in-flight pre-suspend MD query (`req_pre`, issued in `sector_a`) stays in `pending` across suspend and into resume in `sector_b` because neither `M.new_multi:inspect()` (`company_cockpit_observer.lua:230`: checks only `now >= pending.deadline or probe == nil`) nor `M.new:inspect()` in radar mode (`L78-82`) checks cockpit sector or suspend state.
+  3. On resume in `sector_b` while `now < req_pre.deadline`, `poll_shared()` / `api:tick()` **cannot issue a fresh `sector_b` MD radar query** until `req_pre` either replies (where `verify_radar_actor` rejects stale `sector_a` and forces waiting for `next_poll`) or hits its `FRESHNESS = 0.45 s` timeout. *(And if MD evaluated `req_pre` late in `sector_b`, the resulting observation inherits `req_pre.deadline`, shortening its remaining TTL.)*
+  4. Additionally, `src/authority/lua/company_motion_source.lua:172-176` passes `available()` (which checks `IsPlayerValid`, `not IsGamePaused`, `actor`, `save_path`, **not** `running`) as `registry_ready` to `company_cockpit_observer`, so when `set_running(false)` fires before `IsGamePaused()` turns true, a delayed `req_pre` reply arriving while `running == false` still populates `slots[k]`/`observed` while suspended (though `stream:tick(false)` emits no `VIEW` while suspended and `validate_actor` clears a stale `sector_a` entry on resume in `sector_b`).
+  - *(Contrast: `src/authority/lua/company_observer_target.lua:48` stores `pending.target` with `space` + `sector_macro` and clears `pending` immediately on sector change via `not same_target`.)*
+- *(Minor secondary note: `company_observer_stream.lua:289-292` drains and drops incoming UDP packets while `running == false`, which can drop a `ROSTER` withdrawal sent during pause until the `0.5 s` `_ROSTER_HEARTBEAT` at `company_motion_observer.py:18, 136` resends it; no stale poses enter because `REMOTE` packets are dropped too and revoked pilots emit no samples.)*
+
+### Offline Regression Tests Added (No Production Code Modified)
+
+- `tests/authority_highway_receive_continuity.lua` (run via `luajit` on Linux or `tests/run_fixture_lua.py` on Windows; zero skips): Cases `R1` (`M.new_multi_x4` + `M.new_x4` radar eligibility, Gap #2 stall & while-suspended reply, `hudmap` `last_hud_target` fence, and post-new-sector delayed `req_pre` / `REMOTE4` rejection) and `R2` (Gap #1 permanent `'revoked_generation'` playback lockout vs. post-bump stale-`END` contrast).
+- `tests/test_authority_highway_motion_continuity.py`:
+  - `test_lua_receive_side_delayed_acks_radar_eligibility_and_end_revocation`
+  - `test_receive_side_delayed_pre_suspend_tcp_and_udp_acks_after_fresh_new_sector_packet`
+  - `test_receive_side_live_grant_end_emitted_on_sector_change_and_server_pause_resume`
+
+*(Offline/synthetic verification only — NO live X4 run; no production code modified in this audit.)*
