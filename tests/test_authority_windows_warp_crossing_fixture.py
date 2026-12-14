@@ -147,7 +147,9 @@ local function reply_fixture(control, r)
             local t = {x = before.x + r.dx * lead, y = before.y + r.dy * lead, z = before.z + r.dz * lead}
             local zb = hex(w.zone)
             local zt = (kind == 'tempzone' or kind == 'retry_hard') and C or zone_at(t)
-            w.pending = {p = t, zone = zt, yaw = kind == 'rotated_reset' and 0 or nil}
+            -- Windows run 9: a warp without a rotation turned the ship from 55 to 0 degrees.
+            w.pending = {p = t, zone = zt, yaw = rotated and (r.keep_rotation and w.yaw or 0) or nil}
+            w.warp_keep = r.keep_rotation
             if kind == 'disagree' then w.ffi_zone_override = 3 end
             op(('warp lead=%.3f zone=%s'):format(lead, hex(zt)))
             -- Run 4: the same cue still reads the pre-warp pose and parent after the warp.
@@ -199,7 +201,7 @@ if kind == 'anchored' or kind == 'anchor_refused' or rotated then
     }
 end
 w.fx = make({
-    stage_yaw_deg = rotated and 55 or nil,
+    stage_yaw_deg = rotated and 55 or nil, warp_keep_heading = kind == 'rotated_keep' or nil,
     anchor_engine = engine,
     clock = function() return w.now end,
     game_time = function() return w.gt end,
@@ -256,7 +258,7 @@ local flat = {}
 for _, k in ipairs(keys) do flat[#flat + 1] = k .. '=' .. tostring(summary[k]) end
 return {
     ops = table.concat(w.ops, '\n'), logs = table.concat(logs, '\n'), summary = table.concat(flat, '\n'),
-    stage_yaw = w.stage_yaw or 'none', done = w.fx:done(), speed = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2), zone = hex(w.zone),
+    stage_yaw = w.stage_yaw or 'none', warp_keep = tostring(w.warp_keep), done = w.fx:done(), speed = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2), zone = hex(w.zone),
 }
 """
 
@@ -267,7 +269,7 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     def setUpClass(cls):
         cls.r = {}
         for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md', 'stage_off', 'slow',
-                     'retry_slow', 'retry_hard', 'anchored', 'anchor_refused', 'rotated', 'rotated_reset',
+                     'retry_slow', 'retry_hard', 'anchored', 'anchor_refused', 'rotated', 'rotated_keep',
                      'rotated_stage_ignored'):
             lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
             lua.globals()._ROOT = str(ROOT).replace('\\', '/')
@@ -355,28 +357,29 @@ class WarpCrossingFixtureTests(unittest.TestCase):
             self.assertEqual(float(s[f'post_stop{n}_md_speed']), 0.0)
         self.assertEqual(res['speed'], 0)
 
-    def test_a_turned_ship_crosses_and_each_velocity_frame_is_recorded(self):
+    def test_a_plain_warp_resets_the_heading_but_not_the_direction_of_travel(self):
         res, s = self.r['rotated'], self.r['rotated']['summary_map']
         self.assertEqual((s['outcome'], s['stop_verdict']), ('endpoint', 'accepted'), res['logs'])
-        self.assertEqual(res['stage_yaw'], 55)
-        flight = 55.0  # heading of the retained velocity 268.719,0,188.170
+        self.assertEqual((res['stage_yaw'], res['warp_keep'], s['warp_heading_mode']), (55, 'nil', 'none'))
+        self.assertAlmostEqual(float(s['stage_nose_deg']), 55.0, delta=0.01)
+        for key in ('confirm1', 'confirm2', 'hold', 'post_stop1', 'post_stop2'):
+            self.assertAlmostEqual(float(s[f'{key}_nose_deg']), 0.0, delta=0.01, msg=key)
+        for key in ('confirm1_vel_deg', 'confirm2_vel_deg', 'hold_vel_deg', 'cross_move_deg'):
+            self.assertAlmostEqual(float(s[key]), 55.0, delta=0.02, msg=key)
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_warp_that_keeps_the_heading_records_each_velocity_frame(self):
+        res, s = self.r['rotated_keep'], self.r['rotated_keep']['summary_map']
+        self.assertEqual((s['outcome'], s['stop_verdict']), ('endpoint', 'accepted'), res['logs'])
+        self.assertEqual((res['warp_keep'], s['warp_heading_mode']), ('1', 'keep'))
         for key in ('stage', 'confirm1', 'confirm2', 'hold', 'post_stop1', 'post_stop2'):
             self.assertAlmostEqual(float(s[f'{key}_nose_deg']), 55.0, delta=0.01, msg=key)
         for key in ('confirm1', 'confirm2', 'hold'):
-            self.assertAlmostEqual(float(s[f'{key}_vel_deg']), flight, delta=0.02, msg=key)
+            self.assertAlmostEqual(float(s[f'{key}_vel_deg']), 55.0, delta=0.02, msg=key)
             # The raw value is along the ship's nose, so read as sector axes it points at 0 degrees.
             self.assertAlmostEqual(float(s[f'{key}_raw_vel_deg']), 0.0, delta=0.02, msg=key)
         # Measured from two MD positions, so independent of every velocity read.
-        self.assertAlmostEqual(float(s['cross_move_deg']), flight, delta=0.02)
-
-    def test_a_heading_reset_by_the_crossing_warp_is_visible_and_the_run_still_ends_stopped(self):
-        res, s = self.r['rotated_reset'], self.r['rotated_reset']['summary_map']
-        self.assertEqual(s['outcome'], 'endpoint', res['logs'])
-        self.assertAlmostEqual(float(s['stage_nose_deg']), 55.0, delta=0.01)
-        self.assertAlmostEqual(float(s['confirm1_nose_deg']), 0.0, delta=0.01)
-        self.assertAlmostEqual(float(s['confirm1_vel_deg']), 55.0, delta=0.02)
         self.assertAlmostEqual(float(s['cross_move_deg']), 55.0, delta=0.02)
-        self.assertEqual(res['speed'], 0)
 
     def test_a_ship_that_was_not_turned_by_the_stage_is_not_launched(self):
         res, s = self.r['rotated_stage_ignored'], self.r['rotated_stage_ignored']['summary_map']
@@ -387,16 +390,19 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     def test_the_stage_is_sent_without_a_heading_by_default(self):
         self.assertEqual(self.r['anchored']['stage_yaw'], 'none')
 
-    def test_the_md_stage_turns_the_ship_only_on_request_and_the_crossing_warp_never_does(self):
+    def test_the_md_turns_the_ship_only_on_request(self):
         source = (ROOT / 'tools/dev/authority_windows_cockpit_velocity_probe.xml').read_text(encoding='utf-8')
-        root = ElementTree.fromstring(source)
-        cues = {c.get('name'): c for c in root.iter('cue')}
-        turned = [w for w in cues['Stage'].iter('warp') if w.find('rotation') is not None]
-        self.assertEqual([w.find('rotation').attrib for w in turned],
-                         [{'yaw': '($r.$yaw)deg', 'pitch': '0deg', 'roll': '0deg'}])
-        self.assertEqual(len(list(cues['Stage'].iter('warp'))), 2)
-        # Like production ApplyPose, the crossing warp gives X4 a position and no rotation.
-        self.assertEqual([w.find('rotation') for w in cues['Warp'].iter('warp')], [None])
+        cues = {c.get('name'): c for c in ElementTree.fromstring(source).iter('cue')}
+        for cue, argument, rotation in (
+                ('Stage', '$r.$yaw?', {'yaw': '($r.$yaw)deg', 'pitch': '0deg', 'roll': '0deg'}),
+                # The ship's own sector rotation, read right before the warp. Without the request X4
+                # gets no rotation, like production ApplyPose.
+                ('Warp', '$r.$keep_rotation?', {'value': '$rotBefore'})):
+            branch, = [b for b in cues[cue].iter('do_if') if b.get('value') == argument]
+            self.assertEqual([w.find('rotation').attrib for w in branch.iter('warp')], [rotation])
+            warps = list(cues[cue].iter('warp'))
+            self.assertEqual([w.find('rotation') is not None for w in warps], [True, False], cue)
+            self.assertEqual(warps[0].find('position').attrib, warps[1].find('position').attrib)
 
     def test_a_refused_anchor_never_sends_an_unanchored_stop(self):
         res, s = self.r['anchor_refused'], self.r['anchor_refused']['summary_map']
@@ -512,17 +518,20 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     def test_the_ship_heading_reaches_the_lua_config_only_when_given(self):
         import authority_windows_cockpit_velocity_trial as trial
         lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
-        for yaw, expected in ((None, None), (55.0, 55.0), (-90.0, -90.0)):
-            cfg = lua.execute('return {\n' + trial.warp_config_lines(True, yaw) + '}')
-            self.assertEqual((cfg['warp_crossing'], cfg['warp_stage_yaw_deg']), (True, expected))
+        for yaw, keep in ((None, False), (55.0, False), (-90.0, True)):
+            cfg = lua.execute('return {\n' + trial.warp_config_lines(True, yaw, keep) + '}')
+            self.assertEqual((cfg['warp_crossing'], cfg['warp_stage_yaw_deg'], cfg['warp_keep_heading']),
+                             (True, yaw, keep))
             self.assertEqual(cfg['warp_velocity'], trial.WARP_VELOCITY)
         wiring = (ROOT / 'tools/dev/authority_windows_cockpit_velocity_x4.lua').read_text(encoding='utf-8')
         self.assertIn('stage_yaw_deg = cfg.warp_stage_yaw_deg,', wiring)
+        self.assertIn('warp_keep_heading = cfg.warp_keep_heading,', wiring)
 
     def test_the_ship_heading_option_is_checked_before_anything_starts(self):
         import authority_windows_cockpit_velocity_trial as trial
         base = ['--out', 'unused', '--network-dll', 'missing.dll', '--recorded-flight', 'missing.json', '--snapshot', 'missing.gz']
-        for extra, message in ((['--warp-ship-yaw', '55'], '--warp-ship-yaw needs --warp-crossing'),
+        for extra, message in ((['--warp-keep-heading'], '--warp-keep-heading needs --warp-crossing'),
+                               (['--warp-ship-yaw', '55'], '--warp-ship-yaw needs --warp-crossing'),
                                (['--warp-crossing', '--warp-ship-yaw', '181'], 'between -180 and 180'),
                                (['--warp-crossing', '--warp-ship-yaw', 'nan'], 'between -180 and 180')):
             err = io.StringIO()

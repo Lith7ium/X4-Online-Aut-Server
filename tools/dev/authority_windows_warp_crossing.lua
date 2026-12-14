@@ -64,8 +64,11 @@ function M.new(d)
     -- progress from that MD position. Compare MD and FFI every md_check_s during the approach.
     local md_check_s = d.md_check_s or 0.5
     -- Runs 1 to 8 crossed with an unturned ship, where X4's ship-axes $ship.velocity equals the
-    -- sector velocity. Optionally turn the staged ship; the crossing warp still gives no rotation.
+    -- sector velocity. Optionally turn the staged ship. Run 9: the crossing warp, which like
+    -- production ApplyPose gives no rotation, then turned the ship from 55 back to 0 degrees.
+    -- warp_keep_heading passes the ship's own rotation at warp time instead.
     local stage_yaw = d.stage_yaw_deg
+    local keep_rotation = d.warp_keep_heading and 1 or nil
     local v = d.velocity_vec
     local speed = norm(v)
     local dir = {x = v.x / speed, y = v.y / speed, z = v.z / speed}
@@ -139,6 +142,7 @@ function M.new(d)
         return {x = live.x, y = live.y, z = live.z, yaw = live.yaw, pitch = live.pitch, roll = live.roll,
                 zone = zt, actor = d.binding.actor, sector_macro = d.binding.sector_macro}
     end
+    out.warp_heading_mode = keep_rotation and 'keep' or 'none'
     out.anchor_mode = d.anchor_engine and 'production_write' or 'read_only'
     local function live_anchor()
         if d.anchor_engine then
@@ -286,7 +290,8 @@ function M.new(d)
                 end
             end
             request('Warp', {p0x = p0.x, p0y = p0.y, p0z = p0.z, dx = dir.x, dy = dir.y, dz = dir.z,
-                             sb = s_b, margin = margin, cap = cap, zone_a = at}, 'warp')
+                             sb = s_b, margin = margin, cap = cap, zone_a = at,
+                             keep_rotation = keep_rotation}, 'warp')
         end
     end
 

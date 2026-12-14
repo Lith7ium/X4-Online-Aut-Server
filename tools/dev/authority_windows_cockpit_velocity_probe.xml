@@ -143,10 +143,19 @@
       <set_value name="$tx" exact="$before.x / 1m + $r.$dx * $lead"/>
       <set_value name="$ty" exact="$before.y / 1m + $r.$dy * $lead"/>
       <set_value name="$tz" exact="$before.z / 1m + $r.$dz * $lead"/>
-      <!-- A sector (not a zone) defines the coordinates, as in company_ship_pose ApplyPose. -->
-      <warp object="$ship" sector="$sec">
-       <position x="$tx * 1m" y="$ty * 1m" z="$tz * 1m"/>
-      </warp>
+      <!-- A sector (not a zone) defines the coordinates, as in company_ship_pose ApplyPose.
+           Without a rotation the warp resets the ship's heading to 0 (Windows run 9). -->
+      <do_if value="$r.$keep_rotation?">
+       <warp object="$ship" sector="$sec">
+        <position x="$tx * 1m" y="$ty * 1m" z="$tz * 1m"/>
+        <rotation value="$rotBefore"/>
+       </warp>
+      </do_if>
+      <do_else>
+       <warp object="$ship" sector="$sec">
+        <position x="$tx * 1m" y="$ty * 1m" z="$tz * 1m"/>
+       </warp>
+      </do_else>
       <set_value name="$after" exact="$ship.relativeposition.{$sec}"/>
       <set_value name="$rotAfter" exact="$ship.relativerotation.{$sec}"/>
       <set_value name="$va" exact="$ship.velocity"/>
@@ -171,7 +180,7 @@
      <set_value name="$zoneBefore" exact="$ship.parent"/>
      <set_value name="$before" exact="$ship.relativeposition.{$sec}"/>
      <!-- Stock same-zone warp of the ship at rest, sector coordinates as in the Warp cue.
-          With a yaw it also turns the ship; the Warp cue never gives a rotation. -->
+          With a yaw it also turns the ship. -->
      <do_if value="$r.$yaw?">
       <warp object="$ship" sector="$sec">
        <position x="$r.$x * 1m" y="$r.$y * 1m" z="$r.$z * 1m"/>

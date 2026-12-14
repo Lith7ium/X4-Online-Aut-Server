@@ -303,10 +303,11 @@ def capture_window_png(hwnd, dest_path):
         user32.ReleaseDC(hwnd, hdc_win)
 
 
-def warp_config_lines(warp_crossing, ship_yaw=None):
+def warp_config_lines(warp_crossing, ship_yaw=None, keep_heading=False):
     """Lua config lines of the stock sector-warp crossing fixture."""
     lines = (f'  warp_crossing = {str(warp_crossing).lower()},\n'
-             f'  warp_velocity = "{WARP_VELOCITY}",\n')
+             f'  warp_velocity = "{WARP_VELOCITY}",\n'
+             f'  warp_keep_heading = {str(keep_heading).lower()},\n')
     if ship_yaw is not None:
         lines += f'  warp_stage_yaw_deg = {ship_yaw!r},\n'
     return lines
@@ -314,7 +315,7 @@ def warp_config_lines(warp_crossing, ship_yaw=None):
 
 def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch, udp_port,
                       udp_lease, udp_generation, network_dll_bytes, width, height, recorded_flight=False, radar_only=False,
-                      warp_crossing=False, warp_ship_yaw=None):
+                      warp_crossing=False, warp_ship_yaw=None, warp_keep_heading=False):
     """Compose the disposable extension directly from production client_seat_overlay sources."""
     target = Path(extensions_dir) / EXTENSION_ID
     if target.exists():
@@ -374,7 +375,7 @@ def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch,
         '  trial_5000 = false,\n'
         f'  recorded_flight = {str(recorded_flight).lower()},\n'
         f'  radar_only = {str(radar_only).lower()},\n'
-        + warp_config_lines(warp_crossing, warp_ship_yaw) +
+        + warp_config_lines(warp_crossing, warp_ship_yaw, warp_keep_heading) +
         '}\n'
     )
     (target / 'ui' / 'config.lua').write_text(cfg_text, encoding='ascii')
@@ -713,6 +714,7 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes, *, recorded=None)
             radar_only=args.radar_only,
             warp_crossing=args.warp_crossing,
             warp_ship_yaw=args.warp_ship_yaw,
+            warp_keep_heading=args.warp_keep_heading,
         )
         if args.stock_steam_build is not None:
             verify_fixture_exe(view, args.stock_steam_build)
@@ -1201,6 +1203,9 @@ def main(argv=None):
     parser.add_argument('--warp-ship-yaw', type=float, metavar='DEG',
                         help='with --warp-crossing: turn the staged ship to this heading (55 is the retained '
                              'flight heading); without it the ship stays unturned as in runs 1 to 8')
+    parser.add_argument('--warp-keep-heading', action='store_true',
+                        help='with --warp-crossing: give the crossing warp the ship\'s own rotation; without '
+                             'it the warp resets the heading to 0, as in run 9')
     args = parser.parse_args(argv)
 
     if bool(args.recorded_flight) != bool(args.snapshot):
@@ -1209,6 +1214,8 @@ def main(argv=None):
         parser.error('--radar-only needs --recorded-flight')
     if args.warp_crossing and not args.recorded_flight:
         parser.error('--warp-crossing needs --recorded-flight (for the copied world)')
+    if args.warp_keep_heading and not args.warp_crossing:
+        parser.error('--warp-keep-heading needs --warp-crossing')
     if args.warp_ship_yaw is not None:
         if not args.warp_crossing:
             parser.error('--warp-ship-yaw needs --warp-crossing')

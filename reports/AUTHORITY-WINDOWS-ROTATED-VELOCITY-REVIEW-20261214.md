@@ -75,7 +75,10 @@ position and heading and zero speed. STOP only uses the size of the velocity, wh
 | `source_motion_sampler.lua` (pilot side) | not needed, it derives velocity from sector positions |
 | `tools/dev/authority_windows_warp_crossing.lua` | yes for the hold speed; `*_local` fields and the `before_vel` log line are raw ship axes |
 
-## Not covered by any Windows trace
+## Not covered by the traces reviewed here
+
+**Update, 15 December:** run 9 tested the first point. The warp resets the heading to 0° and keeps the direction of
+travel. See `AUTHORITY-WINDOWS-WARP-HEADING-20261215.md`.
 
 - **A stock `<warp>` of a rotated ship.** Runs 1 to 8 all used an unrotated ship, so raw and converted velocity
   were equal there. `ApplyPose` in `company_ship_pose.xml` and the dev warp fixtures give `<warp>` a position but

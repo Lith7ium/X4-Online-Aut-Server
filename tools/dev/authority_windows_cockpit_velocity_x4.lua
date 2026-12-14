@@ -378,6 +378,7 @@ local function begin_cmd(cmd)
             stage_before_m = 60, brake_mps2 = 65,
             -- Optional heading of the staged ship (--warp-ship-yaw); nil keeps it unturned.
             stage_yaw_deg = cfg.warp_stage_yaw_deg,
+            warp_keep_heading = cfg.warp_keep_heading,
             speed_min_mps = 0.95 * math.sqrt(vx * vx + vy * vy + vz * vz),
             speed_max_mps = 1.02 * math.sqrt(vx * vx + vy * vy + vz * vz),
         -- Up to three attempts in this launch: after a setup failure before the crossing warp,
