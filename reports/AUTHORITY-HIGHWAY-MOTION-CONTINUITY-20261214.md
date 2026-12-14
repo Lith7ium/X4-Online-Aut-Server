@@ -68,9 +68,44 @@ Whenever `sampler:tick()` or `sampler:event()` returns `ok == false`, `src/autho
 
 ---
 
-## 3. Offline Verification Scope
+## 3. Offline Verification Scope (Initial Trace @ `6913db65`)
 
 - **Tests run (synthetic/mocked FFI, LuaJIT via `lupa.luajit21`, local loopback sockets — NO live X4 run):**
   - `tests/test_authority_highway_motion_continuity.py` (`3/3` tests, including `tests/authority_highway_motion_continuity.lua` covering Cases 1–5 above)
   - Existing motion suites (`tests/test_authority_company_motion_source.py`, `tests/test_authority_company_motion_service.py`, `tests/test_authority_job_descriptor_probe.py`)
-- No production code was modified (fix ownership remains with Astra).
+- No production code was modified in `6913db65`.
+
+---
+
+## 4. Focused Offline Fix (`16:00 CET` Follow-Up)
+
+At `16:00 CET`, Astra requested a focused offline fix on this branch for **(1) the mid-snapshot / MD→FFI sector race** and **(2) stale `entry.boundary_recheck` after `suspend()`/`resume`**, keeping wire formats unchanged, retiring old velocity, requiring renewed same-seat proof before publishing a pose, and keeping changed seats and malformed replies blocked.
+
+### Exact Code Changes (3 Lua files, zero wire or XML changes)
+
+1. **`tools/dev/authority_job_descriptor_probe.lua` (`context()` and `o.snapshot()`):**
+   - When `current = C.GetContextByClass(actor, 'sector', false)` differs from MD's reported `sector`:
+     - Still requires `o.guard()` (which in `company_motion_source.lua` re-checks `seat:controlled_actor()` — `occupied == controlled == container == target`, `owner`, `operational`, `valid`, `ship`, `save_path`, `not paused`), `IsValidComponent(actor)`, `IsComponentOperational(actor)`, `IsComponentClass(actor, 'ship')`, `IsValidComponent(sector)`, `IsComponentClass(sector, 'sector')`, `cfg.recheck_superhighway_boundary == true`, and `C.GetPlayerControlledShipID() == actor`.
+     - If `current == 0`, keeps the exact verified highway check (`zone ~= 0 and zone == C.GetContextByClass(actor, 'highway', false)`).
+     - If `current ~= 0`, now accepts a boundary transition **only** when `C.IsValidComponent(current) and C.IsComponentClass(current, 'sector')` (still rejecting invalid/non-sector IDs such as `99` or ship IDs).
+   - In `o.snapshot()`, runs `context(a, s)` before and after `GetObjectPositionInSector(a)` (skipping the pose read when `boundary_before` is truthy), and whenever `boundary_before or boundary_after` is truthy, **discards any pose read** and returns `{..., boundary = true}` so `descriptor:response()` runs `complete(true)` and returns `superhighway_boundary_recheck`.
+   - `source_motion_sampler.lua:194-197` re-checks `check()` + `checked_binding(e)`, retires old velocity (`e.previous = nil`), and requires a fresh MD `Read` + fresh same-seat proof before any pose can be published (the first pose after the boundary carries `real_velocity = nil` / `-|-|-`).
+   - Zero new FFI symbols declared (preserves full compatibility with Linux fake-ABI C fixtures `multi_create_running_owner_abi.c` and `authority_job_descriptor_fake_x4.c`).
+2. **`src/authority/lua/source_motion_sampler.lua` (`api:reset_baseline(index)`):**
+   - Clears `entry.boundary_recheck = nil` alongside `entry.previous = nil`, strictly bracketed before and after by `assert(check() and checked_binding(entry) and state == 'ready')`.
+   - Preserves the single-recheck bound (`sample_boundary_recheck_exhausted`) and `tick_deadline` fence inside a continuous un-suspended window, while allowing clean recovery after an explicit `suspend()` → `resume` cycle with renewed same-seat proof.
+3. **`src/authority/lua/company_motion_source.lua` (`suspend()`):**
+   - Resets `in_transit = false` alongside `active, reset = false, true` so a post-resume boundary recheck or transit cleanly emits its fresh local `'GAP'` and diagnostic hook.
+
+### Offline Verification of the Fix (Synthetic Only — NO Live X4 Run)
+
+- **`tests/test_authority_highway_motion_continuity.py` + `tests/authority_highway_motion_continuity.lua` (`3/3` Python tests, all 6 Lua test groups passing via `lupa.luajit21`):**
+  - Baseline superhighway entry → transit → exit recovery with retired velocity.
+  - Cross-sector MD→FFI jump (`sector_A → sector_B` before snapshot) AND mid-snapshot sector change (`sector_A → sector_B` during `GetObjectPositionInSector`) discard tainted poses, retire velocity, and recover on the next renewed same-seat MD read.
+  - Mid-snapshot highway exits (`highway → sector_B` and `highway → sector_A`) skip/discard pose reads, retire velocity (even on return to `sector_A`), and recover cleanly.
+  - Continuous-window fences preserved (`sample_boundary_recheck_exhausted` on back-to-back rechecks without `suspend()`; `tick_deadline` on `1.0 s` timeout without `suspend()`).
+  - Post-`suspend()`/`resume` clears stale `boundary_recheck`, allowing both a fresh boundary recheck and `pending_timeout` recovery after renewed same-seat proof, while retiring old velocity.
+  - Negative / adversarial fences verified: mid-snapshot seat changes (`controlled = other`, `controlled = 0`, `occupied = other`, `container = other`), invalid sector ID (`99`), sectorless non-highway (`zone = 0`, `zone ~= highway`), disabled opt-in (`recheck_superhighway_boundary = false`), seat change across suspend/resume (including direct `sampler:reset_baseline()` rejection), and 8 malformed MD replies all remain blocked with zero poses published.
+- **Existing suites re-run (Windows Python `3.12.10` + `lupa.luajit21`, offline only):**
+  - `tests/test_authority_company_motion_source.py`, `tests/test_authority_company_motion_service.py`, `tests/test_authority_company_motion_reconnect.py`, `tests/test_authority_job_descriptor_probe.py` (XML checks; 2 Linux-only `cc`/`luajit`-CLI tests skipped), plus standalone `tests/authority_company_motion_source.lua`, `tests/authority_job_descriptor_probe.lua`, and `tests/authority_source_motion_sampler.lua`.
+  - *(Note: `tests/authority_source_motion_sampler_x4.lua` and `tests/authority_job_descriptor_fake_x4.lua` require Linux `cc` + `LD_PRELOAD` and were audited statically against `multi_create_running_owner_abi.c` and `authority_job_descriptor_fake_x4.c`, not executed on Windows.)*

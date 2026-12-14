@@ -54,7 +54,7 @@ function M.new(options)
 
     local function suspend()
         if not active then return end
-        active, reset = false, true
+        active, reset, in_transit = false, true, false
         if sampler and sampler:state() == 'pending' then assert(sampler:discard_pending()) end
         if cockpit_health then cockpit_health:gap() end
         options.send('GAP')

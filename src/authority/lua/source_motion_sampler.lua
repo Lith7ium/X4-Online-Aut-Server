@@ -321,6 +321,7 @@ function M.new(o)
    local entry=entries[index]
    assert(check() and checked_binding(entry) and state=='ready')
    entry.previous=nil
+   entry.boundary_recheck=nil
    assert(check() and checked_binding(entry) and state=='ready')
   end)
   busy=false;if not ok then return fail('reset')end;return true

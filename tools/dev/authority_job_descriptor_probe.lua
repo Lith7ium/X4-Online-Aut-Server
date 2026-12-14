@@ -217,17 +217,23 @@ function M.new_x4(cfg)
   assert(converted and original==converted)
   return component_key(converted),ref
  end
- -- A sectorless context only qualifies when both native lookups identify
- -- the same highway. Guard and exact component checks also fence ordinary poses.
+ -- A boundary transition qualifies only when the same player-controlled ship
+ -- either entered a verified highway tube (sector 0, zone == highway) or moved
+ -- into another valid sector component. Guard and exact component checks still
+ -- fence every ordinary pose and reject changed seats or invalid sector IDs.
  local function context(actor,sector)
   assert(o.guard() and C.IsValidComponent(actor) and C.IsComponentOperational(actor)
    and C.IsComponentClass(actor,'ship') and C.IsValidComponent(sector) and C.IsComponentClass(sector,'sector'))
   local current=C.GetContextByClass(actor,'sector',false)
-  if current==sector then return end
-  assert(cfg.recheck_superhighway_boundary and current==0 and C.GetPlayerControlledShipID()==actor)
-  local zone=C.GetContextByClass(actor,'zone',false)
-  assert(zone~=0 and zone==C.GetContextByClass(actor,'highway',false))
-  return zone
+  if current==sector then return nil end
+  assert(cfg.recheck_superhighway_boundary and C.GetPlayerControlledShipID()==actor)
+  if current==0 then
+   local zone=C.GetContextByClass(actor,'zone',false)
+   assert(zone~=0 and zone==C.GetContextByClass(actor,'highway',false))
+   return zone
+  end
+  assert(C.IsValidComponent(current) and C.IsComponentClass(current,'sector'))
+  return current
  end
  o.actor_key=actor_key
  o.hex_key=function(value) local id=X4LAN_RESOLVE_STRING.parse_hex(value);assert(id);return component_key(id) end
@@ -248,18 +254,17 @@ function M.new_x4(cfg)
  o.snapshot=function(actor,sector_hex)
   local a=X4LAN_RESOLVE_STRING.actor_u64(actor);local s=X4LAN_RESOLVE_STRING.parse_hex(sector_hex)
   assert(a and s)
-  local highway_before=context(a,s)
+  local boundary_before=context(a,s)
   local capture_before=cfg.include_capture_time and cfg.capture_clock() or nil
   local before=tonumber(C.GetCurrentGameTime())
   local p
-  if not highway_before then p=C.GetObjectPositionInSector(a) end
+  if not boundary_before then p=C.GetObjectPositionInSector(a) end
   local after=tonumber(C.GetCurrentGameTime())
   local capture_after=cfg.include_capture_time and cfg.capture_clock() or nil
-  local highway_after=context(a,s)
-  if highway_before then assert(highway_before==highway_after) end
+  local boundary_after=context(a,s)
   local result={sector_local=component_key(s),game_before=before,game_after=after,
    capture_before=capture_before,capture_after=capture_after}
-  if highway_after then
+  if boundary_before or boundary_after then
    result.boundary=true
   else
    result.x=tonumber(p.x);result.y=tonumber(p.y);result.z=tonumber(p.z)
