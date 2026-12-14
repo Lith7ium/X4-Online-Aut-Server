@@ -6,9 +6,12 @@ at 5 m of actual displacement, two MD+FFI confirmation updates in the new zone, 
 production destination SET and the production STOP. Here a fake world, fake MD and the
 real company_cockpit_velocity.lua run it frame by frame. Not game evidence.
 """
+import contextlib
+import io
 import os
 from pathlib import Path
 import unittest
+from xml.etree import ElementTree
 
 try:
     from lupa import luajit21
@@ -37,6 +40,24 @@ local function s_of(p) return (p.x * DIR.x + p.y * DIR.y + p.z * DIR.z) end
 local function zone_at(p) return s_of(p) < S_B and A or B end
 local function hex(z) return ('0x%x'):format(z) end
 local function op(t) w.ops[#w.ops + 1] = t end
+-- X4 reports $ship.velocity in the ship's own axes (yaw-only basis). Without a turned ship the
+-- fake keeps the identity basis, where both frames are equal.
+local rotated = kind:sub(1, 7) == 'rotated'
+if rotated then w.yaw = 0 end
+local function basis()
+    local s, c = math.sin(w.yaw or 0), math.cos(w.yaw or 0)
+    return {x = c, y = 0, z = -s}, {x = 0, y = 1, z = 0}, {x = s, y = 0, z = c}
+end
+local function local_vel(v)
+    local r, u, f = basis()
+    local function d(a) return v.x * a.x + v.y * a.y + v.z * a.z end
+    return {x = d(r), y = d(u), z = d(f)}
+end
+local function basis_text(sep)
+    local r, u, f = basis()
+    local function t(a) return ('%.9f,%.9f,%.9f'):format(a.x, a.y, a.z) end
+    return t(r) .. sep .. t(u) .. sep .. t(f)
+end
 
 local handler
 local vel = velocity_mod.new({
@@ -49,7 +70,7 @@ local vel = velocity_mod.new({
 
 local function reply_velocity(args)
     local status = 'refused'
-    local before_p, before_v = {x = w.p.x, y = w.p.y, z = w.p.z}, {x = w.v.x, y = w.v.y, z = w.v.z}
+    local before_p, before_v = {x = w.p.x, y = w.p.y, z = w.p.z}, local_vel(w.v)
     if args.op == 'set' and args.zone == hex(w.zone) and kind ~= 'set_refused'
             and args.lease > w.stopped_lease and (w.active_lease == nil or w.active_lease == args.lease) then
         w.v = {x = args.vx, y = args.vy, z = args.vz}
@@ -66,8 +87,9 @@ local function reply_velocity(args)
     end
     local r = ('%s|%s|%s'):format(args.request, status, args.lease)
     if status ~= 'refused' then
-        r = r .. ('|%s|sector_a|%s|%.6f|%.6f,%.6f,%.6f|%.6f,%.6f,%.6f|1,0,0|0,1,0|0,0,1'):format(
-            args.actor, hex(w.zone), w.gt, w.p.x, w.p.y, w.p.z, w.v.x, w.v.y, w.v.z)
+        local lv = local_vel(w.v)
+        r = r .. ('|%s|sector_a|%s|%.6f|%.6f,%.6f,%.6f|%.6f,%.6f,%.6f|'):format(
+            args.actor, hex(w.zone), w.gt, w.p.x, w.p.y, w.p.z, lv.x, lv.y, lv.z) .. basis_text('|')
         if status == 'set' then
             r = r .. ('|%.6f,%.6f,%.6f'):format(args.vx, args.vy, args.vz)
         else
@@ -94,7 +116,8 @@ local function reply_fixture(control, r)
         local t = {x = r.x, y = r.y, z = r.z}
         if kind == 'stage_off' then t.x = t.x + 2 end
         -- Runs 4/5: the warp takes effect after this update; reads until then are pre-warp.
-        w.pending = {p = t, zone = zone_at(t)}
+        w.pending = {p = t, zone = zone_at(t), yaw = r.yaw and kind ~= 'rotated_stage_ignored' and math.rad(r.yaw) or nil}
+        w.stage_yaw = r.yaw
         op('stage')
         -- Run 4: reads in the same cue after the warp still return the pre-warp pose.
         f = {r.request_id, 'Staged', zb, zb, v3(before), v3(before), v3(w.v)}
@@ -106,8 +129,9 @@ local function reply_fixture(control, r)
     elseif control == 'Readback' then
         op('readback zone=' .. hex(w.zone))
         f = {r.request_id, 'Readback', '2', 'ship', 'sec', hex(w.zone), 'sector_a', 'TGT', ('%.6f'):format(w.gt),
-             v3(md_pos()), v3(w.v), '1,0,0', '0,1,0', '0,0,1', '0,0,0',
-             ('%.3f'):format(math.sqrt(w.p.x ^ 2 + w.p.y ^ 2 + w.p.z ^ 2))}
+             v3(md_pos()), v3(local_vel(w.v)), basis_text('|'):match('^([^|]+)|([^|]+)|([^|]+)$')}
+        f[#f + 1] = '0,0,0'
+        f[#f + 1] = (('%.3f'):format(math.sqrt(w.p.x ^ 2 + w.p.y ^ 2 + w.p.z ^ 2)))
     elseif control == 'Warp' then
         local before = md_pos()
         before = {x = before.x, y = before.y, z = before.z}
@@ -123,11 +147,11 @@ local function reply_fixture(control, r)
             local t = {x = before.x + r.dx * lead, y = before.y + r.dy * lead, z = before.z + r.dz * lead}
             local zb = hex(w.zone)
             local zt = (kind == 'tempzone' or kind == 'retry_hard') and C or zone_at(t)
-            w.pending = {p = t, zone = zt}
+            w.pending = {p = t, zone = zt, yaw = kind == 'rotated_reset' and 0 or nil}
             if kind == 'disagree' then w.ffi_zone_override = 3 end
             op(('warp lead=%.3f zone=%s'):format(lead, hex(zt)))
             -- Run 4: the same cue still reads the pre-warp pose and parent after the warp.
-            f = {r.request_id, 'Warped', r.zone_a, zb, v3(before), v3(before), v3(w.v), v3(w.v),
+            f = {r.request_id, 'Warped', r.zone_a, zb, v3(before), v3(before), v3(local_vel(w.v)), v3(local_vel(w.v)),
                  ('%.4f'):format(lead), ('%.6f'):format(w.gt)}
         end
     end
@@ -156,7 +180,7 @@ if kind == 'retry_slow' or kind == 'retry_hard' then
 end
 -- The production engine functions the real anchor_live_pose() uses (company_hull_playback_x4.lua).
 local engine
-if kind == 'anchored' or kind == 'anchor_refused' then
+if kind == 'anchored' or kind == 'anchor_refused' or rotated then
     engine = {
         cockpit = function() return {actor = 1, sector = 9, zone = B} end,
         target = function(actor)
@@ -164,10 +188,10 @@ if kind == 'anchored' or kind == 'anchor_refused' then
             return {actor = 0xca, sector = 9, zone = w.zone, code = 'TGT', sector_macro = 'sector_a'}
         end,
         zone_text = function(z) return hex(z) end,
-        read = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = 0.9599, pitch = 0, roll = 0} end,
+        read = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = w.yaw or 0.9599, pitch = 0, roll = 0} end,
         destination_zone = function(_, p) return kind == 'anchor_refused' and A or zone_at(p) end,
         write = function(actor, sector, pose)
-            assert(actor == 0xca and sector == 9 and pose.yaw == 0.9599)
+            assert(actor == 0xca and sector == 9 and pose.yaw == (w.yaw or 0.9599))
             w.p, w.placed = {x = pose.x, y = pose.y, z = pose.z}, {x = pose.x, y = pose.y, z = pose.z}
             op('anchor_write')
             return true
@@ -175,10 +199,11 @@ if kind == 'anchored' or kind == 'anchor_refused' then
     }
 end
 w.fx = make({
+    stage_yaw_deg = rotated and 55 or nil,
     anchor_engine = engine,
     clock = function() return w.now end,
     game_time = function() return w.gt end,
-    read_pose = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = 0.9599, pitch = 0, roll = 0} end,
+    read_pose = function() return {x = w.p.x, y = w.p.y, z = w.p.z, yaw = w.yaw or 0.9599, pitch = 0, roll = 0} end,
     read_zone = function()
         if w.ffi_zone_override > 0 then w.ffi_zone_override = w.ffi_zone_override - 1; return A end
         return w.zone
@@ -204,7 +229,10 @@ w.fx = make({
 
 for _ = 1, 3000 do
     w.frame, w.now, w.gt = w.frame + 1, w.now + DT, w.gt + DT
-    if w.pending then w.p, w.zone, w.placed, w.pending = w.pending.p, w.pending.zone, w.pending.p, nil end
+    if w.pending then
+        w.yaw = w.pending.yaw or w.yaw
+        w.p, w.zone, w.placed, w.pending = w.pending.p, w.pending.zone, w.pending.p, nil
+    end
     w.p = {x = w.p.x + w.v.x * DT, y = w.p.y + w.v.y * DT, z = w.p.z + w.v.z * DT}
     -- The pilotless ship brakes any set velocity at about 66 m/s^2 (Windows run 2).
     local sp = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2)
@@ -228,7 +256,7 @@ local flat = {}
 for _, k in ipairs(keys) do flat[#flat + 1] = k .. '=' .. tostring(summary[k]) end
 return {
     ops = table.concat(w.ops, '\n'), logs = table.concat(logs, '\n'), summary = table.concat(flat, '\n'),
-    done = w.fx:done(), speed = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2), zone = hex(w.zone),
+    stage_yaw = w.stage_yaw or 'none', done = w.fx:done(), speed = math.sqrt(w.v.x ^ 2 + w.v.y ^ 2 + w.v.z ^ 2), zone = hex(w.zone),
 }
 """
 
@@ -239,7 +267,8 @@ class WarpCrossingFixtureTests(unittest.TestCase):
     def setUpClass(cls):
         cls.r = {}
         for kind in ('ok', 'tempzone', 'late', 'set_refused', 'disagree', 'no_motion', 'stale_md', 'stage_off', 'slow',
-                     'retry_slow', 'retry_hard', 'anchored', 'anchor_refused'):
+                     'retry_slow', 'retry_hard', 'anchored', 'anchor_refused', 'rotated', 'rotated_reset',
+                     'rotated_stage_ignored'):
             lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
             lua.globals()._ROOT = str(ROOT).replace('\\', '/')
             res = lua.execute(LUA, kind)
@@ -325,6 +354,49 @@ class WarpCrossingFixtureTests(unittest.TestCase):
             self.assertEqual(float(s[f'post_stop{n}_from_anchor_m']), 0.0)
             self.assertEqual(float(s[f'post_stop{n}_md_speed']), 0.0)
         self.assertEqual(res['speed'], 0)
+
+    def test_a_turned_ship_crosses_and_each_velocity_frame_is_recorded(self):
+        res, s = self.r['rotated'], self.r['rotated']['summary_map']
+        self.assertEqual((s['outcome'], s['stop_verdict']), ('endpoint', 'accepted'), res['logs'])
+        self.assertEqual(res['stage_yaw'], 55)
+        flight = 55.0  # heading of the retained velocity 268.719,0,188.170
+        for key in ('stage', 'confirm1', 'confirm2', 'hold', 'post_stop1', 'post_stop2'):
+            self.assertAlmostEqual(float(s[f'{key}_nose_deg']), 55.0, delta=0.01, msg=key)
+        for key in ('confirm1', 'confirm2', 'hold'):
+            self.assertAlmostEqual(float(s[f'{key}_vel_deg']), flight, delta=0.02, msg=key)
+            # The raw value is along the ship's nose, so read as sector axes it points at 0 degrees.
+            self.assertAlmostEqual(float(s[f'{key}_raw_vel_deg']), 0.0, delta=0.02, msg=key)
+        # Measured from two MD positions, so independent of every velocity read.
+        self.assertAlmostEqual(float(s['cross_move_deg']), flight, delta=0.02)
+
+    def test_a_heading_reset_by_the_crossing_warp_is_visible_and_the_run_still_ends_stopped(self):
+        res, s = self.r['rotated_reset'], self.r['rotated_reset']['summary_map']
+        self.assertEqual(s['outcome'], 'endpoint', res['logs'])
+        self.assertAlmostEqual(float(s['stage_nose_deg']), 55.0, delta=0.01)
+        self.assertAlmostEqual(float(s['confirm1_nose_deg']), 0.0, delta=0.01)
+        self.assertAlmostEqual(float(s['confirm1_vel_deg']), 55.0, delta=0.02)
+        self.assertAlmostEqual(float(s['cross_move_deg']), 55.0, delta=0.02)
+        self.assertEqual(res['speed'], 0)
+
+    def test_a_ship_that_was_not_turned_by_the_stage_is_not_launched(self):
+        res, s = self.r['rotated_stage_ignored'], self.r['rotated_stage_ignored']['summary_map']
+        self.assertEqual((s['outcome'], s['first_failed'], s['failed_by']), ('failed', 'stage_verify', 'heading'), res['logs'])
+        self.assertNotIn('launch', res['ops'])
+        self.assertEqual(res['ops'].count('halt'), 1)
+
+    def test_the_stage_is_sent_without_a_heading_by_default(self):
+        self.assertEqual(self.r['anchored']['stage_yaw'], 'none')
+
+    def test_the_md_stage_turns_the_ship_only_on_request_and_the_crossing_warp_never_does(self):
+        source = (ROOT / 'tools/dev/authority_windows_cockpit_velocity_probe.xml').read_text(encoding='utf-8')
+        root = ElementTree.fromstring(source)
+        cues = {c.get('name'): c for c in root.iter('cue')}
+        turned = [w for w in cues['Stage'].iter('warp') if w.find('rotation') is not None]
+        self.assertEqual([w.find('rotation').attrib for w in turned],
+                         [{'yaw': '($r.$yaw)deg', 'pitch': '0deg', 'roll': '0deg'}])
+        self.assertEqual(len(list(cues['Stage'].iter('warp'))), 2)
+        # Like production ApplyPose, the crossing warp gives X4 a position and no rotation.
+        self.assertEqual([w.find('rotation') for w in cues['Warp'].iter('warp')], [None])
 
     def test_a_refused_anchor_never_sends_an_unanchored_stop(self):
         res, s = self.r['anchor_refused'], self.r['anchor_refused']['summary_map']
@@ -436,6 +508,27 @@ class WarpCrossingFixtureTests(unittest.TestCase):
         self.assertEqual((s['first_failed'], s['attempts'], s['final_outcome']), ('warp_zone', '1', 'failed'))
         self.assertEqual(res['ops'].count('stage'), 1)
         self.assertEqual(res['ops'].count('halt'), 1)
+
+    def test_the_ship_heading_reaches_the_lua_config_only_when_given(self):
+        import authority_windows_cockpit_velocity_trial as trial
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        for yaw, expected in ((None, None), (55.0, 55.0), (-90.0, -90.0)):
+            cfg = lua.execute('return {\n' + trial.warp_config_lines(True, yaw) + '}')
+            self.assertEqual((cfg['warp_crossing'], cfg['warp_stage_yaw_deg']), (True, expected))
+            self.assertEqual(cfg['warp_velocity'], trial.WARP_VELOCITY)
+        wiring = (ROOT / 'tools/dev/authority_windows_cockpit_velocity_x4.lua').read_text(encoding='utf-8')
+        self.assertIn('stage_yaw_deg = cfg.warp_stage_yaw_deg,', wiring)
+
+    def test_the_ship_heading_option_is_checked_before_anything_starts(self):
+        import authority_windows_cockpit_velocity_trial as trial
+        base = ['--out', 'unused', '--network-dll', 'missing.dll', '--recorded-flight', 'missing.json', '--snapshot', 'missing.gz']
+        for extra, message in ((['--warp-ship-yaw', '55'], '--warp-ship-yaw needs --warp-crossing'),
+                               (['--warp-crossing', '--warp-ship-yaw', '181'], 'between -180 and 180'),
+                               (['--warp-crossing', '--warp-ship-yaw', 'nan'], 'between -180 and 180')):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                trial.main(base + extra)
+            self.assertIn(message, err.getvalue())
 
     @unittest.skipUnless(os.environ.get('COBALT_WARP_VERBOSE'), 'set COBALT_WARP_VERBOSE=1 for the dump')
     def test_print(self):

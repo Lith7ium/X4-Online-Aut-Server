@@ -81,4 +81,14 @@ position and heading and zero speed. STOP only uses the size of the velocity, wh
   were equal there. `ApplyPose` in `company_ship_pose.xml` and the dev warp fixtures give `<warp>` a position but
   no `<rotation>`. Whether X4 then keeps the heading, and whether the kept velocity stays in sector axes, is
   not shown by these traces.
-- Pitch and roll, and zones or sectors that are themselves rotated. The velocity cue refuses the latter.
+- Pitch and roll, and zones or sectors that are themselves rotated. The velocity cue refuses a SET in those.
+
+## Ready for the first point
+
+The warp crossing fixture now has `--warp-ship-yaw DEG`. It turns the staged ship, checks the heading before
+launch, and records the nose, converted and raw velocity headings after the warp, during the hold and after
+STOP. It also records the ship's travel between two MD positions, which does not depend on a velocity read.
+The crossing warp itself still gets no rotation, as in `ApplyPose`. Without the option nothing changes.
+
+Offline tests only, against a fake world: 22 fixture tests pass (1 skipped), 182 `test_authority_windows*`
+tests pass (2 skipped). The new Stage branch has not run in X4. A run needs one launch and a go.

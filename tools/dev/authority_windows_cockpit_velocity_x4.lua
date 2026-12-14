@@ -376,6 +376,8 @@ local function begin_cmd(cmd)
             -- at rest 60 m before the boundary so it crosses near 316 m/s, inside 95-102 % of
             -- the retained speed; outside that window the fixture stops before the warp.
             stage_before_m = 60, brake_mps2 = 65,
+            -- Optional heading of the staged ship (--warp-ship-yaw); nil keeps it unturned.
+            stage_yaw_deg = cfg.warp_stage_yaw_deg,
             speed_min_mps = 0.95 * math.sqrt(vx * vx + vy * vy + vz * vz),
             speed_max_mps = 1.02 * math.sqrt(vx * vx + vy * vy + vz * vz),
         -- Up to three attempts in this launch: after a setup failure before the crossing warp,

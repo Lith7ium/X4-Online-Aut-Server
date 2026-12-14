@@ -34,6 +34,13 @@ local function to_sector(lv, right, up, fwd)
     }
 end
 
+-- Compass heading in sector axes (0 = +z, 90 = +x); none when the vector is too short to have one.
+local function heading(a)
+    if not a or a.x * a.x + a.z * a.z < 1e-4 then return nil end
+    return math.deg(math.atan2(a.x, a.z))
+end
+local function deg(h) return h and ('%.4f'):format(h) or 'none' end
+
 function M.new(d)
     local cap = d.cap_m or 5.0
     local margin = d.margin_m or 0.25
@@ -56,6 +63,9 @@ function M.new(d)
     -- Run 2 also had MD read 0,0,1200 after 820 m of FFI progress, and the Warp cue measures
     -- progress from that MD position. Compare MD and FFI every md_check_s during the approach.
     local md_check_s = d.md_check_s or 0.5
+    -- Runs 1 to 8 crossed with an unturned ship, where X4's ship-axes $ship.velocity equals the
+    -- sector velocity. Optionally turn the staged ship; the crossing warp still gives no rotation.
+    local stage_yaw = d.stage_yaw_deg
     local v = d.velocity_vec
     local speed = norm(v)
     local dir = {x = v.x / speed, y = v.y / speed, z = v.z / speed}
@@ -71,6 +81,17 @@ function M.new(d)
     local function log(kind, kv) d.log('warp_' .. kind, kv or {}) end
     -- Game time is constant within one update; the real-time clock is not (run 5).
     local function frame() return d.game_time and d.game_time() or d.clock() end
+    -- Nose, converted velocity and raw velocity read as if it were in sector axes, each as a heading.
+    local function record_headings(key, f)
+        local raw, right, up, fwd = parse_vec(f[11]), parse_vec(f[12]), parse_vec(f[13]), parse_vec(f[14])
+        local nose = heading(fwd)
+        out[key .. '_nose_deg'] = deg(nose)
+        out[key .. '_vel_deg'] = deg(heading(to_sector(raw, right, up, fwd)))
+        out[key .. '_raw_vel_deg'] = deg(heading(raw))
+        log('headings', {at = key, nose = out[key .. '_nose_deg'], vel = out[key .. '_vel_deg'],
+                         raw_vel = out[key .. '_raw_vel_deg']})
+        return nose
+    end
     local function goto_stage(name)
         fx.stage, stage_started = name, d.clock()
         log('stage', {stage = name})
@@ -211,7 +232,7 @@ function M.new(d)
         if settle_from and d.game_time() - settle_from < (staged and post_stage_settle_s or settle_s) then return end
         if stage_pt and not staged then
             fx.launch_sent = true
-            request('Stage', {x = stage_pt.x, y = stage_pt.y, z = stage_pt.z, zone_a = at}, 'stage')
+            request('Stage', {x = stage_pt.x, y = stage_pt.y, z = stage_pt.z, zone_a = at, yaw = stage_yaw}, 'stage')
             goto_stage('staging')
             return
         end
@@ -294,6 +315,14 @@ function M.new(d)
         basis = {parse_vec(f[12]), parse_vec(f[13]), parse_vec(f[14])}
         local md_vel = to_sector(parse_vec(f[11]), basis[1], basis[2], basis[3])
         c.done = true
+        record_headings('confirm' .. n, f)
+        c.md_pos = md_pos
+        if n == 2 and md_pos and confirm[1].md_pos then
+            -- The ship's own travel over one update, independent of every velocity read.
+            out.cross_move_deg = deg(heading(sub(md_pos, confirm[1].md_pos)))
+            out.cross_move_m = ('%.4f'):format(norm(sub(md_pos, confirm[1].md_pos)))
+            log('cross_move', {deg = out.cross_move_deg, m = out.cross_move_m})
+        end
         -- Read FFI again in the reply handler, the same update in which MD answered.
         local ffi_now = d.read_pose()
         local ffi_now_zone = d.zone_text(d.read_zone())
@@ -385,6 +414,10 @@ function M.new(d)
                                                    md_ffi_m = out.stage_md_ffi_m, target_m = out.stage_target_m,
                                                    md_speed = out.stage_md_speed})
             end
+            local nose = record_headings('stage', f)
+            if stage_yaw and not (nose and math.abs((nose - stage_yaw + 180) % 360 - 180) <= 0.5) then
+                return true, fail('stage_verify', {by = 'heading', nose_deg = deg(nose), wanted_deg = stage_yaw})
+            end
             staged = true
             settle_from = d.game_time and d.game_time() or nil
             goto_stage('settle')
@@ -448,6 +481,7 @@ function M.new(d)
         elseif p.purpose == 'post_stop1' or p.purpose == 'post_stop2' then
             local k = p.purpose
             if status == 'Readback' then
+                record_headings(k, f)
                 local md_p, md_v = parse_vec(f[10]), parse_vec(f[11])
                 local ffi = d.read_pose()
                 local rcpt, pre = stop_row and stop_row.position, stop_row and stop_row.before_position
@@ -472,6 +506,7 @@ function M.new(d)
                 basis = {parse_vec(f[12]), parse_vec(f[13]), parse_vec(f[14])}
                 local mv = to_sector(parse_vec(f[11]), basis[1], basis[2], basis[3])
                 out.hold_md_zone, out.hold_md_pos = tostring(f[6]), tostring(f[10])
+                record_headings('hold', f)
                 out.hold_md_vel = v3(mv)
                 out.hold_md_speed = mv and ('%.3f'):format(norm(mv)) or 'none'
                 log('hold', {md_zone = f[6], md_pos = f[10], md_vel = out.hold_md_vel, md_speed = out.hold_md_speed})

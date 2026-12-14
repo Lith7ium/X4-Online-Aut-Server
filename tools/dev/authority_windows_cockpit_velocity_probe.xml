@@ -170,10 +170,19 @@
      <set_value name="$sec" exact="$ship.sector"/>
      <set_value name="$zoneBefore" exact="$ship.parent"/>
      <set_value name="$before" exact="$ship.relativeposition.{$sec}"/>
-     <!-- Stock same-zone warp of the ship at rest, sector coordinates as in the Warp cue. -->
-     <warp object="$ship" sector="$sec">
-      <position x="$r.$x * 1m" y="$r.$y * 1m" z="$r.$z * 1m"/>
-     </warp>
+     <!-- Stock same-zone warp of the ship at rest, sector coordinates as in the Warp cue.
+          With a yaw it also turns the ship; the Warp cue never gives a rotation. -->
+     <do_if value="$r.$yaw?">
+      <warp object="$ship" sector="$sec">
+       <position x="$r.$x * 1m" y="$r.$y * 1m" z="$r.$z * 1m"/>
+       <rotation yaw="($r.$yaw)deg" pitch="0deg" roll="0deg"/>
+      </warp>
+     </do_if>
+     <do_else>
+      <warp object="$ship" sector="$sec">
+       <position x="$r.$x * 1m" y="$r.$y * 1m" z="$r.$z * 1m"/>
+      </warp>
+     </do_else>
      <set_value name="$after" exact="$ship.relativeposition.{$sec}"/>
      <set_value name="$va" exact="$ship.velocity"/>
      <raise_lua_event name="'X4AuthorityCockpitVelProbe.Result'" param="'%s|Staged|%s|%s|%s,%s,%s|%s,%s,%s|%s,%s,%s'.[$r.$request_id,$zoneBefore,$ship.parent,$before.x / 1m,$before.y / 1m,$before.z / 1m,$after.x / 1m,$after.y / 1m,$after.z / 1m,$va.x / 1m,$va.y / 1m,$va.z / 1m]"/>

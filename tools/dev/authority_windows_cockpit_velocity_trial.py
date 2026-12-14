@@ -303,9 +303,18 @@ def capture_window_png(hwnd, dest_path):
         user32.ReleaseDC(hwnd, hdc_win)
 
 
+def warp_config_lines(warp_crossing, ship_yaw=None):
+    """Lua config lines of the stock sector-warp crossing fixture."""
+    lines = (f'  warp_crossing = {str(warp_crossing).lower()},\n'
+             f'  warp_velocity = "{WARP_VELOCITY}",\n')
+    if ship_yaw is not None:
+        lines += f'  warp_stage_yaw_deg = {ship_yaw!r},\n'
+    return lines
+
+
 def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch, udp_port,
                       udp_lease, udp_generation, network_dll_bytes, width, height, recorded_flight=False, radar_only=False,
-                      warp_crossing=False):
+                      warp_crossing=False, warp_ship_yaw=None):
     """Compose the disposable extension directly from production client_seat_overlay sources."""
     target = Path(extensions_dir) / EXTENSION_ID
     if target.exists():
@@ -365,8 +374,7 @@ def compose_extension(extensions_dir, *, recv_source, profile, gamestart, epoch,
         '  trial_5000 = false,\n'
         f'  recorded_flight = {str(recorded_flight).lower()},\n'
         f'  radar_only = {str(radar_only).lower()},\n'
-        f'  warp_crossing = {str(warp_crossing).lower()},\n'
-        f'  warp_velocity = "{WARP_VELOCITY}",\n'
+        + warp_config_lines(warp_crossing, warp_ship_yaw) +
         '}\n'
     )
     (target / 'ui' / 'config.lua').write_text(cfg_text, encoding='ascii')
@@ -704,6 +712,7 @@ def run_trial(view, profile_dir, out, args, network_dll_bytes, *, recorded=None)
             recorded_flight=recorded is not None,
             radar_only=args.radar_only,
             warp_crossing=args.warp_crossing,
+            warp_ship_yaw=args.warp_ship_yaw,
         )
         if args.stock_steam_build is not None:
             verify_fixture_exe(view, args.stock_steam_build)
@@ -1189,6 +1198,9 @@ def main(argv=None):
     parser.add_argument('--warp-crossing', action='store_true',
                         help='with --recorded-flight: run the stock sector-warp crossing fixture on the copied '
                              'world (one isolated ship, no playback or receiver) instead of the flight')
+    parser.add_argument('--warp-ship-yaw', type=float, metavar='DEG',
+                        help='with --warp-crossing: turn the staged ship to this heading (55 is the retained '
+                             'flight heading); without it the ship stays unturned as in runs 1 to 8')
     args = parser.parse_args(argv)
 
     if bool(args.recorded_flight) != bool(args.snapshot):
@@ -1197,6 +1209,11 @@ def main(argv=None):
         parser.error('--radar-only needs --recorded-flight')
     if args.warp_crossing and not args.recorded_flight:
         parser.error('--warp-crossing needs --recorded-flight (for the copied world)')
+    if args.warp_ship_yaw is not None:
+        if not args.warp_crossing:
+            parser.error('--warp-ship-yaw needs --warp-crossing')
+        if not -180 <= args.warp_ship_yaw <= 180:
+            parser.error('--warp-ship-yaw must be between -180 and 180')
     recorded_payload = args.recorded_flight.read_bytes() if args.recorded_flight else None
     recorded = load_recorded_flight(recorded_payload) if recorded_payload is not None else None
     if args.snapshot:
