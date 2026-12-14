@@ -105,6 +105,11 @@ function M.new(pinned, own_index, engine)
             and row.index == index and row.actor == actor and row.code == code
     end
 
+    function api:suspend()
+        pending, observed, next_poll = nil, nil, nil
+        if engine.on_suspend then pcall(engine.on_suspend) end
+    end
+
     function api:close()
         closed, pending, observed = true, nil, nil
     end
@@ -219,6 +224,9 @@ local function new_x4(pinned, own_index, registry_ready, map_target)
         clock = GetCurRealTime, target = target, parse_actor = resolve.parse_hex,
         confirm = function(value)
             if value.mode == 'hud' then last_hud_target = value end
+        end,
+        on_suspend = function()
+            last_hud_target = nil
         end,
         register = function(callback) return RegisterEvent(SCREEN .. '.Result', callback) ~= false end,
         issue = function(args) return AddUITriggeredEvent(SCREEN, 'Read', args) ~= false end,

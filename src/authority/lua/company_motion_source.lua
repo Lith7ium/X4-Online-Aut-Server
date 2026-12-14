@@ -91,6 +91,10 @@ function M.new(options)
         end
     end
 
+    function api:is_running()
+        return running and not failed
+    end
+
     function api:set_running(value)
         running = value
         if not running then suspend(); observe(false) end
@@ -174,6 +178,11 @@ function M.new_x4(config, save_path, pinned, udp, windows_company_profile)
         local actual = C.GetSaveFolderPath()
         return actual ~= nil and actual ~= ffi.NULL and normalize(ffi.string(actual)) == expected
     end
+    local source
+    local function observer_ready()
+        if not available() then return false end
+        return source == nil or type(source.is_running) ~= 'function' or source:is_running() == true
+    end
     local prefix = 'C|' .. config.lease .. '|' .. config.generation .. '|'
     local cockpit_health
     if config.cockpit_health == true then
@@ -233,13 +242,13 @@ function M.new_x4(config, save_path, pinned, udp, windows_company_profile)
             return X4LAN_COMPANY_OBSERVER_STREAM.new(readers, pinned.epoch, net, prefix, udp.monotonic,
                                                     nil, nil, hold_trial, cockpit_health)
         end
-        local map = X4LAN_COMPANY_OBSERVER_MAP.new_x4(pinned, config.index, available)
+        local map = X4LAN_COMPANY_OBSERVER_MAP.new_x4(pinned, config.index, observer_ready)
         local readers, trial, pilot_roster
         if config.cockpit_radar_playback == true then
             local max_pilots = config.cockpit_max_pilots or (config.playback_index and 1 or 3)
             local playback_mod = assert(X4LAN_COMPANY_COCKPIT_PLAYBACK)
             if max_pilots > 1 or config.playback_index == nil then
-                local multi = assert(X4LAN_COMPANY_COCKPIT_OBSERVER).new_multi_x4(pinned, config.index, available, {
+                local multi = assert(X4LAN_COMPANY_COCKPIT_OBSERVER).new_multi_x4(pinned, config.index, observer_ready, {
                     max_pilots = max_pilots,
                     read_radar_range = config.trial_first_contact == true,
                     clock = udp.monotonic,
@@ -250,28 +259,28 @@ function M.new_x4(config, save_path, pinned, udp, windows_company_profile)
                     readers[slot_name] = reader
                 end
                 local created, candidate = pcall(playback_mod.new_multi_x4,
-                                                 config, pinned, multi.readers, available, udp.monotonic)
+                                                 config, pinned, multi.readers, observer_ready, udp.monotonic)
                 if created then trial = candidate
                 else DebugError('[X4LAN] AUTH_COMPANY_SHIP_PLAYBACK_STOP initialization') end
             else
-                local cockpit = assert(X4LAN_COMPANY_COCKPIT_OBSERVER).new_x4(pinned, config.index, available, {
+                local cockpit = assert(X4LAN_COMPANY_COCKPIT_OBSERVER).new_x4(pinned, config.index, observer_ready, {
                     radar_fallback = true,
                     target_index = config.playback_index,
                     clock = udp.monotonic,
                 })
                 readers = {cockpit = cockpit, map = map}
                 local created, candidate = pcall(playback_mod.new_x4,
-                                                 config, pinned, cockpit, available, udp.monotonic)
+                                                 config, pinned, cockpit, observer_ready, udp.monotonic)
                 if created then trial = candidate
                 else DebugError('[X4LAN] AUTH_COMPANY_SHIP_PLAYBACK_STOP initialization') end
             end
         else
-            local cockpit = X4LAN_COMPANY_OBSERVER_TARGET.new_x4(pinned, config.index, available)
+            local cockpit = X4LAN_COMPANY_OBSERVER_TARGET.new_x4(pinned, config.index, observer_ready)
             readers = {cockpit = cockpit, map = map}
             if config.playback_index then
                 local created, candidate = pcall(X4LAN_COMPANY_HULL_TRIAL and X4LAN_COMPANY_HULL_TRIAL.new_x4,
                                                  config, pinned, cockpit,
-                                                 available, udp.monotonic)
+                                                 observer_ready, udp.monotonic)
                 if created then trial = candidate
                 else DebugError('[X4LAN] AUTH_COMPANY_SHIP_PLAYBACK_STOP initialization') end
             end
@@ -287,7 +296,7 @@ function M.new_x4(config, save_path, pinned, udp, windows_company_profile)
                                                 pilot_roster, nil, cockpit_health, map_marker, map_timing)
     end)
     if not ok then observer = nil; observer_fault() end
-    local source = M.new({
+    source = M.new({
         observer = observer, observer_fault = observer_fault,
         cockpit_health = cockpit_health,
         superhighway_gap = function(reason) DebugError('[X4LAN] AUTH_COMPANY_MOTION_SOURCE_GAP ' .. reason) end,

@@ -72,15 +72,21 @@ function M.new(pinned, own_index, engine)
         if not ok then probe = nil end
         if pending then
             local expired = now >= pending.deadline
+            local sector_changed = probe ~= nil and pending.probe.sector ~= probe.sector
             local mismatch = false
-            if probe == nil then
+            if probe == nil or sector_changed then
                 mismatch = true
             elseif pending.probe.mode ~= 'radar' then
                 mismatch = not same_hull(pending.probe, probe) or pending.probe.mode ~= probe.mode
             elseif probe.mode ~= 'radar' then
                 mismatch = true
             end
-            if expired or mismatch then pending = nil end
+            if expired or mismatch then
+                pending = nil
+                if probe == nil or sector_changed then next_poll = nil end
+            end
+        elseif probe == nil then
+            next_poll = nil
         end
         if observed then
             if now >= observed.deadline then
@@ -189,6 +195,11 @@ function M.new(pinned, own_index, engine)
             and row.index == index and row.actor == actor and row.code == code
     end
 
+    function api:suspend()
+        pending, observed, next_poll = nil, nil, nil
+        if engine.on_suspend then pcall(engine.on_suspend) end
+    end
+
     function api:close()
         closed, pending, observed = true, nil, nil
     end
@@ -227,12 +238,14 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
         last = now
         local ok, probe = pcall(engine.probe)
         if not ok then probe = nil end
-        if pending and (now >= pending.deadline or probe == nil) then
-            pending = nil
-        end
         if probe == nil then
+            pending, next_poll = nil, nil
             clear_all()
             return nil, now
+        end
+        if pending and (now >= pending.deadline or pending.probe.sector ~= probe.sector) then
+            if pending.probe.sector ~= probe.sector then next_poll = nil end
+            pending = nil
         end
         for k = 1, max_pilots do
             local entry = slots[k]
@@ -381,6 +394,12 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
         end
     end
 
+    local function suspend_shared()
+        pending, next_poll = nil, nil
+        clear_all()
+        if engine.on_suspend then pcall(engine.on_suspend) end
+    end
+
     local readers = {}
     for k = 1, max_pilots do
         local slot_name = slot_names[k]
@@ -423,6 +442,9 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             return row ~= nil and row.epoch == wanted_epoch and row.sector_macro == sector
                 and row.index == index and row.actor == actor and row.code == code
         end
+        function reader:suspend()
+            suspend_shared()
+        end
         function reader:close()
             slots[slot_idx] = nil
             local any_open = false
@@ -437,6 +459,7 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
     local multi = {
         slot_names = slot_names,
         readers = readers,
+        suspend = suspend_shared,
         close = function()
             closed, pending = true, nil
             clear_all()
@@ -630,9 +653,14 @@ local function make_x4_helpers(registry_ready)
         return checked ~= nil and same_hull(checked, hull)
     end
 
+    local function cockpit_sector(cockpit)
+        return C.GetContextByClass(cockpit, 'sector', false)
+    end
+
     return {
         resolve = resolve,
         cockpit_view = cockpit_view,
+        cockpit_sector = cockpit_sector,
         probe_hud = probe_hud,
         verify_radar_actor = verify_radar_actor,
         validate_actor = validate_actor,
@@ -655,10 +683,14 @@ function M.new_x4(pinned, own_index, registry_ready, options)
     local function probe()
         local cockpit, map_open = h.cockpit_view()
         if not cockpit then h.clear_hud(); return nil end
+        local sector = h.cockpit_sector(cockpit)
         local hull = h.probe_hud(cockpit, map_open)
-        if hull then return hull end
+        if hull then
+            hull.sector = sector
+            return hull
+        end
         if radar_fallback then
-            return {mode = 'radar'}
+            return {mode = 'radar', sector = sector}
         end
         return nil
     end
@@ -667,6 +699,7 @@ function M.new_x4(pinned, own_index, registry_ready, options)
         on_withdrawal = options.on_withdrawal or function(reason)
             DebugError('[X4LAN] AUTH_COMPANY_COCKPIT_WITHDRAWAL ' .. reason)
         end,
+        on_suspend = h.clear_hud,
         clock = options.clock or GetCurRealTime,
         probe = probe,
         parse_actor = h.resolve.parse_hex,
@@ -686,11 +719,13 @@ function M.new_multi_x4(pinned, own_index, registry_ready, options)
     local function probe()
         local cockpit, map_open = h.cockpit_view()
         if not cockpit then h.clear_hud(); return nil end
+        local sector = h.cockpit_sector(cockpit)
         local hud_hull, hud_mode = h.probe_hud(cockpit, map_open)
-        return {mode = 'multi', hud_hull = hud_hull, hud_mode = hud_mode}
+        return {mode = 'multi', sector = sector, hud_hull = hud_hull, hud_mode = hud_mode}
     end
     return M.new_multi(pinned, own_index, max_pilots, {
         read_radar_range = options.read_radar_range == true or nil,
+        on_suspend = h.clear_hud,
         clock = options.clock or GetCurRealTime,
         probe = probe,
         parse_actor = h.resolve.parse_hex,

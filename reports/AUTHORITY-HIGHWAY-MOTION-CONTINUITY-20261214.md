@@ -181,3 +181,41 @@ At `18:00 CET`, Astra asked Neon to check the **offline receive side** for a **d
   - `test_receive_side_live_grant_end_emitted_on_sector_change_and_server_pause_resume`
 
 *(Offline/synthetic verification only — NO live X4 run; no production code modified in this audit.)*
+
+---
+
+## 7. Gap #2 Offline Fix: Cancel Pending Radar Queries on Suspension & Prompt Fresh Resume (`19:00 CET` Follow-Up)
+
+At `19:00 CET`, Astra confirmed independent native Fedora GOG reproduction of Gap #1 (owned by Astra) and assigned **Gap #2** to Neon on `work/neon-highway-motion-continuity` (offline fixtures only; generation handling left untouched for Astra).
+
+### Exact Code Changes (4 Lua files; zero wire, MD XML, FFI ABI, or generation-handling changes)
+
+1. **`src/authority/lua/company_cockpit_observer.lua`:**
+   - **Single slot (`M.new`):**
+     - Added idempotent `api:suspend()`, which cancels any in-flight `pending` radar/HUD MD query, clears cached `observed`, resets `next_poll = nil` (for prompt first-tick resume query), and calls `engine.on_suspend` (`h.clear_hud`, clearing `last_hud_target`), while preserving strictly monotonic `sequence`, monotonic `last` clock guard, and `reported` withdrawal state (without firing spurious `on_withdrawal` logs on routine pauses).
+     - Updated `inspect()` so `probe == nil` or a cockpit sector change (`pending.probe.sector ~= probe.sector`) also cancels `pending` and clears `next_poll = nil`.
+   - **Multi-slot (`M.new_multi`, 1–3 slots):**
+     - Added shared idempotent `suspend_shared()` exposed as `reader:suspend()` on every slot reader (`cockpit`, `cockpit2`, `cockpit3`) and `multi:suspend()`, canceling `pending`, resetting `next_poll = nil`, calling `clear_all()` (clearing all cached slots and pre-suspend `radar_range`), and invoking `engine.on_suspend` (`h.clear_hud`), while **preserving `roster` (`is_active_pilot` and MD `pilot1..3` preferences)**, monotonic `sequence`, `last`, and `closed`.
+     - Updated `inspect()` so `probe == nil` cancels `pending`, clears `next_poll = nil`, and runs `clear_all()`, and a cockpit sector change (`pending.probe.sector ~= probe.sector`) cancels `pending` and clears `next_poll = nil`.
+   - **X4 adapters (`make_x4_helpers`, `M.new_x4`, `M.new_multi_x4`):**
+     - Attached live cockpit `sector = C.GetContextByClass(cockpit, 'sector', false)` (existing FFI symbol, zero new declarations) onto the `probe` table and wired `on_suspend = h.clear_hud`.
+2. **`src/authority/lua/company_observer_target.lua`:**
+   - Added matching `api:suspend()` (`pending, observed, next_poll = nil, nil, nil` + `on_suspend` clearing `last_hud_target`) so the `map` and non-radar `cockpit` readers cancel pending MD queries and poll promptly on resume as well.
+3. **`src/authority/lua/company_observer_stream.lua`:**
+   - Updated `api:tick(running)` (`L274-281`) so `running == false` calls `slot.reader:suspend()` (when present, preserving compatibility with minimal test mock readers) before publishing the cleared `VIEW` binding.
+4. **`src/authority/lua/company_motion_source.lua`:**
+   - Added `api:is_running()` (`return running and not failed`) to `M.new`.
+   - Wired `observer_ready()` in `M.new_x4` (`available() and (source == nil or type(source.is_running) ~= 'function' or source:is_running() == true)`) as `registry_ready` / `guard` for the Company cockpit/map observers and playback adapters (leaving `registered_npc_hold_trial` / `npc_cockpit_observer` untouched on `available`).
+
+### Offline Verification of Gap #2 Fix (Synthetic Only — NO Live X4 Run)
+
+- **`tests/authority_highway_receive_continuity.lua` (run via `luajit` on Linux or `tests/run_fixture_lua.py` / `lupa.luajit21` on Windows; zero skips):**
+  - **Case R1 (cross-sector resume, single slot & 3-slot multi):** Suspend cancels in-flight `req_pre` immediately; old reply arriving while suspended (even with `IsGamePaused() == false`) is ignored; resume (`+0.02 s`, `< 0.15 s` `INTERVAL`) promptly issues exactly one fresh shared `sector_b` query across all 3 slots preserving `pilot_roster`; old `req_pre` replies arriving after `req_post` is issued (both while `req_post` is pending and after `req_post` settles / periodic `req_3` is pending) are ignored without disturbing radar eligibility, `current_radar_range`, `SEEN4`, or playback.
+  - **Case R2 (two consecutive pauses, single slot & 3-slot multi):** Tests both rapid `Pause 1 → Resume 1 (in-flight req2) → Pause 2 → Resume 2 (req3)` and `Pause 1 → Resume 1 (completed req2) → Pause 2 (< INTERVAL) → Resume 2 (req3)`, verifying repeated suspended ticks are idempotent, prompt re-query on both resumes, and out-of-order delayed replies from both `req1` and `req2` are ignored before, during, and after `req3`.
+  - **Case R3 (same-sector resume + preserved actor & roster checks):** Verifies rapid same-sector resume (`+0.02 s`, well inside old `0.45 s` `FRESHNESS`) never reuses cached pre-suspend `sector_a` bindings or `radar_range`, promptly issues a fresh query with preserved `pilot_roster`, ignores late pre-suspend `sector_a` replies, still rejects ineligible actors via `verify_radar_actor` / `validate_actor` (docked, out-of-range, AI-piloted, non-player owner), keeps post-resume `set_pilot_roster` validation/re-query intact, clears `last_hud_target` on suspend for both same-sector and cross-sector `hudmap` resume, cancels `pending` on direct cockpit sector change without a suspend tick, and exercises `company_observer_target:suspend()` + `company_motion_source:is_running()`.
+  - **Case R4:** Retains existing Gap #1 documentation tests untouched (generation handling left to Astra).
+- **Existing suites re-run (Windows Python `3.12.10` + `lupa.luajit21`, offline only):**
+  - `tests/test_authority_highway_motion_continuity.py` (`7/7` passing).
+  - Existing motion, observer, target, and playback suites (`test_authority_company_motion_{source,service,reconnect}`, `test_authority_company_observer_{trial_end,target}`, `test_authority_company_cockpit_playback`, `test_authority_company_hull_{playback_x4,stream_integration}`, `test_authority_job_descriptor_probe`), plus standalone LuaJIT fixtures (`authority_highway_motion_continuity.lua`, `authority_highway_receive_continuity.lua`, `authority_company_observer_stream.lua`, `authority_company_motion_source.lua`, `authority_company_cockpit_continuous_playback.lua`, `authority_company_hull_playback_x4.lua`, `authority_company_hull_stream_integration.lua`, and the embedded `test_authority_company_observer_target.py` Lua script via `lupa.luajit21`).
+
+*(Offline/synthetic verification only — NO live X4 run; generation handling untouched for Astra.)*

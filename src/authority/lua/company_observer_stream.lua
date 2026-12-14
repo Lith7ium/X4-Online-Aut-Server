@@ -276,6 +276,8 @@ function M.new(readers, epoch, net, prefix, clock, playback_trial, pilot_roster,
             local binding
             if running then
                 binding = slot.reader:tick()
+            elseif slot.reader.suspend then
+                slot.reader:suspend()
             end
             publish_view(slot, name, binding, now, running)
         end
