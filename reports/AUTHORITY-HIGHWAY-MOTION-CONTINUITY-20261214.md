@@ -363,3 +363,55 @@ At `02:00 CET`, Astra asked (**offline short trace and limits only — zero prod
   - `git diff --name-only 3d632c0f`: strictly test & report files only (zero production code changes).
 
 *(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
+
+---
+
+## 11. Isolating Lua-Saw-B / Python-Missed-B Over Local UDP & Design Recommendation (`03:00 CET` Follow-Up)
+
+At `03:00 CET`, Astra confirmed the private trial now handles both Python-side `A → B → A` coalescing cases (single UDP drain and awaiting-receipt overwrite) and requested (**no production edits, no live launch**):
+> *"Please isolate only the remaining case where Lua saw B but Python never received it. A small offline test and recommendation on keeping the first return distinct from ordinary gaps would help."*
+
+### A. Isolated Failure Modes on the Local Lua → UDP → Python Boundary (Unmodified Production Code)
+
+Using real unmodified `authority_job_descriptor_probe.lua` + `source_motion_sampler.lua` + `company_motion_source.lua` emitting UDP datagrams into real unmodified `CompanyMotionSource` (`src/authority/company_motion_source.py`):
+
+1. **Single UDP drop of `sector_b` (`Scenario L1` vs. `Control G1`):**
+   - Lua observes `sector_b` on `seq = 3`, updates `e.sent_sector = sector_b` (`source_motion_sampler.lua:293`), and sends best-effort UDP `SAMPLE4|...|3|sector_b|...|-|-|-|...` (`company_motion_source.lua:132`).
+   - If local UDP drops `seq = 3` (socket queue overflow, transient send failure, or peer not yet validated), Lua's returning `seq = 4` (`sector_a`, velocity stripped at `L274` because `e.sent_sector ~= sector_a`) produces a datagram **byte-for-byte identical** to an ordinary in-sector sampling gap (`Control G1`: `seq = 3` in `sector_a` dropped + `dt > max_dt` producing `seq = 4` in `sector_a` with `-|-|-`).
+   - `CompanyMotionSource.poll()` returns identical dicts for both (`sequence = 4`, `sector_macro = sector_a`, `real_velocity = None`).
+2. **Double UDP drop of `sector_b` AND first return (`Scenario L2`):**
+   - If local UDP drops **both** `seq = 3` (`sector_b`) and `seq = 4` (`sector_a`, `-|-|-`), Python's next received datagram is `seq = 5` (`sector_a`, `vx = 1000`).
+   - Because `self._previous['sector_macro'] == sector_a` (`company_motion_source.py:470`) and `self._returned == sector_a` (`L488`), Python passes `seq = 5` through with **`real_velocity = {x: 1000}` intact** — demonstrating that any **one-shot flag** placed only on the first returning sample (`seq = 4`) is still lost under a 2-datagram UDP drop!
+3. **MD `superhighway_transit` vs. ordinary in-sector `pending_timeout` (`Scenario L3` vs. `Control G2`):**
+   - Even with zero UDP drops, `company_motion_source.lua:71` emits literal `'GAP'` for `superhighway_transit` — **byte-for-byte identical** to `suspend()` on an ordinary in-sector `pending_timeout` (`L60, 77-82`) — and Lua's subsequent returning `seq = 3` (`sector_a`, `-|-|-`) is likewise byte-for-byte identical in both cases.
+
+### B. Recommendation: Level-Triggered Monotone `sector_visit` Counter on Local Lua → Python `SAMPLE3`/`SAMPLE4`
+
+Instead of an edge-triggered `first_return=1` boolean flag (vulnerable to Scenario `L2` if the first return packet is dropped) or a separate `GAP|transit` datagram (vulnerable if the `GAP` packet is dropped), carry a **strictly monotonic Lua-owned integer `sector_visit` (`>= 1`)** on **every** local `SAMPLE3`/`SAMPLE4` UDP datagram:
+
+1. **Where Lua increments `e.sector_visit` (`source_motion_sampler.lua`):**
+   - Initialize `e.sector_visit = 0`; set to `1` on the first accepted `sector_macro`.
+   - Increment `e.sector_visit` **only** on proven sector exits/changes:
+     - **Observed sector change:** `sample.sector_macro ~= e.sent_sector` (or `sample.local_sector_key ~= e.sent_local_sector_key`), incrementing on `A → B` (`1 → 2`) and again on `B → A` (`2 → 3`).
+     - **Verified MD `superhighway_transit`:** increment once on entering transit (`not e.in_superhighway_transit`), clearing the flag on the next accepted sector sample.
+     - **Verified FFI nonzero sector mismatch (`authority_job_descriptor_probe.lua:235-236`):** distinguish `current ~= 0 and IsComponentClass(current, 'sector')` from `current == 0` highway checks (`L230-233`, which also match intra-sector `islocalhighway`) and increment only on the nonzero sector change.
+   - **Never increment** `e.sector_visit` on `pending_timeout`, `suspend()` / `reset_baseline()`, `IsGamePaused()`, `dt < min_dt` / `dt > max_dt`, `|v_axis| > 5000 m/s`, local UDP drops, or normal in-sector `Z1 → Z2` crossings.
+2. **Local UDP wire fit (`company_motion_source.lua:117-132` & `company_motion_source.py:19-20, 444-490`):**
+   - Append one integer field (or trailing `|@visit|<n>`) strictly on the local Lua → Python UDP datagram (`<= 18` bytes; `_MAX_ORIENTED_SAMPLER_DATAGRAM = 576` bytes has `> 160` bytes of headroom above max `SAMPLE4`, and native UDP permits `768` bytes). Zero Lua ↔ Python ACK handshake and zero mandatory external protocol change required (Python feeds a detected `visit > _last_visit` straight into Astra's existing private `A → B → A` route-reset path).
+3. **Why this handles every UDP-loss ordering cleanly:**
+   - **L1 (`sector_b` dropped):** Python held `visit = 1` (`sector_a`), receives `seq = 4` (`sector_a`, `visit = 3 > 1`) → immediately distinguishes the return from `Control G1` (`visit = 1 == 1`).
+   - **L2 (`sector_b` AND first return dropped):** Python receives `seq = 5` (`sector_a`, `vx = 1000`, `visit = 3 > 1`) → immediately detects the missed sector visit, forces `real_velocity = None`, and triggers the route reset anyway!
+   - **L3 (`superhighway_transit` GAP dropped or delivered):** Post-transit `seq = 3` carries `visit = 2 > 1`, cleanly separated from `Control G2` (`pending_timeout`, `visit = 1 == 1`).
+   - **Ordinary in-sector gaps (`G1`, `G2`, pauses, `> 5000 m/s`):** `visit` stays unchanged (`1 == 1`), so Python never triggers a false route reset.
+4. **Residual boundary (unchanged):** Only a jump-gate round-trip completed strictly while Lua's `0.10 s` poller is paused/suspended (never observing `sector_b`, `issuperhighway`, or nonzero `current ~= sector`) remains outside Lua's visibility unless an MD `<event_object_changed_sector>` counter is also wired later.
+
+### C. Offline Verification (Synthetic Only — NO Live X4 Run, ZERO Production Changes)
+
+- **New minimal LuaJIT fixture:** `tests/authority_lua_saw_b_python_missed_b.lua` (drives real unmodified `authority_job_descriptor_probe.lua`, `source_motion_sampler.lua`, and `company_motion_source.lua` for `L1` vs. `G1` and `L3` vs. `G2`).
+- **New Python loopback test:** `tests/test_authority_highway_motion_continuity.py::test_lua_saw_b_python_missed_b_indistinguishable_from_in_sector_gap` (replays Lua's actual emitted UDP payloads into real `CompanyMotionSource` over loopback UDP across `L1` vs. `G1`, double-drop `L2`, and `L3` vs. `G2`).
+- **Offline check results (Windows Python `3.12.10` + `lupa.luajit21`, zero production edits, NO live X4 run):**
+  - `tests/test_authority_highway_motion_continuity.py`: **13/13 OK** (zero skips).
+  - `tests/authority_lua_saw_b_python_missed_b.lua` via `tests/run_fixture_lua.py`: **PASS**.
+  - `git diff --name-only af236aca`: strictly test & report files only (zero production code changes).
+
+*(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*

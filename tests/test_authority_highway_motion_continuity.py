@@ -900,6 +900,65 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
             self.assertEqual((last_snap['sequence'], last_snap['sector_macro'], last_snap['x'], last_snap['real_velocity']),
                              (4, sector_a, 12100.0, {'x': 1000.0, 'y': 0.0, 'z': 0.0}))
 
+    def test_lua_saw_b_python_missed_b_indistinguishable_from_in_sector_gap(self):
+        """Isolates Lua-saw-B / Python-missed-B over local UDP vs. ordinary in-sector gaps using real Lua + Python."""
+        epoch = 'a' * 32
+        sector_a = 'cluster_06_sector002_macro'
+        luajit = shutil.which('luajit')
+        runner = [luajit] if luajit else [sys.executable, 'tests/run_fixture_lua.py']
+        proc = subprocess.run(
+            [*runner, 'tests/authority_lua_saw_b_python_missed_b.lua'],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        streams = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith('PKT|'):
+                _, tag, idx, payload = line.split('|', 3)
+                streams.setdefault(tag, {})[int(idx)] = payload
+        self.assertEqual(set(streams), {'L1', 'G1', 'L3', 'G2'})
+
+        def replay_into_python(payloads):
+            source = CompanyMotionSource()
+            self.addCleanup(source.close)
+            cfg = source.configure(epoch, 2, operational_bits='11')
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(udp.close)
+            prefix = source._prefix()
+            dest = ('127.0.0.1', cfg['port'])
+            out = []
+            for pkt in payloads:
+                udp.sendto(prefix + pkt.encode('ascii'), dest)
+                res = source.poll(lambda _: True)
+                if res is not None:
+                    res = {k: v for k, v in res.items() if k != 'generation'}
+                out.append(res)
+            return out
+
+        # (1) L1 (Lua saw sector_b on #3, UDP dropped #3) vs. G1 (ordinary in-sector gap, UDP dropped #3):
+        #     Python CompanyMotionSource receives identical outputs on #1, #2, #4 (first return), #5!
+        l1_out = replay_into_python([streams['L1'][1], streams['L1'][2], streams['L1'][4], streams['L1'][5]])
+        g1_out = replay_into_python([streams['G1'][1], streams['G1'][2], streams['G1'][4], streams['G1'][5]])
+        self.assertEqual(l1_out, g1_out)
+        self.assertEqual((l1_out[2]['sequence'], l1_out[2]['sector_macro'], l1_out[2]['real_velocity']),
+                         (4, sector_a, None))
+
+        # (2) Double UDP loss (both sector_b #3 AND first returning velocity-less #4 dropped):
+        #     Python sees seq 5 in sector_a WITH real_velocity={x:1000} intact (proves one-shot flag on #4 is insufficient)!
+        l2_out = replay_into_python([streams['L1'][1], streams['L1'][2], streams['L1'][5]])
+        self.assertEqual((l2_out[2]['sequence'], l2_out[2]['sector_macro']), (5, sector_a))
+        self.assertIsNotNone(l2_out[2]['real_velocity'])
+        self.assertAlmostEqual(l2_out[2]['real_velocity']['x'], 1000.0, places=6)
+        self.assertEqual((l2_out[2]['real_velocity']['y'], l2_out[2]['real_velocity']['z']), (0.0, 0.0))
+
+        # (3) L3 (MD superhighway_transit GAP) vs. G2 (in-sector pending_timeout GAP):
+        #     Python CompanyMotionSource sees identical None on GAP and identical post-GAP samples!
+        l3_out = replay_into_python([streams['L3'][i] for i in range(1, 6)])
+        g2_out = replay_into_python([streams['G2'][i] for i in range(1, 6)])
+        self.assertEqual(l3_out, g2_out)
+        self.assertIsNone(l3_out[2])
+        self.assertEqual((l3_out[3]['sequence'], l3_out[3]['sector_macro'], l3_out[3]['real_velocity']),
+                         (3, sector_a, None))
+
 
 if __name__ == '__main__':
     unittest.main()
