@@ -1238,6 +1238,116 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
         self.assertGreater(transit_v_after, transit_v_before)
         self.assertEqual(transit_pair_after, transit_pair_before)
 
+    def test_single_field_cur_first_variant_against_counterexamples(self):
+        """Verifies single-field cur_first (visit-start seq) preserves pair semantics/D1/D3 while eliminating C4."""
+        epoch = 'a' * 32
+        sector_a, sector_b, sector_c = (
+            'cluster_06_sector002_macro', 'cluster_06_sector001_macro', 'cluster_01_sector001_macro',
+        )
+        # (1) Confirm exact algebraic identity prev_last == cur_first - 1 on every emitted packet from Lua sampler.
+        luajit = shutil.which('luajit')
+        runner = [luajit] if luajit else [sys.executable, 'tests/run_fixture_lua.py']
+        proc = subprocess.run(
+            [*runner, 'tests/authority_sector_pair_prototype.lua'],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        sizes = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith('SIZES|'):
+                for item in line.split('|')[1:]:
+                    k, v = item.split('=')
+                    sizes[k] = int(v)
+            elif line.startswith('PKT|'):
+                _, _, _, payload = line.split('|', 3)
+                if payload != 'GAP':
+                    parts = payload.split('|')
+                    prev_last, cur_first = int(parts[-3]), int(parts[-2])
+                    self.assertEqual(prev_last, cur_first - 1)
+
+        # (2) C4 eliminated: dropping redundant prev_last saves 17 B -> bare 552 B (+24 B), even |@sector| 560 B <= 576 B.
+        self.assertEqual(sizes['s4_visit'], 552)
+        self.assertEqual(sizes['s4_pair'] - 17, 552)
+        self.assertEqual(sizes['s4_tagged'] - 17, 560)
+        self.assertLessEqual(sizes['s4_tagged'] - 17, 576)
+
+        def eval_single_field(delivered_rows, *, allow_transit_reset=False):
+            """Evaluate receiver accepting only (seq, sector, x, vx, cur_first) over real CompanyMotionSource."""
+            source = CompanyMotionSource()
+            self.addCleanup(source.close)
+            cfg = source.configure(epoch, 2, operational_bits='11')
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(udp.close)
+            prefix, dest = source._prefix(), ('127.0.0.1', cfg['port'])
+            cur_by_seq = {}
+            last_returned = None  # (sector, cur_first, seq)
+            decisions = []
+            for batch in delivered_rows:
+                for seq, sector, x, vx, cur_first in batch:
+                    cur_by_seq[seq] = cur_first
+                    vel = '-|-|-|' if vx is None else f'{vx}|0|0|'
+                    pkt = f'SAMPLE4|{epoch}|2|{seq}|{sector}|{50.0 + seq * 0.1}|{100.0 + seq * 0.1}|{x}|0|0|{vel}0|0|0|'
+                    udp.sendto(prefix + pkt.encode('ascii'), dest)
+                res = source.poll(lambda _: True)
+                if res is None:
+                    continue
+                seq, sector = res['sequence'], res['sector_macro']
+                cur_first = cur_by_seq[seq]
+                assert 1 <= cur_first <= seq
+                reset = False
+                exact_first_return = None
+                if last_returned is not None:
+                    ref_sector, ref_cur, ref_seq = last_returned
+                    if sector != ref_sector:
+                        if not (ref_seq + 1 <= cur_first <= seq):
+                            raise ValueError('impossible cross-sector cur_first')
+                        reset = True
+                        exact_first_return = (cur_first == seq)
+                    elif cur_first > ref_cur:
+                        min_cur = ref_seq + 1 if allow_transit_reset else ref_seq + 2
+                        if not (min_cur <= cur_first <= seq):
+                            raise ValueError('impossible same-sector return cur_first')
+                        reset = True
+                        exact_first_return = (cur_first == seq)
+                        res = dict(res, real_velocity=None)
+                decisions.append((seq, sector, reset, res['real_velocity'], exact_first_return))
+                last_returned = (sector, cur_first, seq)
+            return decisions
+
+        # (3) Return whose first delivered sample STILL lacks velocity:
+        #     (a) Exact first return (L1): A(1) -> B(2,3)[drop] -> A(4, vel=None, cur_first=4)
+        dec_l1_nil = eval_single_field([[(1, sector_a, 1000, None, 1)], [(4, sector_a, 12000, None, 4)]])
+        #     (b) Dropped first return + later velocity-less sample (L2+gap): A(1) -> B(2)[drop] -> A(3 nil)[drop] -> A(4 nil, cur_first=3)
+        dec_l2_nil = eval_single_field([[(1, sector_a, 1000, None, 1)], [(4, sector_a, 12050, None, 3)]])
+        #     Both reset cleanly with real_velocity=None, AND D1 diagnostic (exact_first_return True vs. False) is preserved!
+        self.assertEqual(dec_l1_nil[1], (4, sector_a, True, None, True))
+        self.assertEqual(dec_l2_nil[1], (4, sector_a, True, None, False))
+
+        # (4) D3 (2-sample corrupted A(1) -> A(2, cur_first=2)) still rejected under sampled-visit invariant (min_cur = ref_seq + 2):
+        with self.assertRaises(ValueError):
+            eval_single_field([[(1, sector_a, 1000, None, 1)], [(2, sector_a, 12000, None, 2)]])
+        #     Relaxing to allow_transit_reset (min_cur = ref_seq + 1) accepts transit-without-B A(1) -> transit -> A(2, cur_first=2),
+        #     showing the exact C1 vs. D3 tradeoff!
+        dec_transit = eval_single_field(
+            [[(1, sector_a, 1000, None, 1)], [(2, sector_a, 12000, None, 2)]],
+            allow_transit_reset=True,
+        )
+        self.assertEqual(dec_transit[1], (2, sector_a, True, None, True))
+
+        # (5) C2 adapted (post-crossing pause B(1) -> A(2, cur_first=2) -> pause -> A(3, cur_first=2)): zero false reset!
+        dec_pp = eval_single_field([
+            [(1, sector_b, 500, None, 1)],
+            [(2, sector_a, 1000, None, 2)],
+            [(3, sector_a, 1050, None, 2)],
+        ])
+        self.assertEqual((dec_pp[1][2], dec_pp[2][2]), (True, False))
+
+        # (6) D2 unchanged: 1 away visit B(2,3) vs. 2 away visits B(2)->C(3) both deliver cur_first=4 on A(4).
+        self.assertEqual(
+            eval_single_field([[(1, sector_a, 1000, None, 1)], [(4, sector_a, 12000, None, 4)]]),
+            dec_l1_nil,
+        )
+        self.assertNotEqual(sector_b, sector_c)
+
 
 if __name__ == '__main__':
     unittest.main()

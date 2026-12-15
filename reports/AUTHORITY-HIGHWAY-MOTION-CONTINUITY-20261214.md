@@ -498,3 +498,31 @@ Kept strictly separate from the post-`B`-sampled comparison above: when Lua obse
 - `git diff --name-only 97ce00b1`: strictly test & report files only (zero production code changes).
 
 *(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
+
+---
+
+## 14. Review of Single-Field `cur_first` (First Sequence of Current Sampled Visit) (`06:00 CET` Follow-Up)
+
+At `06:00 CET`, Astra asked (**offline review only — zero production edits, no live X4 run**):
+> *"Our trial repeats just the first sequence number of the current sampled visit. Please review that single-field variant offline against your counterexamples, including a return whose first delivered sample still lacks velocity. Report only if it changes playback or diagnostic conclusions."*
+
+### Verdict: **Strictly dominates the two-field pair (zero loss on playback, `D1`, or `D3`, while eliminating `C4`) — worth reporting 3 concrete updates:**
+
+1. **Exact algebraic redundancy of `prev_sector_last_seq` (`source_motion_sampler.lua:275, 292`):**
+   - `e.sequence` increments by `+1` **only** when a valid sample is emitted (never on `GAP`, `transit`, `boundary_recheck`, `pending_timeout`, or `suspend()`). Therefore **`prev_sector_last_seq ≡ cur_first - 1`** identically on every sample (verified across every emitted packet in `authority_sector_pair_prototype.lua`, including initial `0 == 1 - 1`). Dropping `prev_last` loses **zero** information.
+2. **Counterexample-by-counterexample review (including velocity-less first delivered return):**
+   - **Playback & velocity-less first delivered return (`L1` & `L2`+gap):** **Unchanged.** Both `A(1) → B(2,3)[drop] → A(4, vel=None, cur_first=4)` (`L1`) and `A(1) → B(2)[drop] → A(3, vel=None)[drop] → A(4, vel=None, cur_first=3)` (`L2` where the first delivered returning sample *still* lacks velocity) trigger a single route reset, keep `real_velocity = None`, and **preserve `D1`'s diagnostic separation** (`cur_first == seq` proves exact first return vs. `cur_first < seq` proves first return was dropped).
+   - **`D3` (2-sample corrupted `A(1) → A(2)`):** **Preserved without `prev_last`!** Because `prev_last ≡ cur_first - 1`, the pair's `last_seq < prev_last < cur_first <= seq` reduces losslessly to **`last_seq + 2 <= cur_first <= seq`** on same-sector return (and `last_seq + 1 <= cur_first <= seq` on cross-sector change), still rejecting corrupted `A(2)` directly.
+   - **`C4` (worst-case `576 B` overflow) — ELIMINATED (changed conclusion!):** Saving `17 B` drops worst-case `SAMPLE4` from `569 B` (`+7 B` margin) to **`552 B`** (`+24 B` margin under `_MAX_ORIENTED_SAMPLER_DATAGRAM = 576 B`, identical to `sector_visit`; even a tagged `|@sector|<cur_first>` suffix is **`560 B <= 576 B`**).
+   - **`D2` (1 vs. 2 away visits):** **Unchanged** from the pair (`cur_first = 4` for both `B(2,3)` and `B(2) → C(3)`).
+   - **`C2` (adapted) & `C3`:** Still must compare `cur_first > last_returned_cur_first` (never `cur_first > 1`, which false-fires after a post-crossing pause `B(1) → A(2) → pause → A(3)` where `cur_first == 2`), and still compare against the last *returned/forwarded* `cur_first` across drain/client coalescing.
+3. **Updated `C1` vs. `D3` tradeoff on transit without confirmed `B` (changed design option!):**
+   - Under strictly sampled-visit updates, `T1`/`T2` (transit with no confirmed `B` sample) remain undetected (`cur_first` stays `1`, `C1` unchanged) while keeping the strict `D3` bound `last_seq + 2 <= cur_first <= seq`.
+   - Unlike the two-field pair (where advancing without a `B` sample forced fabricating a non-`B` `prev_last`), single-field `cur_first` *could* also reset `cur_first = seq` on the first sample after verified MD `superhighway_transit` / FFI nonzero-sector recheck to close `C1` — at the exact cost of relaxing `D3`'s same-sector lower bound from `last_seq + 2` to `last_seq + 1`.
+
+### Offline Verification (Synthetic Only — NO Live X4 Run, ZERO Production Changes)
+
+- `tests/test_authority_highway_motion_continuity.py`: **16/16 OK** (zero skips, Windows Python `3.12.10` + `lupa.luajit21`), including `test_single_field_cur_first_variant_against_counterexamples`.
+- `git diff --name-only da08ecfa`: strictly test & report files only (zero production code changes).
+
+*(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
