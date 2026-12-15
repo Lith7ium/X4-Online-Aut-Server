@@ -619,6 +619,199 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
                     self.assertEqual(stats['last_confirmed']['position']['x'], return_x)
                     self.assertEqual(stats['last_confirmed']['serial'], 1)
 
+    def test_lua_return_before_end_ordering_and_signal_contrast(self):
+        luajit = shutil.which('luajit')
+        runner = [luajit] if luajit else [sys.executable, 'tests/run_fixture_lua.py']
+        subprocess.run([*runner, 'tests/authority_return_before_end_ordering.lua'], cwd=ROOT, check=True)
+
+    def test_return_before_end_server_tcp_ordering_coalescing_and_sector_revision_signal(self):
+        """Compares existing wire/server signals across normal in-sector crossing vs. sector return before END."""
+        epoch, session_epoch, local_gen = 'a' * 32, 'b' * 32, 'c' * 32
+        sector_a, sector_b = 'cluster_06_sector002_macro', 'cluster_06_sector001_macro'
+
+        def make_sample(seq, sector, x, vx, cap_t, gen=local_gen):
+            return {
+                'version': 4, 'epoch': epoch, 'generation': gen, 'index': 2,
+                'sequence': seq, 'sector_macro': sector,
+                'source_time': 50.0 + seq * 0.1, 'capture_time': cap_t,
+                'x': float(x), 'y': 0.0, 'z': 0.0,
+                'real_velocity': None if vx is None else {'x': float(vx), 'y': 0.0, 'z': 0.0},
+                'orientation': {'yaw': 0.0, 'pitch': 0.0, 'roll': 0.0},
+            }
+
+        # (1) Normal in-sector Z1 -> Z2 crossing vs. sector_a -> sector_b -> sector_a return:
+        #     grant.sector_revision distinguishes them cleanly (0 vs. 2), is NOT on the wire,
+        #     TCP drains motion_end before motion_snapshot, END lacks sequence/sector_revision,
+        #     and viewer.latest coalescing can erase the returning real_velocity=None baseline.
+        clock = [100.0]
+        with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('authority.company_motion_client.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('authority.company_motion_observer.time.monotonic', side_effect=lambda: clock[0]):
+            service = CompanyMotionService()
+            self.addCleanup(service.close)
+            g_obs = service.admit(1, '1' * 32, 1, sector_a, session_epoch, epoch)
+            g_pub = service.admit(2, '2' * 32, 2, sector_a, session_epoch, epoch)
+            service.set_running(True)
+
+            obs_sock = socket.create_connection(('127.0.0.1', service.port), timeout=1)
+            pub_sock = socket.create_connection(('127.0.0.1', service.port), timeout=1)
+            for s in (obs_sock, pub_sock):
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.addCleanup(s.close)
+            obs_stream, pub_stream = obs_sock.makefile('rb'), pub_sock.makefile('rb')
+            self.addCleanup(obs_stream.close)
+            self.addCleanup(pub_stream.close)
+
+            def send_msg(sock, msg):
+                sock.sendall(json.dumps(msg).encode() + b'\n')
+                service.poll()
+                service.poll()
+
+            send_msg(pub_sock, {'kind': 'bind_motion', 'ticket': g_pub['ticket']})
+            self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_bound')
+            send_msg(obs_sock, {'kind': 'bind_motion', 'ticket': g_obs['ticket'],
+                                'loss_notifications': True, 'cockpit_playback_limit': 3})
+            self.assertEqual(json.loads(obs_stream.readline())['kind'], 'motion_bound')
+            send_msg(obs_sock, {'kind': 'motion_view', 'window': 1, 'view_id': 1,
+                                'sector_macro': sector_a, 'indices': [2]})
+
+            # Normal in-sector Z1 -> Z2 crossing (seq 1 baseline, seq 2 in Z1, seq 3 in Z2):
+            send_msg(pub_sock, {'kind': 'motion_sample', 'window': 1,
+                                'sample': make_sample(1, sector_a, 4980, None, 100.1, g_pub['generation'])})
+            self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_sampled')
+            snap1 = json.loads(obs_stream.readline())
+            send_msg(obs_sock, {'kind': 'motion_received', 'window': 1, 'view_id': 1,
+                                'index': 2, 'generation': g_pub['generation'], 'sequence': 1})
+            send_msg(pub_sock, {'kind': 'motion_sample', 'window': 1,
+                                'sample': make_sample(2, sector_a, 4996, 80, 100.3, g_pub['generation'])})
+            self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_sampled')
+            snap2 = json.loads(obs_stream.readline())
+            send_msg(obs_sock, {'kind': 'motion_received', 'window': 1, 'view_id': 1,
+                                'index': 2, 'generation': g_pub['generation'], 'sequence': 2})
+            send_msg(pub_sock, {'kind': 'motion_sample', 'window': 1,
+                                'sample': make_sample(3, sector_a, 5012, 80, 100.5, g_pub['generation'])})
+            self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_sampled')
+            snap3 = json.loads(obs_stream.readline())
+            # Normal crossing: sector_revision stays 0, real_velocity stays non-None, zero motion_end.
+            self.assertEqual((snap2['kind'], snap3['kind']), ('motion_snapshot', 'motion_snapshot'))
+            self.assertEqual(snap3['sample']['real_velocity'], {'x': 80.0, 'y': 0.0, 'z': 0.0})
+            self.assertNotIn('sector_revision', snap3)
+            self.assertNotIn('sector_revision', snap3['sample'])
+            batch_in_sector = service.take_application_batch()
+            self.assertEqual((len(batch_in_sector), batch_in_sector[0].sector_revision), (1, 0))
+
+            # Leave seq 3 awaiting_ack open while Pilot 2 departs (sector_b, seq 4) and returns to
+            # sector_a Zone Z2 (seq 5 velocity-less baseline, then seq 6 WITH velocity):
+            clock[0] = 101.0
+            send_msg(pub_sock, {'kind': 'motion_sample', 'window': 1,
+                                'sample': make_sample(4, sector_b, 500, None, 101.0, g_pub['generation'])})
+            self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_sampled')
+            clock[0] = 101.2
+            send_msg(pub_sock, {'kind': 'motion_sample', 'window': 1,
+                                'sample': make_sample(5, sector_a, 12000, None, 101.2, g_pub['generation'])})
+            self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_sampled')
+            clock[0] = 101.3
+            send_msg(pub_sock, {'kind': 'motion_sample', 'window': 1,
+                                'sample': make_sample(6, sector_a, 12100, 1000, 101.3, g_pub['generation'])})
+            self.assertEqual(json.loads(pub_stream.readline())['kind'], 'motion_sampled')
+
+            # Server grant.sector_revision advanced 0 -> 1 (sector_b) -> 2 (sector_a)!
+            batch_return = service.take_application_batch()
+            self.assertEqual((len(batch_return), batch_return[0].sector_revision), (1, 2))
+
+            # TCP drains motion_end (notices) first, without any sequence or sector_revision field.
+            end_frame = json.loads(obs_stream.readline())
+            self.assertEqual(end_frame, {
+                'kind': 'motion_end', 'window': 1, 'view_id': 1,
+                'index': 2, 'generation': g_pub['generation'],
+            })
+            self.assertNotIn('sequence', end_frame)
+            self.assertNotIn('sector_revision', end_frame)
+
+            # Once observer ACKs seq 3, viewer.latest[2] delivers ONLY coalesced seq 6 (real_velocity != None):
+            # the returning velocity-less baseline seq 5 was overwritten before reaching the observer!
+            send_msg(obs_sock, {'kind': 'motion_received', 'window': 1, 'view_id': 1,
+                                'index': 2, 'generation': g_pub['generation'], 'sequence': 3})
+            snap_return = json.loads(obs_stream.readline())
+            self.assertEqual(snap_return['kind'], 'motion_snapshot')
+            self.assertEqual(snap_return['sample']['sequence'], 6)
+            self.assertEqual(snap_return['sample']['x'], 12100.0)
+            self.assertEqual(snap_return['sample']['real_velocity'], {'x': 1000.0, 'y': 0.0, 'z': 0.0})
+
+            # CompanyMotionObserver emits END and REMOTE4 on the same serial/generation with no sequence on END.
+            udp_frames = []
+            observer = CompanyMotionObserver((epoch, 1), lambda msg: udp_frames.append(msg) or True,
+                                             cockpit_playback_slots=1)
+            observer.bind_views(lambda _: None)
+            observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+            observer.snapshot(snap1['sample'])
+            udp_frames.clear()
+            observer.end(2, g_pub['generation'])
+            observer.snapshot(snap_return['sample'])
+            self.assertEqual(len(udp_frames), 2)
+            self.assertEqual(udp_frames[0], f'END|cockpit|1|{epoch}|2|{g_pub["generation"]}|{sector_a}')
+            self.assertTrue(udp_frames[1].startswith(f'REMOTE4|cockpit|1|{epoch}|2|{g_pub["generation"]}|6|{sector_a}|'))
+
+        # (2) Transit-and-return without an intermediate sector_b sample (<3 s vs. >3 s):
+        #     <3 s emits zero motion_end / zero motion_hidden and leaves sector_revision == 0;
+        #     >3 s emits motion_hidden (transport_lost), which does NOT send cockpit END.
+        for gap_label, pause_s in (('under_3s_no_end', 1.0), ('over_3s_hidden_no_cockpit_end', MAX_SAMPLE_AGE + 0.5)):
+            with self.subTest(transit_case=gap_label):
+                clock = [200.0]
+                with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch('authority.company_motion_client.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch('authority.company_motion_observer.time.monotonic', side_effect=lambda: clock[0]):
+                    service = CompanyMotionService()
+                    self.addCleanup(service.close)
+                    source = CompanyMotionSource(cockpit_radar_playback=True)
+                    self.addCleanup(source.close)
+                    source.configure(epoch, 1, operational_bits='11')
+                    g_obs = service.admit(1, '1' * 32, 1, sector_a, session_epoch, epoch)
+                    g_pub = service.admit(2, '2' * 32, 2, sector_a, session_epoch, epoch)
+                    service.set_running(True)
+
+                    sink = ReconnectingCompanyMotionClient.observing(service.port, g_obs, source, lambda _: True)
+                    self.addCleanup(sink.close)
+                    observer = source._observer
+                    delivered = []
+                    observer._send = lambda msg: delivered.append(msg) or True
+
+                    pub_queue = deque()
+                    pub_src = SimpleNamespace(registry=(epoch, 2), local_generation=local_gen,
+                                              poll=lambda _: pub_queue.popleft() if pub_queue else None)
+                    pub = CompanyMotionClient(service.port, g_pub, pub_src, lambda _: True)
+                    self.addCleanup(pub.close)
+
+                    _pump(service, sink, pub, until=lambda: sink._client is not None and sink._client._running and pub._running)
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                    _pump(service, sink, pub, until=lambda: sink._client._sent_view == {sector_a: frozenset({2})})
+
+                    clock[0] = 200.2
+                    pub_queue.append(make_sample(1, sector_a, 1000.0, None, clock[0]))
+                    _pump(service, sink, pub, until=lambda: any(m.startswith('REMOTE4|cockpit|1|') for m in delivered))
+                    delivered.clear()
+
+                    # Pilot transits out and back without publishing a sector_b sample; old Z1 hull heartbeats VIEW.
+                    clock[0] += pause_s / 2.0
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                    clock[0] += pause_s / 2.0
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector_a, '2', '0xc8', 'PLB-002'])
+                    _pump(service, sink, pub, until=(lambda: 2 in sink._client._hidden) if pause_s > MAX_SAMPLE_AGE else None)
+
+                    self.assertFalse(any(m.startswith('END|cockpit|') for m in delivered),
+                                     f'{gap_label}: no cockpit END is emitted before return')
+
+                    # Returning Z2 velocity-less baseline arrives in sector_a with zero prior END!
+                    clock[0] += 0.1
+                    pub_queue.append(make_sample(2, sector_a, 12000.0, None, clock[0]))
+                    _pump(service, sink, pub, until=lambda: any(m.startswith('REMOTE4|cockpit|1|') for m in delivered))
+                    self.assertFalse(any(m.startswith('END|cockpit|') for m in delivered))
+                    batch = service.take_application_batch()
+                    self.assertEqual((len(batch), batch[0].sector_revision), (1, 0))
+                    z2_remote = next(m.split('|') for m in delivered if m.startswith('REMOTE4|cockpit|1|'))
+                    self.assertEqual((z2_remote[6], z2_remote[8], z2_remote[11], z2_remote[12], z2_remote[13]),
+                                     ('2', '12000', '-', '-', '-'))
+
 
 if __name__ == '__main__':
     unittest.main()

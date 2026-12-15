@@ -270,3 +270,57 @@ At `20:00 CET`, Astra asked (offline only; **no live runs, no production code ch
   - `git diff --name-only dd04fcfc`: strictly test & report files only (zero production code changes).
 
 *(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
+
+---
+
+## 9. Offline Ordering Test: Return Before `END` with Still-Visible Old Contact vs. Normal In-Sector Zone Crossing (`00:00 / 01:00 CET` Follow-Up)
+
+At `00:00 CET` (reaffirmed at `01:00 CET`), Astra requested (**fixtures/report only — zero production code changes, no live X4 run**):
+> *"Please focus next on a minimal offline ordering test for return before END with a still-visible old contact. Identify which existing signal distinguishes that from a normal in-sector zone crossing. Fixtures/report only."*
+
+### A. How "Return Before `END`" Occurs on the Current Stack
+
+1. **Local UDP reordering / drop (`CompanyMotionObserver` → `company_observer_stream.lua`):** Over TCP, `CompanyMotionService._write()` (`src/authority/company_motion_service.py:735-754`) always drains `peer.notices` (`motion_end`) ahead of `peer.latest` (`motion_snapshot`). However, `CompanyMotionObserver` (`src/authority/company_motion_observer.py:132, 258, 287-291`) forwards `END` and `REMOTE4` over connectionless local UDP (`END|cockpit|<serial>|<epoch>|<index>|<gen>|<sector>` and `REMOTE4|cockpit|<serial>|...`). Because `END` carries **no `sequence` or `sector_revision`** and uses the exact same `(serial, epoch, index, generation, sector_macro)` while the old `Z1` contact keeps `serial` alive, a reordered `REMOTE4(Z2)` arriving ahead of `END(GEN1)` hits the still-active `Z1` controller first, and the delayed `END(GEN1)` then tears down and revokes the fresh `Z2` visit.
+2. **Transit-and-return without an intermediate `sector_b` sample (no `END` emitted at all):** If the pilot leaves `sector_a` and returns without any `sector_b` sample reaching `CompanyMotionService._sample()`, `L673-674` never triggers `_retire_sample(..., transport_lost=False)`:
+   - For `< 3.0 s` transit: **zero `motion_end` and zero `motion_hidden`** are emitted (and `grant.sector_revision` stays `0`).
+   - For `> 3.0 s` transit: `CompanyMotionService.poll()` (`L780-783`) emits `motion_hidden` (`transport_lost=True`), NOT `motion_end`, and `CompanyMotionObserver.transport_lost()` (`L277-285`) does **not** emit UDP `END` for cockpit slots (only for `map`).
+
+### B. Observed Failure Modes When Return Arrives Before `END` (Unmodified Production Code)
+
+1. **`continuous_playback = true` — Silent Cross-Sector Teleport/Blend (Even `80 km` Out of Radar!) Followed by Late-`END` Kill (`Case O1`):**
+   - Returning velocity-less baseline (`real_velocity == nil`, `-|-|-`) hits active `controller:push()` → **`company_hull_playback.lua:363-365`** swallows it silently (`velocity, sample_count, previous_update = nil, 0, nil; return last_arrival ~= nil, 'waiting_for_velocity'`), never retiring the old `Z1` track, never checking position/zone, and `company_cockpit_playback.lua:566` returns before updating `last_by_index_gen`.
+   - Next returning `Z2` velocity sample hits **`company_hull_playback.lua:94, 234`**, where `continuous_playback = true` widens both `maximum_step` and `teleport_distance` to **`SECTOR_DIAGONAL` (`~3.46e7 m`)**, so `motion_buffer.lua:215-216` returns **`append`** (no `source_discontinuity`).
+   - On `tick()`, **`company_hull_playback_x4.lua:126-137`** skips the native step-distance check when `continuous` is true (`L127`), `recheck` (`company_hull_playback.lua:272`) checks only `expiry() == false`, and `crossing = destination_zone(Z2) ~= confirmed_zone(Z1)` (`L132-133`) **succeeds** because the stale `Z1` session already has `has_verified_motion == true`!
+   - Result: unmodified continuous playback **actively moves/blends the old `Z1` hull kilometers into `ZONE_2` with ZERO faults** — even for an **`80 km` out-of-radar** `Z2` return (jumping `> 20 km` into `ZONE_2`).
+   - When the delayed pre-return `END(GEN1)` then arrives on the same `serial`, `end_track()` mistakes it for ending the new `Z2` visit, tears down the active `Z2` track, and revokes `GEN1` (`generation_rejections` on subsequent `Z2` samples).
+2. **`continuous_playback = false` (Discrete) — Three Distinct Failure Outcomes (`Cases O2a–O2c`):**
+   - **Moving `Z1` ship (`O2a`, `12 km` `Z2` return):** Velocity-less baseline is swallowed (`waiting_for_velocity`); next `Z2` velocity sample trips `motion_buffer` `teleport` (`MAX_STEP = 50 m`) → `source_discontinuity` while `stream:tick()` drains UDP before `playback_trial:tick()` clears `outcome_uncertain` → **`closed = true` (`closed_uncertain`)**, permanently killing the cockpit slot *before* `END` even arrives.
+   - **Stationary `Z1` ship (`O2b`, `12 km` `Z2` return):** Velocity-less baseline is swallowed; first `Z2` velocity sample retires cleanly (`source_discontinuity`, `reacquire_by_index[2] = true`); next `Z2` sample before `END` burns `reacquire_by_index[2]` and faults `alignment_failed` (`Z2 ~= Z1`); late `END` then revokes `GEN1`.
+   - **Near-seam `<= 50 m` return across `Z1|Z2` (`O2c`):** Velocity-less baseline is swallowed; `30 m` `Z2` velocity step passes discrete `teleport` (`30 <= 50 m`) and crosses silently into `ZONE_2` using stale `Z1` `has_verified_motion == true`, until late `END` arrives and kills/revokes it.
+3. **Control (`C1` — Normal In-Sector `Z1 → Z2` Crossing):** In both discrete and continuous modes, normal continuous flight across `ZONE_BOUNDARY_X = 5000` carries non-`nil` `real_velocity` on every post-baseline sample, receives zero `END`, keeps `grant.sector_revision == 0`, and crosses `ZONE_1 → ZONE_2` with zero faults.
+
+### C. Existing Signals Compared: What Distinguishes Return-Before-`END` from a Normal In-Sector Zone Crossing?
+
+**Finding:** **No single wire signal currently forwarded to Lua unconditionally and uniquely distinguishes every return-before-`END` case from a normal in-sector zone crossing.** The existing signals split cleanly as follows:
+
+| Existing Signal | Normal In-Sector `Z1 → Z2` Crossing | Return Before `END` (Old `Z1` Contact Visible) | Distinguishing Power & Current Gaps |
+| --- | --- | --- | --- |
+| **`sample.real_velocity == nil` (`-|-|-` in `REMOTE4`)** (`source_motion_sampler.lua:195,249,274`, `company_motion_source.py:437,471,489`, `company_motion_client.py:364`) | **Never `nil`** on normal continuous crossing (`min_dt <= dt <= max_dt`, `\|v_axis\| <= 5000`). | **Always `nil`** on the first returning sample from source/client. | **Best existing wire signal reaching Lua, but NOT lossless or exclusive:** (1) `company_hull_playback.lua:363-365` currently swallows it as `waiting_for_velocity` without retiring the active track; (2) **coalesceable** — `CompanyMotionService._fan_out` (`L659`) overwrites `viewer.latest[2]` if a velocity-bearing `seq+1` arrives before `seq` is sent/ACKed (proven in Python loopback test), leaving zero `-|-|-` sample on the wire; (3) also emitted in-sector after `GAP`/pause, `dt` bounds, or `\|v_axis\| > 5000 m/s`. |
+| **Server `grant.sector_revision`** (`company_motion_service.py:64,675,685`) | **Constant (`0`)** across all in-sector zone crossings. | **Increments strictly** on every observed sector change (`0 → 1` on `sector_b`, `1 → 2` on return to `sector_a`). | **Cleanest existing authoritative signal, but NOT on the wire yet:** recorded on `AcceptedCompanyMotion.sector_revision` only — absent from `motion_snapshot`, `motion_end`, `REMOTE4`, and `END`. Does not increment if no `sector_b` sample ever reached the server. |
+| **Kinematic jump / `motion_buffer` `teleport`** (`motion_buffer.lua:212-217` → `source_discontinuity`) | Continuous (`dist <= MAX_STEP + \|v\| * dt`). | Large km jump (`Z1 → Z2`) in typical returns. | **Discrete mode only (for `> 50 m` jumps):** completely **blind in `continuous_playback = true`** (`teleport_distance = SECTOR_DIAGONAL`, native step limit skipped), and blind to `<= 50 m` near-seam returns in discrete mode. |
+| **Server `motion_hidden`** (`company_motion_service.py:354,783`) | Never sent during continuous crossing. | Sent on `> 3.0 s` transit silence. | **Not forwarded to Lua cockpit slots** (`CompanyMotionObserver.transport_lost()` at `L277-285` only ends `map`), and absent on `< 3.0 s` round-trips. |
+| **Sequence gap / `capture_time` gap** | Can occur under normal in-sector `viewer.latest` coalescing. | Often skips intermediate `sector_b` sequence numbers. | **Heuristic only** — cannot reliably distinguish sector departure from ordinary in-sector packet coalescing. |
+| **Local `END` frame** (`company_observer_stream.lua:193-201`) | Never sent. | Sent on `sector_b` departure (when a `sector_b` sample reached server). | **Ambiguous when reordered behind `REMOTE4`:** carries no `sequence` or `sector_revision` (same `serial` + `GEN1`), so late arrival after `Z2` return kills the fresh visit instead of retiring only the old `Z1` visit. |
+
+### D. Minimal Offline Fixtures & Verification (Synthetic Only — NO Live X4 Run, ZERO Production Changes)
+
+- **New minimal LuaJIT fixture:** `tests/authority_return_before_end_ordering.lua` (Control `C1` normal in-sector `Z1 → Z2` crossing in discrete & continuous modes; `Case O1` continuous return before `END` at `12 km`, `80 km` out-of-radar, and coalesced without `real_velocity == nil`, followed by late `END`; `Cases O2a–O2c` discrete moving `closed_uncertain`, stationary `source_discontinuity → alignment_failed → late END`, and near-seam `<= 50 m` crossing + late `END`).
+- **New Python tests in `tests/test_authority_highway_motion_continuity.py`:**
+  - `test_lua_return_before_end_ordering_and_signal_contrast`
+  - `test_return_before_end_server_tcp_ordering_coalescing_and_sector_revision_signal` (real `CompanyMotionService`, `CompanyMotionClient`, `CompanyMotionObserver`, `ReconnectingCompanyMotionClient` proving `sector_revision` `0` vs. `2`, TCP `motion_end`-before-`motion_snapshot`, `viewer.latest` coalescing erasing `real_velocity=None`, missing `sequence`/`sector_revision` on `END`, and `< 3 s` / `> 3 s` no-`sector_b` transit-return without cockpit `END`).
+- **Offline check results (Windows Python `3.12.10` + `lupa.luajit21`, zero production edits, NO live X4 run):**
+  - `tests/test_authority_highway_motion_continuity.py`: **11/11 OK** (zero skips).
+  - `tests/authority_return_before_end_ordering.lua` & `tests/authority_sector_reentry_radar_placement.lua` via `tests/run_fixture_lua.py`: **PASS**.
+  - `git diff --name-only ad040897`: strictly test & report files only (zero production code changes).
+
+*(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
