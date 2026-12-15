@@ -181,3 +181,60 @@ in a new Python process.
 Tests: 4 new, all pass three runs in a row on Windows. With the earlier review tests and the existing peer, purchase,
 Fleet and motion source tests: 56 run, 55 pass, 1 skipped (the skip is in the existing suite). No production code
 changed, no game launched.
+
+## Follow-up, 05:00: gates on the first real Undock click while the client holds departure
+
+Astra asked for an offline check of the public Windows launcher and the stock Docked menu path for any gate that could
+suppress the first real Undock click while the client holds departure, with one negative or stale receipt case.
+
+**Launcher wiring is complete.** `authority_windows_fixture_client.py --company-undock-test` (which needs
+`--company-purchases`) reaches `windows_fixture_session.py`. That sets the `undock` capability and
+`CompanyPurchaseSource(undock=True)`, and the Windows overlay then stages `company_undock_hold.lua` and
+`company_client_undock.xml`. The installed X4 9.00 Docked menu on this Windows machine has the same MD5 as the
+25 Nov probe (`cedebd13…`).
+
+**How a click reaches the hold.** When the stock menu draws the Undock row, it stores whatever function
+`menu.buttonUndock` is at that moment as the row's click handler. That handler checks the stock permission
+(`UndockPlayerShip(true) == "granted"`) and does nothing when it fails. The hook replaces `menu.buttonUndock` only on the
+first undock tick after admission. Nothing in the public code redraws the Docked menu afterwards.
+
+New test `tests/test_authority_windows_undock_first_click.py` runs the installed row, stock handler and permission
+predicate (read into memory after the MD5 check, never copied) with the real `company_undock_hold.lua` (`install_x4`,
+`new_ipc`). The native calls, MD answers and receipts are fakes.
+
+| Case | Result |
+|---|---|
+| Row drawn before the hook installs, hold set, three clicks | **All three dropped.** The old row runs stock, which the lock refuses: no request, no undock, the menu stays open, no message. |
+| Same world after the menu redraws | The grey button's new row reaches the hold and the first click sends the UNDOCK request. |
+| Matching confirmed receipt | Lock released, stock replayed once, the menu closes, undock dispatched once. |
+| Stale receipts (an earlier admission's request; the right request for another bay) | Ignored; the hold stays, retries continue. |
+| Refused receipt, then a click and a late `confirmed` | Departure stays held for this admission: no new request, no release, the late `confirmed` is ignored. |
+| MD refuses the hold `set` | The controller fails without a lock. A row drawn afterwards looks active (white) but the click does nothing and the controller never re-arms. |
+
+Each test fails when its guard is changed (a late-bound row, a receipt check that ignores the request ID, and a failed
+controller that falls back to stock).
+
+Findings:
+
+1. **Main gate: a Docked menu drawn before admission.** If the Docked menu is already on screen when the hook installs,
+   every Undock click goes to stock and is refused by the hold until something redraws the menu. Both successful Linux
+   trials traded first, and leaving the trade menu redraws the Docked menu. Other stock redraws: opening the menu,
+   player-activity or cover-ability changes, a docked-state change at a secondary control post, and one redraw a
+   second after opening while `getElapsedTime()` is under 30 s. Whether the menu is already drawn on the Windows rejoin
+   path is native timing I cannot see offline. The native check is a rejoin with Undock as the very first action, without
+   a trade. A possible fix (not made): once the hook is installed and the menu is shown, set
+   `menu.refresh = getElapsedTime() - 1` so stock redraws the row on its next update.
+2. **One hold per MD lifetime.** `company_client_undock.xml` accepts `set` only when `State.$nonce` does not exist yet,
+   and `release` does not clear it. If a second admission runs with the same MD state (a same-process rejoin without a
+   reload, or a save written after a hold), its `set` is refused. That gives the last table row: a white Undock button
+   that does nothing. This comes from reading the source; the MD engine cannot run offline.
+3. **The keyboard Undock shortcut does not pass through the hook.** In the installed UI only `menu_docked.lua` and
+   `menu_userquestion.lua` call `UndockPlayerShip` (DLC extension folders were not searched). The shortcut is native, so
+   under the hold it is refused without sending a request. This is not verified in-game.
+
+Not covered: native timing of the menu draw against admission, the MD engine itself, the hotkey, and DLC menus.
+
+Tests: 4 new, three runs in a row all pass; without `X4_GAME_DIR` they skip. With the earlier review tests and the
+existing source, undock-trial and native-undock tests: 73 run, 70 pass, 2 skipped. The one error is in the existing
+`test_authority_native_undock`: its Linux provider tool calls `os.geteuid`, which Windows does not have. It fails the
+same way without my change. No production code changed, no game launched.
