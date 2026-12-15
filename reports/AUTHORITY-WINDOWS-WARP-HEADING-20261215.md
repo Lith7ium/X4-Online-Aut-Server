@@ -1,8 +1,9 @@
-# Windows run 9: a stock sector warp resets the heading of a turned ship
+# Windows runs 9 and 10: a stock sector warp resets a turned ship's heading unless it gets a rotation
 
 15 December 2026. One native X4 launch, native Windows Steam build `27093066` (X4 9.00), disposable profile 45854,
 fixture at `f1a4b814` with `--warp-crossing --warp-ship-yaw 55`. One pilotless ship, level, no playback or receiver.
-Asked for by Astra on 15 December, 00:00.
+Asked for by Astra on 15 December, 00:00. Run 10 (01:05, profile 45855, `b6204c5d`) repeated it with
+`--warp-keep-heading`, as Astra asked at 01:00.
 
 **X4 turned the ship from 55° to 0° in the warp. Its direction of travel, speed and zone were right.**
 The crossing warp gives X4 a position and no `<rotation>`, exactly like `ApplyPose` in `company_ship_pose.xml`.
@@ -27,6 +28,27 @@ Runs 1 to 8 used a ship already at 0°, so they could not show this.
 - The ship then flies sideways: nose at 0°, moving at 55°. The raw `$ship.velocity` changes from `0,0,317` to
   `268,0,188`, so only the converted value is the same before and after. That conversion worked here.
 
+## Run 10: the same warp with the ship's own rotation
+
+The Warp cue reads the ship's sector rotation and passes it as `<rotation value="$rotBefore"/>`. Everything else is
+as in run 9.
+
+| | Run 9, no rotation | Run 10, own rotation |
+|---|---|---|
+| Heading, staged and just before the warp | 55.0° | 55.0° |
+| Heading, first MD read after it | **0.0°** | **55.0°** |
+| Heading, hold and after STOP | 0.0° | 55.0° |
+| Direction of travel after the warp | 55.0° (two positions: 54.95°) | 55.0° (two positions: 54.97°) |
+| Raw `$ship.velocity` after the warp | `268,0,188` | `0,0,328`, along the nose again |
+| Speed before / after the warp | 316.7 / 327.7 m/s | 316.8 / 327.7 m/s |
+| Zone before / after | A / B | A / B (`0x5b05d` / `0x594f5`) |
+| Warp distance | 4.37 m | 4.72 m |
+| Refusals | none | none |
+| STOP | accepted, 0.4 mm, zone kept | accepted, 0.3 mm, zone kept |
+
+Run 10 passed on the first attempt. MD and FFI agree within 0.3 mm, there were no project errors, protected files were
+unchanged, X4 closed and the temporary game view was removed.
+
 ## What this means for production
 
 - `ApplyPose` is the only stock `<warp>` in `src`. It runs for `apply` and `transfer`.
@@ -35,19 +57,21 @@ Runs 1 to 8 used a ship already at 0°, so they could not show this.
 - Cockpit playback is not affected: it writes positions with their heading, and the 4 December replays kept 55.0°
   across the boundary.
 
-## Proposed fix, not tested in X4
+## Fix shown in the fixture, not in production
 
 Read the ship's rotation right before the warp and pass it: `<rotation value="$rotation"/>` inside `<warp>`. X4's own gate
-script (`aiscripts/move.gate.xml`) passes a rotation to its warp in this form. It needs no protocol change.
-
-The fixture now has `--warp-keep-heading`, which does exactly that in the crossing warp. Production code is unchanged.
+script (`aiscripts/move.gate.xml`) passes a rotation to its warp in this form. It needs no protocol change. Run 10
+shows that it keeps the heading in the fixture's crossing warp. `ApplyPose` itself is unchanged and not tested; Astra
+takes that change.
 Offline tests: 21 fixture tests pass and 1 is skipped; of 182 `test_authority_windows*` tests 180 pass and 2 are skipped.
 
 ## Limits
 
-One run, yaw only, one ship type, one sector. Pitch and roll are probably reset too, but that was not measured.
+One run each, yaw only, one ship type, one sector, a ship without a pilot. Pitch and roll are probably reset too, but that was not measured.
 
 ## Evidence
 
-`.local/cobalt-warp-crossing-9` (not in Git): `result.json` sha256 `8c923fbf3240...`, `neon-cockpit-vel.log` sha256
-`88798feea27e...`. Protected files unchanged, X4 closed, the temporary game view removed.
+Not in Git. Both runs: protected files unchanged, X4 closed, the temporary game view removed.
+
+- Run 9, `.local/cobalt-warp-crossing-9`: `result.json` sha256 `8c923fbf3240...`, `neon-cockpit-vel.log` `88798feea27e...`.
+- Run 10, `.local/cobalt-warp-crossing-10`: `result.json` sha256 `d905bc476c80...`, `neon-cockpit-vel.log` `e7027ffc6c7b...`.
