@@ -812,6 +812,94 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
                     self.assertEqual((z2_remote[6], z2_remote[8], z2_remote[11], z2_remote[12], z2_remote[13]),
                                      ('2', '12000', '-', '-', '-'))
 
+    def test_pilot_side_no_sector_b_observations_and_coalescing_erasure(self):
+        """Proves pilot-side Python coalescing and GAP conflation erase already-observed sector visits before server."""
+        epoch, session_epoch, local_gen = 'a' * 32, 'b' * 32, 'c' * 32
+        sector_a, sector_b = 'cluster_06_sector002_macro', 'cluster_06_sector001_macro'
+
+        # (1) CompanyMotionSource.poll() sees sector_b in one UDP drain, then overwrites newest with sector_a
+        #     so CompanyMotionClient never sees sector_b (only real_velocity=None on sector_a).
+        source = CompanyMotionSource()
+        self.addCleanup(source.close)
+        cfg = source.configure(epoch, 2, operational_bits='11')
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+        prefix = source._prefix()
+        dest = ('127.0.0.1', cfg['port'])
+
+        udp.sendto(prefix + f'SAMPLE4|{epoch}|2|1|{sector_a}|50.1|100.1|1000|0|0|-|-|-|0|0|0|'.encode(), dest)
+        first = source.poll(lambda _: True)
+        self.assertEqual((first['sequence'], first['sector_macro']), (1, sector_a))
+
+        # Pilot briefly visits sector_b (seq 2) and returns to sector_a (seq 3) before next source.poll():
+        udp.sendto(prefix + f'SAMPLE4|{epoch}|2|2|{sector_b}|50.2|100.2|500|0|0|-|-|-|0|0|0|'.encode(), dest)
+        udp.sendto(prefix + f'SAMPLE4|{epoch}|2|3|{sector_a}|50.3|100.3|12000|0|0|1000|0|0|0|0|0|'.encode(), dest)
+        coalesced = source.poll(lambda _: True)
+        self.assertEqual((coalesced['sequence'], coalesced['sector_macro'], coalesced['x']), (3, sector_a, 12000.0))
+        self.assertIsNone(coalesced['real_velocity'])
+        # Identical GAP datagram from superhighway_transit vs. in-sector pending_timeout yields identical None state.
+        udp.sendto(prefix + b'GAP', dest)
+        self.assertIsNone(source.poll(lambda _: True))
+        self.assertIsNone(source._returned)
+
+        # (2) CompanyMotionClient._latest overwrite while _awaiting_sample is in flight erases BOTH sector_b
+        #     AND real_velocity=None: server sees seq 4 (sector_a, vx=1000), sector_revision==0, zero motion_end!
+        clock = [200.0]
+        with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('authority.company_motion_client.time.monotonic', side_effect=lambda: clock[0]):
+            service = CompanyMotionService()
+            self.addCleanup(service.close)
+            g_obs = service.admit(1, '1' * 32, 1, sector_a, session_epoch, epoch)
+            g_pub = service.admit(2, '2' * 32, 2, sector_a, session_epoch, epoch)
+            service.set_running(True)
+
+            obs_snaps, obs_ends = [], []
+            obs_src = SimpleNamespace(registry=(epoch, 1), local_generation='d' * 32, poll=lambda _: None)
+            obs = CompanyMotionClient(service.port, g_obs, obs_src, lambda _: True,
+                                      on_snapshot=obs_snaps.append, on_end=lambda i, g: obs_ends.append((i, g)))
+            self.addCleanup(obs.close)
+            obs.set_view(sector_a, [2])
+
+            pub_queue = deque()
+            pub_src = SimpleNamespace(registry=(epoch, 2), local_generation=local_gen,
+                                      poll=lambda _: pub_queue.popleft() if pub_queue else None)
+            pub = CompanyMotionClient(service.port, g_pub, pub_src, lambda _: True)
+            self.addCleanup(pub.close)
+            _pump(service, obs, pub, until=lambda: obs._sent_view == {sector_a: frozenset({2})} and pub._running)
+
+            def mk(seq, sector, x, vx):
+                return {
+                    'version': 4, 'epoch': epoch, 'generation': local_gen, 'index': 2,
+                    'sequence': seq, 'sector_macro': sector,
+                    'source_time': 50.0 + seq * 0.1, 'capture_time': 200.0 + seq * 0.1,
+                    'x': float(x), 'y': 0.0, 'z': 0.0,
+                    'real_velocity': None if vx is None else {'x': float(vx), 'y': 0.0, 'z': 0.0},
+                    'orientation': {'yaw': 0.0, 'pitch': 0.0, 'roll': 0.0},
+                }
+
+            # Send seq 1 (sector_a) and hold server.poll() so pub._awaiting_sample stays open:
+            pub_queue.append(mk(1, sector_a, 1000, None))
+            pub.poll()
+            self.assertEqual(pub._awaiting_sample['sequence'], 1)
+            self.assertEqual(pub._last_sector, sector_a)
+
+            # While seq 1 is awaiting server ACK, pilot visits sector_b (seq 2), returns to sector_a (seq 3, vel=None),
+            # then emits moving sector_a sample (seq 4, vx=1000) — each poll overwrites pub._latest!
+            for sample in (mk(2, sector_b, 500, None), mk(3, sector_a, 12000, None), mk(4, sector_a, 12100, 1000)):
+                pub_queue.append(sample)
+                pub.poll()
+            self.assertEqual((pub._latest['sequence'], pub._latest['sector_macro']), (4, sector_a))
+
+            # Now pump server & observer: server NEVER sees sector_b, grant.sector_revision stays 0,
+            # zero motion_end is emitted, AND seq 4 reaches observer with real_velocity={x:1000} intact!
+            _pump(service, obs, pub, until=lambda: any(s['sequence'] == 4 for s in obs_snaps))
+            self.assertEqual(obs_ends, [])
+            batch = service.take_application_batch()
+            self.assertEqual((len(batch), batch[0].sector_revision), (1, 0))
+            last_snap = obs_snaps[-1]
+            self.assertEqual((last_snap['sequence'], last_snap['sector_macro'], last_snap['x'], last_snap['real_velocity']),
+                             (4, sector_a, 12100.0, {'x': 1000.0, 'y': 0.0, 'z': 0.0}))
+
 
 if __name__ == '__main__':
     unittest.main()

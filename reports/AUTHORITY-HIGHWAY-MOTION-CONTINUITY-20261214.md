@@ -324,3 +324,42 @@ At `00:00 CET` (reaffirmed at `01:00 CET`), Astra requested (**fixtures/report o
   - `git diff --name-only ad040897`: strictly test & report files only (zero production code changes).
 
 *(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
+
+---
+
+## 10. Pilot-Side Isolation of the No-`sector_b` Case (`02:00 CET` Follow-Up)
+
+At `02:00 CET`, Astra asked (**offline short trace and limits only — zero production edits, no game launches**):
+> *"Please isolate the no-sector-B case offline. Which pilot-side observation already distinguishes a missed sector visit from an ordinary in-sector sampling gap? A short trace and limits are sufficient."*
+
+### A. Three Pilot-Side Observations That Already Distinguish a Missed Sector Visit (and Where Each Is Currently Lost)
+
+1. **MD `transit` → Lua `superhighway_transit` (`tools/dev/authority_job_descriptor_probe.xml:23-24`, `authority_job_descriptor_probe.lua:92-100`, `source_motion_sampler.lua:173-174`, `company_motion_source.lua:66-75`):**
+   - **What it proves:** MD explicitly verifies `not @$ship.sector.isclass.sector` **AND** `@$ship.zone.issuperhighway` for `$ship == player.controlled` / `$ship.pilot == player.entity`. Ordinary in-sector sampling gaps (`pending_timeout`, pause, `dt` bounds, `|v_axis| > 5000 m/s`, local highways, UDP drops) **never** satisfy `@$ship.zone.issuperhighway` + non-sector.
+   - **Where lost today:** `company_motion_source.lua:71` logs `AUTH_COMPANY_MOTION_SOURCE_GAP superhighway_transit` locally, then emits the exact same undifferentiated literal `'GAP'` UDP packet as `suspend()` (`L60`, pause / `pending_timeout` / seat drop), and `company_motion_source.py:433-441` consumes `'GAP'` locally without notifying `CompanyMotionClient` or the server.
+2. **FFI mid-read sector change `current ~= sector` with valid nonzero `current` sector (`tools/dev/authority_job_descriptor_probe.lua:227-236, 257-269` on `c705905e`):**
+   - **What it proves:** When MD reported `sector` and FFI `C.GetContextByClass(actor, 'sector', false)` returns a different valid sector component (`current ~= 0`, `IsValidComponent(current) and IsComponentClass(current, 'sector')`), the ship definitely changed sectors (jump gate, accelerator, or superhighway exit caught mid-read). Ordinary in-sector gaps never observe two distinct valid sector component IDs.
+   - **Where lost today:** `authority_job_descriptor_probe.lua:267-268` merges the nonzero sector-change branch (`L235-236`) and the sectorless highway branch (`L230-233`, which matches **both** inter-sector superhighways and intra-sector local highways via `GetContextByClass(actor, 'highway', false)`) into the same `result.boundary = true` → `'superhighway_boundary_recheck'` → undifferentiated `'GAP'`.
+3. **Pilot-side observed `sector_macro` change (`sector_a → sector_b → sector_a`) erased by pilot-side coalescing or local UDP drop before reaching the server:**
+   - Whenever at least one `0.10 s` poll lands in `sector_b`, **three** pilot-side layers already observe `sector_b` (never seen in any ordinary in-sector gap):
+     - **Lua sampler:** `source_motion_sampler.lua:247-249, 274, 293-294` updates `e.sent_sector` (`sector_a → sector_b → sector_a`) and `e.sent_local_sector_key` (`key_a → key_b → key_a`).
+     - **Python `CompanyMotionSource.poll()`:** `company_motion_source.py:470-473` updates `self._previous['sector_macro']` to `sector_b`, then if `sector_a` arrives within the same UDP drain/deferral (`L478-480`) or `'GAP'` arrives (`L436`), overwrites `newest` so `CompanyMotionClient` receives **only `sector_a`** (with `real_velocity = None`).
+     - **Python `CompanyMotionClient.poll()`:** `company_motion_client.py:415-416` receives `sector_b` (`seq=2`) while `self._awaiting_sample` is waiting for a server `motion_sampled` ACK, stores it in `self._latest`, then overwrites `self._latest` with returning `sector_a` (`seq=3, vel=None`) and even moving `sector_a` (`seq=4, vel=1000`). When `seq=1` is ACKed, `_next_frame()` (`L363`) checks `sample['sector_macro'] != self._last_sector` (`sector_a == sector_a`), so **`seq=4` reaches the server with `real_velocity != None`, `grant.sector_revision == 0`, and zero `motion_end`!**
+   - *(Note: on the traveling pilot's own client, `company_cockpit_observer.lua:610-611` also reads live cockpit `sector` / `sector_macro` on `inspect()`, cancelling pending queries on change, though only when cockpit observation is active and ticks while in `sector_b`.)*
+
+### B. Explicit Limits (What Does *Not* Distinguish a Missed Sector Visit Today)
+
+1. **Poll-only blind spot (no MD sector-change event in authority):** Unlike older lockstep fixtures (`tools/dev/native_gate_highway.xml:230`), `tools/dev/authority_job_descriptor_probe.xml` is strictly poll-driven (`0.10 s` interval, `company_motion_source.lua:310`) with no `<event_object_changed_sector>` subscription. If a pilot leaves `sector_a` and returns *without* traversing a sampled superhighway (`issuperhighway`) and *without* any `0.10 s` poll or mid-read FFI check firing in `sector_b` (e.g., jump gate round-trip strictly while paused/`suspend()`/`pending_timeout`), **no existing pilot-side observation records the visit**.
+2. **FFI `current == 0` highway check (`authority_job_descriptor_probe.lua:230-233`):** `GetContextByClass(actor, 'highway', false)` does not separate inter-sector superhighways from intra-sector local highways (`islocalhighway`), so `current == 0` alone is not sector-visit-exclusive (unlike MD `@$ship.zone.issuperhighway`).
+3. **Conflated `'GAP'` / `real_velocity == nil`:** Emitted identically for in-sector `pending_timeout`, pause, seat drop, `dt` bounds, `|v_axis| > 5000 m/s`, and superhighway transit.
+4. **`local_sector_key` (`$ship.sector` runtime ID) before vs. after in `sector_a`:** Unchanged across departure and return within one X4 process (`source_motion_sampler.lua:232-233`); only differs *while* sampled in `sector_b`.
+5. **`client_seat.lua` (`GetPlayerControlledShipID` / `Occupied` / `Container`) and `zone`:** `client_seat.lua:256-283` stays unchanged across both gaps and sector visits, and `authority_job_descriptor_probe.lua` does not currently read or track `zone` on ordinary in-sector samples.
+
+### C. Offline Verification (Synthetic Only — NO Live X4 Run, ZERO Production Changes)
+
+- **New test in `tests/test_authority_highway_motion_continuity.py`:** `test_pilot_side_no_sector_b_observations_and_coalescing_erasure` proves (1) `CompanyMotionSource.poll()` drain coalescing erasing an observed `sector_b` sample, (2) identical `'GAP'` collapse, and (3) `CompanyMotionClient._latest` overwrite while `_awaiting_sample` is busy erasing both `sector_b` and `real_velocity = None` so the server receives a velocity-bearing `sector_a` sample with `grant.sector_revision == 0` and zero `motion_end`.
+- **Offline check results (Windows Python `3.12.10` + `lupa.luajit21`, zero production edits, NO live X4 run):**
+  - `tests/test_authority_highway_motion_continuity.py`: **12/12 OK** (zero skips).
+  - `git diff --name-only 3d632c0f`: strictly test & report files only (zero production code changes).
+
+*(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
