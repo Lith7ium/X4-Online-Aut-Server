@@ -415,3 +415,53 @@ Instead of an edge-triggered `first_return=1` boolean flag (vulnerable to Scenar
   - `git diff --name-only af236aca`: strictly test & report files only (zero production code changes).
 
 *(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
+
+---
+
+## 12. Offline Evaluation of `(prev_sector_last_seq, cur_sector_first_seq)` Pair (`04:00 CET` Follow-Up)
+
+At `04:00 CET`, Astra requested (**offline only — zero production edits, no game launch**):
+> *"Please test a smaller alternative offline on your branch. On each valid local pilot sample, carry the last valid sequence in the previous sector and first valid sequence in the current one. Keep that pair until the next real sector change. Test L1, L2, delayed packets, pause and ordinary gaps. Treat transit without a confirmed B sample separately. Please report worst packet sizes and counterexamples."*
+
+### A. Exact Worst-Case Local UDP Packet Sizes (Measured via LuaJIT `%.17g`)
+
+Using exact existing wire bounds (`68`-byte `C|<lease32>|<gen32>|` prefix, `32`-byte `epoch`, `index = 200000`, `128`-byte `sector_macro`, `16`-digit sequences `9007199254740990`/`9007199254740991`, worst-case `23`-byte non-negative and `24`-byte signed `%.17g` floats):
+
+| Datagram Variant | Worst-Case Size | Existing Limit (`company_motion_source.py:19-20`) | Headroom / Status |
+| --- | ---: | ---: | --- |
+| Baseline `SAMPLE3` (current) | `460 B` | `_MAX_SAMPLER_DATAGRAM = 512 B` | `+52 B` |
+| Baseline `SAMPLE4` (current) | `535 B` | `_MAX_ORIENTED_SAMPLER_DATAGRAM = 576 B` | `+41 B` |
+| `SAMPLE3` + bare pair `\|<prev>\|<cur>` (`+34 B`) | **`494 B`** | `512 B` | **`+18 B` (PASS)** |
+| `SAMPLE4` + bare pair `\|<prev>\|<cur>` (`+34 B`) | **`569 B`** | `576 B` | **`+7 B` (PASS, tight)** |
+| `SAMPLE4` + tagged suffix `\|@sector\|<prev>\|<cur>` (`+42 B`) | **`577 B`** | `576 B` | **`-1 B` (OVERFLOWS `576 B`!)** |
+| Reference: `SAMPLE4` + single `\|<visit>` (`+17 B`) | `552 B` | `576 B` | `+24 B` |
+
+*(Typical X4 runtime `SAMPLE4` with a ~26-byte sector macro and normal coordinates is ~`275–330 B`, well below both `576 B` and the native UDP module's `768 B` cap.)*
+
+### B. Offline Test Matrix (`tests/authority_sector_pair_prototype.lua` + `test_sector_sequence_pair_alternative_sizes_and_counterexamples`)
+
+Comparing incoming `cur_first` against the receiver's last **returned/forwarded** `(sector, cur_first, seq)` (and validating `0 <= prev_last < cur_first <= seq`):
+
+| Scenario | Pair Sequence (`prev_last, cur_first`) | Result |
+| --- | --- | --- |
+| **`L1`** (`A(1,2) → B(3)[drop] → A(4 nil, 5)`) | `(0,1) → [drop (2,3)] → (3,4), (3,4)` | **PASS:** `#4` triggers once with witness `prev_last = 3 > 2`; `#5` does not re-trigger. |
+| **`L2`** (`B(3)` & `A(4 nil)` both dropped → `A(5 vx=1000)`) | `(0,1) → (3,4)` | **PASS:** `#5` triggers once with witness `3 > 2` and forces `real_velocity = None`. |
+| **Delayed / out-of-order packets & double round-trip** (`#2`/`#3` after `#4`; `#5` before `#4`; `A→B→A→B→A`) | Dropped by `seq <= _previous['sequence']`; `#7` carries `(6,7)` | **PASS:** Zero duplicate resets, zero regressions, double round-trip caught cleanly. |
+| **Pause / suspend (initial & post-crossing `B→A→pause→A`)** | Stays `(0,1)` in initial `A`, stays `(1,2)` across post-crossing pause | **PASS:** Zero false resets on resume when comparing `cur_first` (`2 == 2`). |
+| **Ordinary in-sector gaps** (`dt > max_dt`, `\|v\| > 5000`, `pending_timeout`, `Z1→Z2` crossing, dropped in-sector `#3`) | Stays `(0,1)` throughout | **PASS:** Zero false resets. |
+| **Transit without confirmed `B` (separate)** (`T1` MD `superhighway_transit`, `T2` FFI nonzero-sector recheck) | **Stays `(0,1)`** | **UNDETECTED (Counterexample C1)** — identical to ordinary in-sector gap. |
+
+### C. Counterexamples & Failure Modes Found
+
+1. **C1 — Transit without a confirmed `B` sample (`T1` MD `superhighway_transit` & `T2` FFI nonzero-sector bounce):** Because no valid `B` sample is ever accepted, there is no `prev_sector_last_seq` in `B`, so the pair remains `(0, 1)` on return — **indistinguishable from an ordinary in-sector gap**. Synthesizing `prev_last = last_A_seq` on transit would break the semantic invariant (`prev_last` would be an `A` sequence, not a `B` sequence, failing `prev_last > last_seq_in_A`).
+2. **C2 — Naive `prev_last > 0` check after pause/discard or late bind:** After any earlier crossing (`B → A`, pair `(1, 2)`), `prev_last > 0` remains true forever in `A` (including across local `suspend()`/`resume` or `discard_pending_motion()`, or if Python missed initial packets before binding). Receivers **must** compare `cur_first > last_returned_cur_first` (not `prev_last > 0`) and **must not** clear `last_returned_cur_first` on local pause/resume.
+3. **C3 — Comparing against per-datagram `_previous` instead of last returned/forwarded `cur_first`:** If `CompanyMotionSource` drains `B(3), A(4), A(5)` in one `poll()` (or `CompanyMotionClient._latest` overwrites `A(4)` with `A(5)` while `_awaiting_sample` is busy), comparing only against the immediately preceding parsed datagram loses the transition; the receiver must compare against the last **returned/forwarded** `(sector, cur_first)`.
+4. **C4 — Tagged suffix overflows `_MAX_ORIENTED_SAMPLER_DATAGRAM` (`576 B`):** Bare 2-field encoding (`|<prev>|<cur>`) fits at `569 B` (`7 B` margin), whereas adding any tag `>= 8` bytes (e.g., `|@sector|`) hits `577 B > 576 B` under worst-case `128`-byte macro + `16`-digit counters + `24`-byte `%.17g` floats (requiring either bare fields or raising `576` within native `768 B`).
+5. **C5 — Unchanged poll-only / reset limits:** A jump-gate round-trip completed strictly while Lua's `0.10 s` poller is paused/suspended still leaves no Lua observation (requires an MD `<event_object_changed_sector>` listener if ever needed); a same-socket Lua sequence reset to `1` would still be rejected by `seq <= _previous['sequence']`.
+
+### D. Offline Verification (Synthetic Only — NO Live X4 Run, ZERO Production Changes)
+
+- `tests/test_authority_highway_motion_continuity.py`: **14/14 OK** (zero skips, Windows Python `3.12.10` + `lupa.luajit21`), executing `tests/authority_sector_pair_prototype.lua` via subprocess and replaying its outputs through real `CompanyMotionSource`.
+- `git diff --name-only 9c43abfb`: strictly test & report files only (zero production code changes).
+
+*(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*

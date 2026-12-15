@@ -959,6 +959,167 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
         self.assertEqual((l3_out[3]['sequence'], l3_out[3]['sector_macro'], l3_out[3]['real_velocity']),
                          (3, sector_a, None))
 
+    def test_sector_sequence_pair_alternative_sizes_and_counterexamples(self):
+        """Evaluates (prev_sector_last_seq, cur_sector_first_seq) across L1, L2, delays, pauses, gaps, transit, and sizes."""
+        epoch = 'a' * 32
+        sector_a, sector_b = 'cluster_06_sector002_macro', 'cluster_06_sector001_macro'
+        luajit = shutil.which('luajit')
+        runner = [luajit] if luajit else [sys.executable, 'tests/run_fixture_lua.py']
+        proc = subprocess.run(
+            [*runner, 'tests/authority_sector_pair_prototype.lua'],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        streams, sizes = {}, {}
+        for line in proc.stdout.splitlines():
+            if line.startswith('SIZES|'):
+                for item in line.split('|')[1:]:
+                    k, v = item.split('=')
+                    sizes[k] = int(v)
+            elif line.startswith('PKT|'):
+                _, tag, idx, payload = line.split('|', 3)
+                streams.setdefault(tag, {})[int(idx)] = payload
+
+        # (1) Exact LuaJIT worst-case datagram sizes against CompanyMotionSource limits (512 / 576):
+        self.assertEqual(sizes, {
+            'pos_t': 23, 'signed': 24,
+            's3_base': 460, 's4_base': 535,
+            's3_pair': 494, 's4_pair': 569,
+            's4_tagged': 577, 's4_visit': 552,
+        })
+        self.assertLessEqual(sizes['s3_pair'], 512)
+        self.assertLessEqual(sizes['s4_pair'], 576)
+        self.assertGreater(sizes['s4_tagged'], 576)  # Counterexample C4: tagged suffix overflows 576 B!
+
+        # Prototype receiver wrapping real CompanyMotionSource (strips test pair before feeding unmodified source).
+        class PairReceiver:
+            def __init__(self, cleanup):
+                self.source = CompanyMotionSource()
+                cleanup(self.source.close)
+                cfg = self.source.configure(epoch, 2, operational_bits='11')
+                self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                cleanup(self.udp.close)
+                self.prefix = self.source._prefix()
+                self.dest = ('127.0.0.1', cfg['port'])
+                self.last_returned = None  # (sector, cur_first, seq)
+                self.last_parsed_pair = None
+                self.resets = []
+
+            def _split_pair(self, pkt):
+                if pkt == 'GAP':
+                    return pkt, None
+                parts = pkt.split('|')
+                prev_last, cur_first = int(parts[-3]), int(parts[-2])
+                base = '|'.join(parts[:-3]) + '|'
+                return base, (prev_last, cur_first)
+
+            def feed_batch(self, packets, *, compare_returned=True):
+                pairs_by_seq = {}
+                for pkt in packets:
+                    base, pair = self._split_pair(pkt)
+                    if pair is not None:
+                        seq = int(base.split('|')[3])
+                        prev_last, cur_first = pair
+                        assert 0 <= prev_last < cur_first <= seq
+                        pairs_by_seq[seq] = pair
+                    self.udp.sendto(self.prefix + base.encode('ascii'), self.dest)
+                res = self.source.poll(lambda _: True)
+                if res is None:
+                    return None
+                prev_last, cur_first = pairs_by_seq[res['sequence']]
+                ref = self.last_returned if compare_returned else self.last_parsed_pair
+                route_reset = False
+                if ref is not None:
+                    ref_sector, ref_cur_first, ref_seq = ref
+                    if res['sector_macro'] != ref_sector or cur_first > ref_cur_first:
+                        route_reset = True
+                        if res['sector_macro'] == ref_sector and cur_first > ref_cur_first:
+                            assert prev_last > ref_seq  # Witness sequence from missed other sector!
+                            res = dict(res, real_velocity=None)
+                        self.resets.append((res['sequence'], res['sector_macro'], prev_last, cur_first))
+                self.last_returned = (res['sector_macro'], cur_first, res['sequence'])
+                self.last_parsed_pair = (res['sector_macro'], cur_first, res['sequence'])
+                return res, route_reset
+
+        aba = streams['ABA']
+        # (2) L1 (B #3 dropped): #4 triggers route reset with witness prev_last=3 > 2, #5 does not re-trigger.
+        r1 = PairReceiver(self.addCleanup)
+        self.assertEqual(r1.feed_batch([aba[1]])[1], False)
+        self.assertEqual(r1.feed_batch([aba[2]])[1], False)
+        s4, reset4 = r1.feed_batch([aba[4]])
+        self.assertTrue(reset4 and s4['real_velocity'] is None)
+        s5, reset5 = r1.feed_batch([aba[5]])
+        self.assertFalse(reset5)
+        self.assertIsNotNone(s5['real_velocity'])
+        self.assertEqual(r1.resets, [(4, sector_a, 3, 4)])
+
+        # (3) L2 (B #3 AND first return #4 both dropped): #5 detects missed B and forces real_velocity=None!
+        r2 = PairReceiver(self.addCleanup)
+        r2.feed_batch([aba[1]])
+        r2.feed_batch([aba[2]])
+        s5_l2, reset5_l2 = r2.feed_batch([aba[5]])
+        self.assertTrue(reset5_l2)
+        self.assertIsNone(s5_l2['real_velocity'])
+        self.assertEqual(r2.resets, [(5, sector_a, 3, 4)])
+
+        # (4) Delayed / out-of-order packets & double round-trip A->B->A->B->A:
+        r3 = PairReceiver(self.addCleanup)
+        r3.feed_batch([aba[1]])
+        # Delayed #2 after #4, delayed #3 (B) after #4 -> both dropped by seq <= _previous; zero extra resets!
+        self.assertTrue(r3.feed_batch([aba[4]])[1])
+        self.assertIsNone(r3.feed_batch([aba[2]]))
+        self.assertIsNone(r3.feed_batch([aba[3]]))
+        # Reordered #5 before delayed #4 on a fresh receiver: #5 triggers once, delayed #4 dropped!
+        r3b = PairReceiver(self.addCleanup)
+        r3b.feed_batch([aba[1]])
+        r3b.feed_batch([aba[2]])
+        s5_oo, reset5_oo = r3b.feed_batch([aba[5]])
+        self.assertTrue(reset5_oo and s5_oo['real_velocity'] is None)
+        self.assertIsNone(r3b.feed_batch([aba[4]]))
+        # Double round-trip (skip #6 in B, land on #7 in A): still detected cleanly!
+        s7, reset7 = r3b.feed_batch([aba[7]])
+        self.assertTrue(reset7 and s7['real_velocity'] is None)
+        self.assertEqual(r3b.resets, [(5, sector_a, 3, 4), (7, sector_a, 6, 7)])
+
+        # (5) Ordinary gaps & pauses (dt > max_dt, >5000 m/s, pending_timeout, Z1->Z2, local pause): ZERO false resets!
+        r_gap = PairReceiver(self.addCleanup)
+        for i in range(1, len(streams['GAP']) + 1):
+            out = r_gap.feed_batch([streams['GAP'][i]])
+            if out is not None:
+                self.assertFalse(out[1])
+        self.assertEqual(r_gap.resets, [])
+
+        # (6) Post-crossing pause (B -> A -> pause -> A): pair stays (1,2) with prev_last=1 > 0!
+        #     Correct receiver fires once on B->A and NOT on post-pause A (proves naive prev_last>0 check is a counterexample!).
+        pp = streams['POSTPAUSE']
+        r_pp = PairReceiver(self.addCleanup)
+        self.assertFalse(r_pp.feed_batch([pp[1]])[1])  # B
+        self.assertTrue(r_pp.feed_batch([pp[2]])[1])   # B -> A (1,2)
+        self.assertIsNone(r_pp.feed_batch([pp[3]]))    # GAP (pause)
+        s_after_pause, reset_after_pause = r_pp.feed_batch([pp[4]])  # A (1,2) after pause
+        self.assertFalse(reset_after_pause)
+        self.assertEqual(r_pp.resets, [(2, sector_a, 1, 2)])
+        # Counterexample C2: if a receiver lost state on pause and tested prev_last > 0, it would falsely reset on #4!
+        _, pp_pair = r_pp._split_pair(pp[4])
+        self.assertGreater(pp_pair[0], 0)
+
+        # (7) Counterexample C3 (single-drain coalescing): comparing against last_returned detects A(2)->B(3)->A(4)
+        #     in one UDP drain; comparing only against the per-datagram _previous pair would miss if overwritten!
+        r_coal = PairReceiver(self.addCleanup)
+        r_coal.feed_batch([aba[1]])
+        r_coal.feed_batch([aba[2]])
+        s4_coal, reset4_coal = r_coal.feed_batch([aba[3], aba[4], aba[5]])
+        self.assertTrue(reset4_coal and s4_coal['sequence'] == 5 and s4_coal['real_velocity'] is None)
+
+        # (8) Separate transit-without-confirmed-B cases (Counterexample C1):
+        #     Both T1 (MD superhighway_transit) and T2 (FFI nonzero-sector recheck) leave pair at (0,1) -> UNDETECTED!
+        for tag in ('T1', 'T2'):
+            rt = PairReceiver(self.addCleanup)
+            for i in range(1, len(streams[tag]) + 1):
+                out = rt.feed_batch([streams[tag][i]])
+                if out is not None:
+                    self.assertFalse(out[1], f'{tag}: transit without confirmed B leaves pair unchanged')
+            self.assertEqual(rt.resets, [])
+
 
 if __name__ == '__main__':
     unittest.main()
