@@ -289,3 +289,59 @@ shown menu.
 
 Tests: 5 new, 9 in the file, three runs in a row all pass; without `X4_GAME_DIR` all 9 skip. Related suites: 78 run, 75
 pass, 2 skipped, 1 existing Windows-only error (`os.geteuid`). No production code changed, no game launched.
+
+## Follow-up, 07:00: the client's first flight sample after a late docked join
+
+Astra asked for an independent offline review of the client-side first flight sample after a late docked join on
+Windows. It should focus on transient states that can permanently stop sampling before the first send, and suggest a
+regression case. This reviews public 3154ae2f; Astra's local changes through 977e3620 are not visible to me.
+
+**Path.** The participant (`authority_two_x4_participant_probe.lua`) runs every Company source while the helm is held:
+`set_sources_running(helm_running)`, docked or not, so that purchases work at the dock. On the first tick with a
+controlled actor, `company_motion_source.lua` creates the sampler and registers the actor as `saved_baseline`. Any
+`false` from `register`, `reset_baseline`, `tick` or a sample sets the source's `failed` flag. That flag is never
+cleared for the admission: `available()` stays false and the source only suspends from then on.
+
+**The gate.** `source_motion_sampler.lua`'s X4 binding guard (`guarded_binding`, stage `dock_values`) requires the
+ship to be not docked, not docking and not internally stored. It runs on `register`, on every due `tick` and on every
+`reset_baseline`. A failed guard is a fault, not a gap. So a client whose helm runs while docked fails at the first
+registration (`AUTH_COMPANY_MOTION_SOURCE_FAILED register_dock_values`) and never samples, even after it undocks. A
+client that registered in flight and then docks fails at the next due tick or baseline reset (`tick_dock_values`, or
+`reset_dock_values` after a pending timeout). It stays failed after it undocks again.
+
+New test `tests/test_authority_windows_first_flight_sample.py` runs the real `company_motion_source.new_x4` and
+`source_motion_sampler.new_x4`. X4 functions, the descriptor reader and UDP are fakes, and the reader never answers.
+`starts` counts descriptor requests, the step just before a SAMPLE3 can be sent.
+
+| Case | Result |
+|---|---|
+| Join in flight, then pause and resume | Requests start; the pause sends one GAP and requests resume, with no fault. |
+| Late join, 140 s docked with the helm held, then undock and fly 30 s | `register_dock_values` once; 0 requests and 0 packets, ever. |
+| Registered in flight, docks before a sample arrives, undocks again | `pending_timeout`, then `reset_dock_values`; no further requests after the undock. |
+| **Proposed regression** (expected failure today): late docked join, undock | Within 1 s a request has started and no `AUTH_COMPANY_MOTION_SOURCE_FAILED` was logged. |
+
+To check the regression case catches a real fix, a throwaway fix made the source treat a docked, docking or stored
+actor like a pause: suspend, with no sampler and no tick. The regression case then passed, and the two tests that pin
+the defect failed.
+
+Transient states in this path, and whether they stop sampling for good:
+
+| State before the first send | Effect |
+|---|---|
+| Paused, player invalid, no controlled actor yet, save path mismatch (load) | Recoverable: suspend, GAP, fresh baseline |
+| Descriptor pending timeout, superhighway transit | Recoverable gap |
+| Docked, docking or internally stored at register, due tick or baseline reset | **Permanent** (`*_dock_values`) |
+| Controlled actor changes after the sampler was created (`actor() == selected` in the saved-baseline guard) | **Permanent** (`*_external_binding`), from reading the source, not tested |
+| Clock regression, reader start or response faults | Permanent |
+
+Suggested fix direction (not made): keep the sampler's guard strict, but have `company_motion_source` treat a
+docked, docking or stored actor as a recoverable gap. It would not create, register or tick the sampler while
+parked, and it would suspend so the next free tick resets the baseline. A native check: grep each client's log for
+`AUTH_COMPANY_MOTION_SOURCE_FAILED`. BBS should show `register_dock_values` if its local code matches this path. EST's
+1,260 samples would fit a first registration while it was free (in flight, or once its helm started after undock).
+
+Not covered: Astra's local changes, the relay and observer side (Neon's task), and the real descriptor answers.
+
+Tests: 4 new (3 pass, 1 expected failure), three runs in a row the same. With the earlier review tests and the existing
+motion, source and undock tests: 115 run, 111 pass, 2 skipped, 1 expected failure, 1 existing Windows-only error
+(`os.geteuid`). No production code changed, no game launched.
