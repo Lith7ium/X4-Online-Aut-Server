@@ -9,6 +9,7 @@ import time
 from authority_tcp_job_client_live import socket_owner
 
 from authority.company_ships import read_company_ship_catalogue
+from authority.experimental_tcp_motion import ORIENTATION_AXES
 
 _SHIP_CODE = re.compile(r'[A-Z0-9]{3}-[A-Z0-9]{3}')
 _INSPECT_UNAVAILABLE = frozenset({
@@ -29,6 +30,15 @@ class TransferNotVisible(ValueError):
     """The verifier still sees the ship outside the expected destination sector."""
 
 
+class VerificationDisagreement(ValueError):
+    """The expected ship answered, but its two position reads disagree."""
+
+    def __init__(self, index, md, ui):
+        super().__init__(f'independent pose readers disagree for ship {index}: {md}, {ui}')
+        self.md = md
+        self.ui = ui
+
+
 _SUCCESS = {'inspect': 'INSPECTED', 'locate': 'LOCATED', 'apply': 'DISPATCHED',
             'transfer': 'DISPATCHED', 'verify': 'OBSERVED'}
 _READ_ACTIONS = {'inspect', 'locate', 'verify'}
@@ -36,7 +46,9 @@ _WRITE_ACTIONS = {'apply', 'transfer'}
 _MOVEMENT_PROOF_VERSION = 2
 # Compare sector-space metres. Native UI coordinates use single precision.
 READBACK_METRES = 1.0
+ATTITUDE_TOLERANCE = math.radians(.1)
 VERIFY_TIMEOUT_SECONDS = 4.0
+INSPECT_TIMEOUT_SECONDS = 10.0
 _ACTOR = re.compile(r'0[xX][0-9a-fA-F]{1,16}')
 _TOKEN = re.compile(r'[0-9a-f]{32}')
 _SECTOR = re.compile(r'[A-Za-z0-9_]{1,128}')
@@ -47,6 +59,37 @@ def _xyz(values):
     if len(xyz) != 3 or not all(math.isfinite(n) and abs(n) <= 1e7 for n in xyz):
         raise ValueError('invalid company ship coordinates')
     return xyz
+
+
+def _pilot_angles(sample):
+    attitude = sample.get('orientation')
+    if (sample.get('version') != 4 or type(attitude) is not dict or set(attitude) != set(ORIENTATION_AXES)
+            or any(type(v) not in (int, float) or not -math.tau <= v <= math.tau for v in attitude.values())):
+        raise ValueError('company attitude trial requires a v4 pilot orientation in radians')
+    return tuple(attitude[axis] for axis in ORIENTATION_AXES)
+
+
+def _rotation_quaternion(angles):
+    """Use X4's Ry(yaw) * Rx(-pitch) * Rz(-roll) sector basis, as in motion_buffer.lua."""
+    yaw, pitch, roll = (angle / 2 for angle in angles)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cr, sr = math.cos(roll), math.sin(roll)
+    return (-cy*sp*cr - sy*cp*sr, sy*cp*cr - cy*sp*sr,
+            sy*sp*cr - cy*cp*sr, cy*cp*cr + sy*sp*sr)
+
+
+def _angular_distance(first, second):
+    expected = _rotation_quaternion(first)
+    actual = _rotation_quaternion(second)
+    # q and -q represent the same rotation. The shorter chord remains
+    # accurate for nearly equal poses where the dot product rounds to one.
+    chord = min(math.dist(expected, actual), math.dist(expected, tuple(-v for v in actual)))
+    return 4 * math.asin(chord / 2)
+
+
+def _attitude_matches(sample, reply):
+    return _angular_distance(_pilot_angles(sample), reply['attitude_rad']) <= ATTITUDE_TOLERANCE
 
 
 def _report_xyz(values):
@@ -70,7 +113,18 @@ def _observed_move(before, target, md, ui, *, changed_sector=False):
 class GamePoseChannel:
     """A single in-flight command to the owned game. Never replay an uncertain write."""
 
-    def __init__(self, epoch):
+    def __init__(self, epoch, *, read_radar_range=False, inspect_timing=False, trial_company_attitude=False):
+        if type(trial_company_attitude) is not bool:
+            raise ValueError('invalid company attitude setting')
+        self.trial_company_attitude = trial_company_attitude
+        if type(read_radar_range) is not bool:
+            raise ValueError('invalid native radar reading setting')
+        if type(inspect_timing) is not bool:
+            raise ValueError('invalid native pose timing setting')
+        self.read_radar_range = read_radar_range
+        self._timing_left = 12 if inspect_timing else 0
+        self._inspect_timing = None
+        self._native_read_dispatch_at = None
         if not _TOKEN.fullmatch(epoch):
             raise ValueError('invalid source registry epoch')
         self.ship_codes = {}
@@ -87,12 +141,15 @@ class GamePoseChannel:
         self.port = self.socket.getsockname()[1]
         self.peer = self.process = self.guard = self.pending = None
 
-    def read_company_catalogue(self, checkpoint):
+    def read_company_catalogue(self, checkpoint, *, snapshot_reader=None):
         """Refresh eligible indices from the same verified snapshot used for seat selection."""
         self.ship_codes.clear()
         self.ship_sectors.clear()
         self.captain_seeds.clear()
-        catalogue = read_company_ship_catalogue(checkpoint, include_captains=True)
+        if snapshot_reader is None:
+            catalogue = read_company_ship_catalogue(checkpoint, include_captains=True)
+        else:
+            catalogue = snapshot_reader(checkpoint)
         if catalogue.registry_epoch != self.epoch:
             raise ValueError('company ship catalogue belongs to another registry')
         self.ship_codes = {ship.ship_index: ship.code for ship in catalogue.ships}
@@ -125,17 +182,22 @@ class GamePoseChannel:
         self.guard()
         if not socket_owner(self.peer, self.socket.getsockname(), self.process):
             raise RuntimeError('owned X4 pose socket changed')
-        sequence = secrets.token_hex(16)
+        request_id = secrets.token_hex(16)
         sector = sample['sector_macro']
         if (sample['epoch'] != self.epoch or sample['index'] not in self.ship_codes or
                 not _TOKEN.fullmatch(sample['generation']) or not _SECTOR.fullmatch(sector)):
             raise ValueError('foreign pose identity or frame')
-        identity = (sequence, self.epoch, str(sample['index']), sample['generation'])
+        identity = (request_id, self.epoch, str(sample['index']), sample['generation'])
         coordinates = _xyz(sample[key] for key in 'xyz')
         fields = ('P', self.lease, action, *identity, sector, actor, *(format(n, '.17g') for n in coordinates))
         captain_seed = self.captain_seeds.get(sample['index'])
         if captain_seed is not None:
             fields += (captain_seed,)
+        read_radar = self.read_radar_range and action in _READ_ACTIONS
+        if read_radar:
+            fields += ('radar',)
+        if self.trial_company_attitude and (action in _WRITE_ACTIONS or action == 'locate'):
+            fields += ('attitude', *(format(n, '.17g') for n in _pilot_angles(sample)))
         packet = '|'.join(fields).encode('ascii')
         now = time.monotonic()
         if verify_deadline is not None:
@@ -143,31 +205,53 @@ class GamePoseChannel:
                 raise ValueError('invalid X4 pose verification deadline')
             if now >= verify_deadline:
                 raise TimeoutError('X4 company pose verification window expired')
-        deadline = verify_deadline if verify_deadline is not None else now + 7
+        response_timeout = INSPECT_TIMEOUT_SECONDS if action == 'inspect' else 7
+        deadline = verify_deadline if verify_deadline is not None else now + response_timeout
         if self.socket.sendto(packet, self.peer) != len(packet):
             raise ConnectionError('could not send X4 pose command')
-        self.pending = (identity, action, sector, actor, deadline)
+        self._inspect_timing = None
+        if self._timing_left and action == 'inspect':
+            self._inspect_timing = dict(request_id=request_id, index=sample['index'],
+                                        sequence=sample['sequence'], sent_monotonic_s=time.monotonic())
+        self._native_read_dispatch_at = now if read_radar and action in ('inspect', 'verify') else None
+        self.pending = (identity, action, sector, actor, deadline, read_radar)
 
     def poll(self):
         if self.pending is None:
             return None
-        identity, action, sector, actor, deadline = self.pending
+        identity, action, sector, actor, deadline, read_radar = self.pending
         if time.monotonic() >= deadline:
             raise TimeoutError(f'X4 company pose {action} receipt expired')
+        native_dispatch_at = self._native_read_dispatch_at
+        layouts = (15, 16) if read_radar else (15,)
+        if native_dispatch_at is not None:
+            layouts += (18,)
         for _ in range(64):
             try:
                 packet, peer = self.socket.recvfrom(1025)
+                received_at = time.monotonic() if self._inspect_timing or native_dispatch_at is not None else None
             except BlockingIOError:
                 break
             if peer != self.peer or not packet.startswith(f'P|{self.lease}|RESULT|'.encode('ascii')):
                 continue
             fields = packet.decode('ascii').split('|')[3:]
-            if len(fields) != 15 or len(packet) > 1024:
+            attitude = None
+            if (self.trial_company_attitude and action in _READ_ACTIONS
+                    and len(fields) >= 6 and fields[5] == _SUCCESS[action]):
+                if fields[-4] != 'attitude':
+                    raise ValueError('native pose reply is missing the pilot attitude')
+                attitude = tuple(map(float, fields[-3:]))
+                if any(not -math.tau <= value <= math.tau for value in attitude):
+                    raise ValueError('invalid native pilot attitude')
+                fields = fields[:-4]
+            if len(fields) not in layouts or len(packet) > 1024:
                 raise ValueError('invalid pose response size')
             if tuple(fields[:4]) != identity or fields[4] != action:
                 raise ValueError('pose receipt does not match the pending command')
             status, actual_actor, frame = fields[5:8]
             if status != _SUCCESS[action]:
+                if len(fields) != 15:
+                    raise ValueError('failed pose response must use the original layout')
                 if status == 'BRIDGE_INSPECT_DRAINED':
                     if action != 'inspect' or actual_actor != '0' or frame != sector or fields[8:] != ['0'] * 6 + ['-']:
                         raise ValueError('invalid drained inspection receipt')
@@ -193,16 +277,45 @@ class GamePoseChannel:
                     or (actor != '0' and actual_actor != actor)):
                 raise ValueError('X4 pose receipt changed actor or sector')
             md, ui = _xyz(fields[8:11]), _xyz(fields[11:14])
+            native_read_at = None
+            if len(fields) == 18:
+                read_start, read_end = map(float, fields[16:18])
+                if not (math.isfinite(read_start) and math.isfinite(read_end)
+                        and native_dispatch_at <= read_start <= read_end <= received_at and read_end < deadline):
+                    raise ValueError('invalid native radar read clock bracket')
+                # Use the earlier bound so time spent inside the getter never makes the proof look younger.
+                native_read_at = read_start
             if action in _READ_ACTIONS:
                 index = int(identity[2])
                 code = fields[14]
                 if (not _SHIP_CODE.fullmatch(code) or index not in self.ship_codes
-                        or self.ship_codes[index] not in (None, code)
-                        or math.dist(md, ui) > READBACK_METRES):
-                    raise ValueError(f'independent pose readers disagree for ship {index}: {md}, {ui}')
+                        or self.ship_codes[index] not in (None, code)):
+                    raise ValueError(f'independent pose readers disagree on the code for ship {index}')
+                if math.dist(md, ui) > READBACK_METRES:
+                    if action != 'verify' or self.ship_codes[index] != code:
+                        raise ValueError(f'independent pose readers disagree for ship {index}: {md}, {ui}')
+                    self.pending = None
+                    raise VerificationDisagreement(index, md, ui)
                 self.ship_codes[index] = code
             self.pending = None
-            return {'actor': actual_actor, 'md': md, 'ui': ui, 'code': fields[14], 'sector_macro': frame}
+            result = {'actor': actual_actor, 'md': md, 'ui': ui, 'code': fields[14], 'sector_macro': frame}
+            if attitude is not None:
+                result['attitude_rad'] = attitude
+            if self._inspect_timing is not None:
+                self._timing_left -= 1
+                result['inspect_timing'] = dict(self._inspect_timing, received_monotonic_s=received_at)
+                self._inspect_timing = None
+            if read_radar:
+                radius = None
+                if len(fields) >= 16 and fields[15] != '-':
+                    try:
+                        radius = float(fields[15])
+                    except ValueError:
+                        pass
+                result['radar_range_m'] = radius if radius is not None and 0 < radius < math.inf else None
+            if native_read_at is not None:
+                result['native_read_at'] = native_read_at
+            return result
         return None
 
     def wait(self):
@@ -220,15 +333,21 @@ class GamePoseChannel:
 class CompanyPoseTrial:
     """Inspect, apply, then read on a later game update. Control keeps its own channel."""
 
-    def __init__(self, channel, report):
+    def __init__(self, channel, report, *, stationary_successor=False):
+        self.stationary_successor = stationary_successor
+        self.trial_attitude = getattr(channel, 'trial_company_attitude', False) is True
+        if self.trial_attitude:
+            report['turns_verified'] = 0
         self.channel = channel
         self.report = report
         self.active = None
         self.last = {}
         self.window_moves = {}
         self.baselines = {}
+        self.preparing_pause = False
         report.update(unavailable_before_write=0, unavailable_reasons={}, unavailable_at_pause={},
-                      sector_transfers_verified=0, drained_obsolete_inspections=0)
+                      sector_transfers_verified=0, drained_obsolete_inspections=0, stationary_successors_used=0,
+                      split_verification_retries=0)
         report.update(movement_proof_version=_MOVEMENT_PROOF_VERSION, writes_verified=0, within_tolerance=0, expired_before_write=0,
                       max_verified_step_metres=0.0, max_source_travel_metres=0.0,
                       max_source_speed_mps=None, last_verified={}, paused={})
@@ -239,7 +358,12 @@ class CompanyPoseTrial:
             return
         sample = record.sample
         index = sample['index']
+        if self.trial_attitude and sample.get('version') != 4:
+            self._skip_unavailable(sample, 'catalogue', 'ATTITUDE_REQUIRED')
+            return
         if index not in self.channel.ship_codes:
+            if getattr(service, 'radar_contact_enabled', False):
+                service.invalidate_radar_pose(record)
             self._skip_unavailable(sample, 'catalogue', 'SHIP_NOT_IN_CATALOGUE')
             return
         target = _xyz(sample[key] for key in 'xyz')
@@ -264,28 +388,70 @@ class CompanyPoseTrial:
         self.report['last_attempt'] = {'index': index, 'sequence': sample['sequence'],
                                        'sector_macro': sample['sector_macro'], 'target': target}
         action = 'locate' if changed_sector else 'inspect'
+        inspect_started = time.monotonic()
         self.channel.begin(action, sample)
-        self.active = dict(record=record, sample=sample, target=target, stage=action)
+        self.active = dict(record=record, sample=sample, target=target, stage=action,
+                           inspect_started=inspect_started, inspect_dispatched=time.monotonic(),
+                           started_during_pause_preparation=self.preparing_pause)
 
     def _advance(self, service, reply):
         active = self.active
         stage, sample, target = active['stage'], active['sample'], active['target']
         if stage in ('inspect', 'locate'):
             active['before'], active['actor'] = reply['ui'], reply['actor']
-            if not service.is_application_current(active['record'], after_inspect=True):
+            if self.stationary_successor and stage == 'inspect' and not self.preparing_pause:
+                successor = service.promote_stationary_successor(active['record'])
+                if successor is not None:
+                    if self.trial_attitude and successor.sample.get('version') != 4:
+                        self._skip_unavailable(successor.sample, stage, 'ATTITUDE_REQUIRED')
+                        return
+                    # The inspected actor and target XYZ still apply to this newer sample.
+                    self.report['last_stationary_successor'] = {
+                        'index': sample['index'], 'inspected_sequence': sample['sequence'],
+                        'successor_sequence': successor.sample['sequence'],
+                        'age_at_selection_seconds': time.monotonic() - successor.accepted_at,
+                    }
+                    self.report['stationary_successors_used'] += 1
+                    active['record'] = successor
+                    sample = active['sample'] = successor.sample
+            current = service.is_application_current(active['record'], after_inspect=True)
+            timing = reply.get('inspect_timing')
+            if timing is not None:
+                self.report.setdefault('inspect_timing', []).append(dict(
+                    timing, rechecked_monotonic_s=time.monotonic(), current_at_recheck=current))
+            if not current:
+                # Match this row to the service's drop reason and total age by ship and sequence.
+                # The second interval includes the engine, the provider loop and its receipt checks.
+                self.report['last_rejected_inspection'] = {
+                    'index': sample['index'], 'sequence': sample['sequence'], 'action': stage,
+                    'accept_to_inspection_seconds': active['inspect_started'] - active['record'].accepted_at,
+                    'dispatch_seconds': active['inspect_dispatched'] - active['inspect_started'],
+                    'dispatch_to_recheck_seconds': time.monotonic() - active['inspect_dispatched'],
+                    'started_during_pause_preparation': active['started_during_pause_preparation'],
+                    'rechecked_during_pause_preparation': self.preparing_pause,
+                }
                 self.report['expired_before_write'] += 1
                 self.active = None
                 return
             if stage == 'locate' and reply['sector_macro'] != sample['sector_macro']:
                 if reply['sector_macro'] != self.channel.ship_sectors[sample['index']]:
+                    if getattr(service, 'radar_contact_enabled', False):
+                        service.invalidate_radar_pose(active['record'])
                     self._skip_unavailable(sample, stage, 'SOURCE_SECTOR_MISMATCH')
                     return
+                if getattr(service, 'radar_contact_enabled', False):
+                    service.invalidate_radar_pose(active['record'], moving=True)
                 active['source_sector_macro'] = reply['sector_macro']
                 active['stage'] = 'transfer'
                 self.channel.begin('transfer', sample, active['actor'])
                 return
             self.channel.ship_sectors[sample['index']] = sample['sector_macro']
-            if _readback_error(target, reply['md'], reply['ui']) > READBACK_METRES:
+            moved = _readback_error(target, reply['md'], reply['ui']) > READBACK_METRES
+            turned = self.trial_attitude and not _attitude_matches(sample, reply)
+            if moved or turned:
+                active['turn_only'] = not moved
+                if getattr(service, 'radar_contact_enabled', False):
+                    service.invalidate_radar_pose(active['record'], moving=True)
                 active['stage'] = 'apply'
                 self.channel.begin('apply', sample, active['actor'])
                 return
@@ -296,8 +462,13 @@ class CompanyPoseTrial:
             self._request_verification()
             return
         elif stage == 'verify':
-            observed = _observed_move(active['before'], target, reply['md'], reply['ui'],
-                                      changed_sector='source_sector_macro' in active)
+            if active.get('turn_only'):
+                observed = _readback_error(target, reply['md'], reply['ui']) <= READBACK_METRES
+            else:
+                observed = _observed_move(active['before'], target, reply['md'], reply['ui'],
+                                          changed_sector='source_sector_macro' in active)
+            if self.trial_attitude:
+                observed = observed and _attitude_matches(sample, reply)
             if time.monotonic() >= active['verify_deadline']:
                 if not observed:
                     self.report['failed_readback'] = {'index': sample['index'], 'target': target, **reply}
@@ -305,28 +476,43 @@ class CompanyPoseTrial:
             if not observed:
                 self._request_verification()
                 return
-            self.report['writes_verified'] += 1
-            move = {'sequence': sample['sequence'], 'code': reply['code'], 'before': active['before'],
-                    'target': target, 'md': reply['md'], 'ui': reply['ui'],
-                    'generation': sample['generation'], 'sector_macro': sample['sector_macro']}
-            self.window_moves[sample['index']] = move
-            if 'source_sector_macro' in active:
-                move['source_sector_macro'] = active['source_sector_macro']
-                self.channel.ship_sectors[sample['index']] = sample['sector_macro']
-                self.report['sector_transfers_verified'] += 1
-                self.report['last_sector_transfer'] = dict(index=sample['index'], **move)
+            if active.get('turn_only'):
+                self.report['turns_verified'] += 1
             else:
-                step = math.dist(reply['ui'], active['before'])
-                if step > self.report['max_verified_step_metres']:
-                    self.report['max_verified_step_metres'] = step
-                    self.report['largest_verified_move'] = move
+                self._record_move(active, reply)
+        if not self.preparing_pause and getattr(service, 'radar_contact_enabled', False):
+            native_clock = {'native_read_at': reply['native_read_at']} if 'native_read_at' in reply else {}
+            service.record_confirmed_radar_pose(active['record'], position=reply['ui'], code=reply['code'],
+                                               radar_range_m=reply.get('radar_range_m'), **native_clock)
         self.last[sample['index']] = sample
         self.report['last_verified'][str(sample['index'])] = {
             'sequence': sample['sequence'], 'sector_macro': sample['sector_macro'], 'target': target,
             'md': reply['md'], 'ui': reply['ui'], 'code': reply['code'], 'stage': stage,
             'pre_write': active['before'],
         }
+        if self.trial_attitude:
+            self.report['last_verified'][str(sample['index'])].update(
+                pilot_attitude_rad=_pilot_angles(sample), native_attitude_rad=reply['attitude_rad'])
         self.active = None
+
+    def _record_move(self, active, reply):
+        """Only verified translations or sector changes can become movement evidence."""
+        self.report['writes_verified'] += 1
+        sample = active['sample']
+        move = {'sequence': sample['sequence'], 'code': reply['code'], 'before': active['before'],
+                'target': active['target'], 'md': reply['md'], 'ui': reply['ui'],
+                'generation': sample['generation'], 'sector_macro': sample['sector_macro']}
+        self.window_moves[sample['index']] = move
+        if 'source_sector_macro' in active:
+            move['source_sector_macro'] = active['source_sector_macro']
+            self.channel.ship_sectors[sample['index']] = sample['sector_macro']
+            self.report['sector_transfers_verified'] += 1
+            self.report['last_sector_transfer'] = dict(index=sample['index'], **move)
+        else:
+            step = math.dist(reply['ui'], active['before'])
+            if step > self.report['max_verified_step_metres']:
+                self.report['max_verified_step_metres'] = step
+                self.report['largest_verified_move'] = move
 
     def _request_verification(self):
         # Stock relocation may take several frames. Every read shares the
@@ -348,6 +534,16 @@ class CompanyPoseTrial:
         self.window_moves.pop(index, None)
         self.active = None
 
+    def _spans_local_move(self, error):
+        # MD captures before the UI getter. Discard both samples when they
+        # bracket this one relocation. Neither may serve as movement proof.
+        active = self.active
+        return (active['stage'] == 'verify' and 'source_sector_macro' not in active
+                and time.monotonic() < active['verify_deadline']
+                and math.dist(active['before'], active['target']) > 2 * READBACK_METRES
+                and math.dist(error.md, active['before']) <= READBACK_METRES
+                and math.dist(error.ui, active['target']) <= READBACK_METRES)
+
     def _receive(self, service, read_reply):
         try:
             reply = read_reply()
@@ -365,8 +561,23 @@ class CompanyPoseTrial:
             self._request_verification()
             return
         except ShipUnavailable as unavailable:
+            if getattr(service, 'radar_contact_enabled', False):
+                service.invalidate_radar_pose(self.active['record'])
             self._skip_unavailable(self.active['sample'], self.active['stage'], str(unavailable))
             return
+        except (OSError, ValueError, RuntimeError) as error:
+            if isinstance(error, VerificationDisagreement) and self._spans_local_move(error):
+                self.report['split_verification_retries'] += 1
+                self._request_verification()
+                return
+            sample = self.active['sample']
+            self.report['failed_pose_receipt'] = {
+                'stage': self.active['stage'], 'index': sample['index'], 'sequence': sample['sequence'],
+                'before': self.active.get('before'), 'target': self.active['target'],
+            }
+            if getattr(service, 'radar_contact_enabled', False):
+                service.invalidate_radar_pose(self.active['record'])
+            raise
         if reply is not None:
             self._advance(service, reply)
 
@@ -378,14 +589,37 @@ class CompanyPoseTrial:
                 self._start(record, service)
 
     def _settle(self, service):
+        # Wall time includes the reply, provider checks and any next dispatch.
+        # Verification retries contribute to the same stage.
+        seconds_by_stage = {}
         while self.active is not None:
+            stage = self.active['stage']
+            started = time.monotonic()
             self._receive(service, self.channel.wait)
+            elapsed = time.monotonic() - started
+            seconds_by_stage[stage] = seconds_by_stage.get(stage, 0.0) + elapsed
+        return seconds_by_stage
 
     def before_pause(self, service):
-        self._settle(service)
-        for record in service.freeze_application():
-            self._start(record, service)
-            self._settle(service)
+        self.preparing_pause = True
+        try:
+            positions = []
+            self.report['pause_drain'] = {
+                'in_flight_seconds_by_stage': self._settle(service),
+                'positions': positions,
+            }
+            for record in service.freeze_application():
+                sample = record.sample
+                started = time.monotonic()
+                position = {'index': sample['index'], 'generation': sample['generation'],
+                            'sequence': sample['sequence'],
+                            'age_at_start_seconds': started - record.accepted_at}
+                positions.append(position)
+                self._start(record, service)
+                position['start_seconds'] = time.monotonic() - started
+                position['seconds_by_stage'] = self._settle(service)
+        finally:
+            self.preparing_pause = False
 
     def after_pause(self):
         paused = {}
@@ -404,6 +638,11 @@ class CompanyPoseTrial:
             item = {'code': reply['code'], 'position': reply['ui'], 'md_position': reply['md'],
                     'target': target, 'sector_macro': sample['sector_macro'],
                     'generation': sample['generation'], 'sequence': sample['sequence']}
+            if self.trial_attitude:
+                if not _attitude_matches(sample, reply):
+                    self.report['failed_pause'] = {'index': index, 'pilot_attitude_rad': _pilot_angles(sample), **reply}
+                    raise ValueError('paused server attitude diverged before saving')
+                item.update(pilot_attitude_rad=_pilot_angles(sample), native_attitude_rad=reply['attitude_rad'])
             move = self.window_moves.get(index)
             if (move is not None and move['generation'] == item['generation']
                     and move['sector_macro'] == item['sector_macro']):
@@ -418,6 +657,7 @@ class CompanyPoseTrial:
         self.window_moves.clear()
         self.report['unavailable_at_pause'] = {}
         self.report['paused'] = {}
+        self.report.pop('pause_drain', None)
         self.report.pop('saved_checkpoint_id', None)
         self.report.pop('saved_checkpoint_sha256', None)
 
@@ -439,6 +679,29 @@ def _check_movement(move, item, version):
     positions = (_report_xyz(move.get(name)) for name in ('before', 'target', 'md', 'ui'))
     if not _observed_move(*positions, changed_sector=transfer):
         raise ValueError('invalid checkpoint movement proof')
+
+
+def requires_attitude_readback(prior):
+    """Keep the original read-only check for position-only flight records."""
+    report = prior.get('company_pose_trial')
+    if not isinstance(report, dict):
+        return False
+    paused = report.get('paused')
+    return 'turns_verified' in report or (isinstance(paused, dict) and any(
+        isinstance(item, dict) and ('pilot_attitude_rad' in item or 'native_attitude_rad' in item)
+        for item in paused.values()))
+
+
+def _paused_attitude(item):
+    pilot = item.get('pilot_attitude_rad')
+    native = item.get('native_attitude_rad')
+    for rotation in (pilot, native):
+        if (type(rotation) not in (tuple, list) or len(rotation) != 3
+                or any(type(v) not in (float, int) or not -math.tau <= v <= math.tau for v in rotation)):
+            raise ValueError('incomplete or invalid paused company attitude')
+    if _angular_distance(pilot, native) > ATTITUDE_TOLERANCE:
+        raise ValueError('paused ship attitude differs from the pilot')
+    return pilot, native
 
 
 def _paused_poses(report, ship_codes):
@@ -490,8 +753,13 @@ def verify_reloaded(channel, prior, checkpoint):
             or not report['paused'] or type(report.get('writes_verified')) is not int
             or report['writes_verified'] <= 0):
         raise ValueError('cold pose check requires a confirmed checkpoint with a verified movement write')
+    check_attitude = requires_attitude_readback(prior)
+    if check_attitude and not channel.trial_company_attitude:
+        raise ValueError('cold pose requires a native attitude readback')
     verified = {}
     for index, (item, target, movement) in _paused_poses(report, channel.ship_codes).items():
+        if check_attitude:
+            pilot, paused = _paused_attitude(item)
         sample = dict(index=index, epoch=channel.epoch, generation=secrets.token_hex(16),
                       sector_macro=item['sector_macro'], **dict(zip('xyz', target)))
         channel.begin('inspect', sample)
@@ -504,4 +772,11 @@ def verify_reloaded(channel, prior, checkpoint):
         verified[str(index)] = dict(code=reply['code'], sector_macro=sample['sector_macro'],
                                     expected=target, ui=reply['ui'], md=reply['md'], error_metres=error,
                                     movement_verified=movement)
+        if check_attitude:
+            actual = reply['attitude_rad']
+            error_rad = max(_angular_distance(expected, actual) for expected in (pilot, paused))
+            if error_rad > ATTITUDE_TOLERANCE:
+                raise ValueError(f'cold attitude differs for {item["code"]}: {math.degrees(error_rad):.3f} degrees')
+            verified[str(index)].update(pilot_attitude_rad=pilot, paused_attitude_rad=paused,
+                                        reloaded_attitude_rad=actual, angular_error_deg=math.degrees(error_rad))
     return verified

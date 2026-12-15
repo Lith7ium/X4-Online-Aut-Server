@@ -58,16 +58,73 @@ REQUIRED = {
     *(f'src/lockstep/base/assets/textures/ui/x4lan/x4lan_player{slot}.dds' for slot in range(1, 17)),
     *DLL_SOURCE,
 }
+PILOT_ENTRY = {'START-HERE.txt', 'Join-Pilot.ps1'}
+PRIVATE_FLIGHT_ARGS = (
+    '-StockSteamBuild', '27093066', '-MenuCockpitFlight', '-CompanyRadarPlacement',
+    '-TrialMotionWake', '-TrialNativeMotionWake', '-TrialArrivalCompensation',
+    '-MenuCombat', '-TrialShieldPreview', '-TrialPvpTargetComponent',
+)
+PRIVATE_FLIGHT_GUIDE = r"""X4 Online | Private two-pilot flight test
+
+1. Check the ZIP's SHA-256 against the organizer's copy. In the verified
+   ZIP's Properties, select Unblock if available, then extract all files
+   to a short local path such as C:\X4Test.
+2. Start Steam, close X4 and check that "python --version" shows 3.11 or
+   later. You need Steam build 27093066 and an existing Documents\Egosoft\X4
+   folder. Use the same game build throughout the test.
+3. Double-click X4 Multiplayer.cmd and keep its window open. The launcher
+   creates a separate base-game profile and copies display settings from
+   your active Steam profile if available. Your normal saves stay separate.
+4. Choose Multiplayer in the X4 main menu. Enter the host's IP address,
+   port and password if required. Verify the certificate fingerprint with
+   the host before trusting it. Wait for the ship list and choose a free
+   Company ship. The other pilot must choose a different ship.
+5. Wait for both pilots to have control. Close any in-game help popup
+   with Escape. An open window can hide the shield preview. Fly a turn,
+   stop, then swap roles. Stay in the same sector for this test.
+6. With shields full, try a short burst in each direction. Check both
+   cockpits before trying simultaneous fire. Stop well before shields
+   run out. The preview is provisional until the server confirms damage.
+7. Leave via the start menu and then exit to desktop. Keep the test logs
+   private. Share the time and ship code with the host if anything fails.
+
+Troubleshooting
+
+The launcher uses the parent of the X4 installation for temporary files.
+If access fails, create a writable local folder on the game's drive outside
+the game folder. Open Command Prompt in the folder containing this guide.
+For example, with X4 on drive D, run
+
+    "X4 Multiplayer.cmd" -WorkRoot "D:\X4Test"
+
+If Steam discovery fails, add -Game "D:\SteamLibrary\steamapps\common\X4 Foundations"
+using your actual game folder. To select a graphics profile manually, add
+-GraphicsConfig followed by the full quoted path to your normal config.xml.
+If X4.exe fails verification, send the reported size or SHA-256 to the host.
+"""
+
+MENU_ENTRY = 'tools/dev/authority_windows_menu_client.py'
+MENU_FILES = {
+    MENU_ENTRY, 'tools/dev/authority_menu_same_process.py',
+    'src/authority/lua/company_cockpit_crossing.lua', 'src/authority/md/company_cockpit_crossing.xml',
+} | {
+    f'src/authority/extensions/x4_authority_multiplayer_menu/{path}' for path in
+    ('content.xml', 'ui.xml', 'ui/local_controller.lua', 'ui/multiplayer_menu.lua', 'ui/session_gate.lua')
+}
 COMPANY_SEAT = {
     'src/authority/lua/client_seat.lua', 'src/authority/md/client_seat.xml',
     'src/authority/lua/company_observer_target.lua', 'src/authority/md/company_observer_target.xml',
     'src/authority/lua/company_observer_map.lua', 'src/authority/lua/map_render_observation.lua',
-    'src/authority/lua/company_observer_stream.lua',
+    'src/authority/lua/company_observer_stream.lua', 'src/authority/lua/company_map_marker.lua',
     'src/authority/lua/company_hull_playback.lua',
     'src/authority/lua/company_hull_playback_x4.lua',
     'src/authority/lua/company_hull_trial.lua',
     'src/authority/lua/company_cockpit_observer.lua',
     'src/authority/lua/company_cockpit_playback.lua',
+    'src/authority/lua/company_radar_placement.lua',
+    'tools/dev/authority_company_radar_contact_resolver.xml',
+    'tools/dev/authority_company_radar_contact_action.xml',
+    'src/authority/lua/company_cockpit_velocity.lua', 'src/authority/md/company_cockpit_velocity.xml',
     'src/authority/md/company_cockpit_observer.xml',
     'src/authority/md/npc_cockpit_observer.xml', 'src/authority/lua/npc_cockpit_observer.lua',
     'src/authority/lua/company_trade_capture.lua', 'src/authority/lua/company_purchase_source.lua',
@@ -85,6 +142,7 @@ COMPANY_SEAT = {
 }
 # Opt-in read-only combat capture (-CombatCapture) and its offline receipt utility.
 COMBAT_CAPTURE = {
+    'docs/AUTHORITY-PVP-SHIELD-TRIAL.md',
     'src/authority/md/combat_observer.xml', 'src/authority/lua/client_combat_capture.lua',
     'tools/dev/authority_combat_capture_receipt.py',
 }
@@ -108,8 +166,18 @@ def select_paths(commit):
         if path.startswith(dev) and path.endswith('.py'):
             pending.append(path)
 
+    pilot_entry = PILOT_ENTRY & records.keys()
+    if pilot_entry and pilot_entry != PILOT_ENTRY:
+        raise ValueError('revision has an incomplete Windows pilot entry point')
+    bundled = REQUIRED | pilot_entry | COMPANY_SEAT | COMBAT_CAPTURE
+    if pilot_entry and 'X4 Multiplayer.cmd' in records:
+        bundled.add('X4 Multiplayer.cmd')
+    if MENU_ENTRY in records:
+        if missing := MENU_FILES - records.keys():
+            raise ValueError('revision lacks Windows menu files: ' + ', '.join(sorted(missing)))
+        bundled |= MENU_FILES
     for path in records:
-        if path in REQUIRED or path in COMPANY_SEAT or path in COMBAT_CAPTURE or (
+        if path in bundled or (
                 path.startswith('src/authority/') and path.endswith('.py')):
             include(path)
     if missing := REQUIRED - paths:
@@ -146,7 +214,27 @@ def write_entry(archive, name, data):
     archive.writestr(info, data)
 
 
-def build(revision, output, network_dll=None):
+def private_flight_files(commit, paths):
+    starter = 'X4 Multiplayer.cmd'
+    if not (PILOT_ENTRY | {starter, MENU_ENTRY}) <= set(paths):
+        raise ValueError('private flight test requires the Windows menu launcher')
+    pilot = git('show', f'{commit}:Join-Pilot.ps1')
+    if any(('$' + arg[1:] if arg.startswith('-') else arg).encode('ascii') not in pilot
+           for arg in PRIVATE_FLIGHT_ARGS):
+        raise ValueError('revision lacks private flight test options')
+    command = git('show', f'{commit}:{starter}')
+    entry = b'-File "%~dp0Join-Pilot.ps1"'
+    if command.count(entry + b'\r\n') != 1:
+        raise ValueError('unexpected Windows menu launcher command')
+    return {
+        starter: command.replace(entry, entry + b' ' + ' '.join(PRIVATE_FLIGHT_ARGS).encode('ascii') + b' %*'),
+        'START-HERE.txt': PRIVATE_FLIGHT_GUIDE.replace('\n', '\r\n').encode('ascii'),
+    }
+
+
+def build(revision, output, network_dll=None, *, private_flight_test=False):
+    if private_flight_test and network_dll is None:
+        raise ValueError('--private-flight-test requires --recorded-network-dll')
     commit = git('rev-parse', '--verify', '--end-of-options', revision + '^{commit}').decode('ascii').strip()
     paths = select_paths(commit)
     if output.exists() or output.is_symlink():
@@ -156,13 +244,18 @@ def build(revision, output, network_dll=None):
         {'path': DLL, 'sha256': DLL_SHA256, 'source_revision': 'd8bfeda3', 'zig': '0.15.2'}
         if dll is not None else None
     )}
+    overrides = {}
+    if private_flight_test:
+        overrides = private_flight_files(commit, paths)
+        build_info['preset'] = 'private-flight-test'
     with tempfile.NamedTemporaryFile(prefix='.authority-client-', dir=output.parent, delete=False) as target:
         temporary = Path(target.name)
     try:
         # Stored entries and fixed metadata make identical inputs byte-reproducible.
         with ZipFile(temporary, 'w') as archive:
             for path in paths:
-                write_entry(archive, path, git('show', f'{commit}:{path}'))
+                data = overrides[path] if path in overrides else git('show', f'{commit}:{path}')
+                write_entry(archive, path, data)
             if dll is not None:
                 write_entry(archive, DLL, dll)
             write_entry(archive, 'BUILD.json', json.dumps(build_info, indent=2, sort_keys=True) + '\n')
@@ -180,9 +273,11 @@ def main():
     parser.add_argument('--out', type=Path, required=True, help='new .zip file in an existing directory')
     parser.add_argument('--recorded-network-dll', type=Path,
                         help='optional retained November 18 source-built Windows UDP DLL')
+    parser.add_argument('--private-flight-test', action='store_true',
+                        help='configure the bundled Windows launcher for two-pilot Steam 27093066 flight and PvP')
     args = parser.parse_args()
     try:
-        commit, digest = build(args.ref, args.out, args.recorded_network_dll)
+        commit, digest = build(args.ref, args.out, args.recorded_network_dll, private_flight_test=args.private_flight_test)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'{error}\n')
     print(f'Commit {commit}\nSHA-256 {digest}\n{args.out}')

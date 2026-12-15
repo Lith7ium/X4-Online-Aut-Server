@@ -78,12 +78,18 @@ COMPANY_COCKPIT_RADAR_UI = {
     'company_cockpit_observer.lua': 'src/authority/lua/company_cockpit_observer.lua',
     'company_cockpit_playback.lua': 'src/authority/lua/company_cockpit_playback.lua',
 }
+COMPANY_COCKPIT_VELOCITY_UI = {
+    'company_cockpit_velocity.lua': 'src/authority/lua/company_cockpit_velocity.lua',
+}
 COMPANY_MOTION_MD = {
     'authority_job_descriptor_probe.xml': 'tools/dev/authority_job_descriptor_probe.xml',
     'company_observer_target.xml': 'src/authority/md/company_observer_target.xml',
 }
 COMPANY_COCKPIT_RADAR_MD = {
     'company_cockpit_observer.xml': 'src/authority/md/company_cockpit_observer.xml',
+}
+COMPANY_COCKPIT_VELOCITY_MD = {
+    'company_cockpit_velocity.xml': 'src/authority/md/company_cockpit_velocity.xml',
 }
 
 SEAT_TAG = b'[X4LAN] AUTH_CLIENT_SEAT '
@@ -110,25 +116,45 @@ def seat_prefix(index, nonce, status):
 def company_motion_ui(source):
     if getattr(source, 'observed_npc', None):
         scripts = COMPANY_MOTION_UI | {'npc_cockpit_observer.lua': 'src/authority/lua/npc_cockpit_observer.lua'}
+        if getattr(source, 'sync_npc_shield', False) is True:
+            scripts = {'npc_shield_sync.lua': 'src/authority/lua/npc_shield_sync.lua'} | scripts
         if getattr(source, 'registered_npc_hold_trial', False):
             hold_modules = ('saved_motion_apply', 'saved_replica_control', 'registered_npc_hold_trial')
             scripts = {f'{name}.lua': f'src/authority/lua/{name}.lua' for name in hold_modules} | scripts
         return scripts
+    scripts = COMPANY_MOTION_UI
+    if getattr(source, 'private_radar_placement', False) is True:
+        scripts = {'company_radar_placement.lua': 'src/authority/lua/company_radar_placement.lua'} | scripts
+    if getattr(source, 'private_map_marker', False):
+        scripts = {
+            'company_map_marker.lua': 'src/authority/lua/company_map_marker.lua',
+            'company_map_receiver.lua': 'src/authority/lua/company_map_receiver.lua',
+        } | scripts
     if getattr(source, 'cockpit_radar_playback', False):
-        return COMPANY_PLAYBACK_UI | COMPANY_COCKPIT_RADAR_UI | COMPANY_MOTION_UI
+        cockpit_ui = COMPANY_PLAYBACK_UI | COMPANY_COCKPIT_RADAR_UI
+        if getattr(source, 'cockpit_native_velocity', False):
+            cockpit_ui = cockpit_ui | COMPANY_COCKPIT_VELOCITY_UI
+        return cockpit_ui | scripts
     if source.playback_index is not None:
-        return COMPANY_PLAYBACK_UI | COMPANY_MOTION_UI
-    return COMPANY_MOTION_UI
+        return COMPANY_PLAYBACK_UI | scripts
+    return scripts
 
 
 def company_motion_md(source):
     if getattr(source, 'observed_npc', None):
         scripts = COMPANY_MOTION_MD | {'npc_cockpit_observer.xml': 'src/authority/md/npc_cockpit_observer.xml'}
+        if getattr(source, 'sync_npc_shield', False) is True:
+            scripts['npc_shield_sync.xml'] = 'src/authority/md/npc_shield_sync.xml'
         if getattr(source, 'registered_npc_hold_trial', False):
             scripts['authority_saved_replica_control.xml'] = 'tools/dev/authority_saved_replica_control.xml'
         return scripts
     if getattr(source, 'cockpit_radar_playback', False):
-        return COMPANY_MOTION_MD | COMPANY_COCKPIT_RADAR_MD
+        cockpit_md = COMPANY_MOTION_MD | COMPANY_COCKPIT_RADAR_MD
+        if getattr(source, 'private_map_marker', False):
+            cockpit_md = cockpit_md | {'company_map_receiver.xml': 'src/authority/md/company_map_receiver.xml'}
+        if getattr(source, 'cockpit_native_velocity', False):
+            cockpit_md = cockpit_md | COMPANY_COCKPIT_VELOCITY_MD
+        return cockpit_md
     return COMPANY_MOTION_MD
 
 

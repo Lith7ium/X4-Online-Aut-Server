@@ -10,6 +10,85 @@ from lockstep.launcher import profile
 
 
 class FreshProfileTest(unittest.TestCase):
+    def test_only_interactive_fullscreen_uses_a_borderless_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / 'config.xml'
+            for fullscreen, expected_borderless in [('true', 'true'), ('false', 'false')]:
+                data = (f'<root><fullscreen>{fullscreen}</fullscreen><borderless>false</borderless>'
+                        '<res_width>3840</res_width><res_height>2160</res_height></root>')
+                path.write_text(data)
+                options = profile.human_pilot_options(root, source=path)
+                display = ET.fromstring(options['graphics_xml'])
+                self.assertEqual([x.text for x in display.findall('fullscreen')], ['false'])
+                self.assertEqual([x.text for x in display.findall('borderless')], [expected_borderless])
+                self.assertEqual(display.findtext('res_width'), '3840')
+                self.assertEqual(path.read_text(), data)
+                graphics = ET.fromstring(profile.human_graphics_xml(root, source=path))
+                self.assertEqual(graphics.findtext('fullscreen'), fullscreen)
+
+    def test_only_active_controls_and_display_fields_are_imported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / '12'
+            (source / 'save').mkdir(parents=True)
+            values = {
+                'config.xml': b'<root><stopshipinmenu>true</stopshipinmenu><gamepadmode>2</gamepadmode>'
+                              b'<persistentmousesteering>true</persistentmousesteering><gamma>1.2</gamma>'
+                              b'<uisafemode>true</uisafemode><token>private</token></root>',
+                'inputmap.xml': b'<inputmap version="1"><range id="1" source="2" code="3"/>'
+                                b'<state id="2" source="3" code="1" sgn="-1"/>'
+                                b'<config><param name="invert_throttle" value="1"/></config></inputmap>',
+                'inputmap_1.xml': b'ignored preset',
+                'userdata.xml': b'private account',
+                'save/save_001.xml.gz': b'original',
+            }
+            for name, data in values.items():
+                (source / name).write_bytes(data)
+            target = profile.prepare_fresh(profile.CAPTURE_PROFILE, [], root=root,
+                                           **profile.human_pilot_options(root))
+            self.assertEqual({p.name for p in target.iterdir()}, {'config.xml', 'inputmap.xml', 'content.xml', 'save'})
+            self.assertEqual(list((target / 'save').iterdir()), [])
+            self.assertEqual((target / 'inputmap.xml').read_bytes(), values['inputmap.xml'])
+            config = ET.parse(target / 'config.xml').getroot()
+            self.assertEqual([s.text for s in config.findall('stopshipinmenu')], ['false'])
+            self.assertEqual(config.findtext('gamepadmode'), '2')
+            self.assertEqual(config.findtext('persistentmousesteering'), 'true')
+            self.assertEqual(config.findtext('gamma'), '1.2')
+            self.assertEqual(config.findtext('uisafemode'), 'false')
+            self.assertIsNone(config.find('token'))
+            for name, data in values.items():
+                self.assertEqual((source / name).read_bytes(), data)
+
+    def test_new_pilot_keeps_flying_without_importing_another_accounts_controls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / '12').mkdir()
+            (root / '12/config.xml').write_text('<root/>')
+            (root / '12/inputmap.xml').write_text('<inputmap/>')
+            options = profile.human_pilot_options(root, account_id=34)
+            self.assertNotIn('inputmap_xml', options)
+            self.assertEqual(ET.fromstring(options['graphics_xml']).findtext('stopshipinmenu'), 'false')
+
+    def test_inputmap_must_be_an_ordinary_bounded_binding_file_when_present(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'config.xml').write_text('<root/>')
+            path = root / 'inputmap.xml'
+            self.assertNotIn('inputmap_xml', profile.human_pilot_options(root))
+            for data in (b'<broken', b'<root/>', b'<inputmap><credentials/></inputmap>',
+                         b'<!DOCTYPE inputmap><inputmap/>', b' ' * (1 + (1 << 20))):
+                path.write_bytes(data)
+                with self.assertRaisesRegex(profile.GraphicsConfigError, 'inputmap.xml'):
+                    profile.human_pilot_options(root)
+            path.unlink()
+            try:
+                path.symlink_to(root / 'config.xml')
+            except (OSError, NotImplementedError):
+                return
+            with self.assertRaisesRegex(profile.GraphicsConfigError, 'regular X4 inputmap.xml'):
+                profile.human_pilot_options(root)
+
     def test_two_normal_profiles_require_selection_and_keep_render_options(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

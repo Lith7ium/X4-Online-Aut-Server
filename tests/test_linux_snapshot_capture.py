@@ -93,7 +93,40 @@ class CaptureTests(unittest.TestCase):
             with mock.patch.object(capture.os, 'scandir', return_value=nullcontext(entries)), \
                  mock.patch.object(capture.os, 'stat', side_effect=stat):
                 self.assertEqual(capture.owned_group_members(77, 10), [101])
-            self.assertEqual(observed, ['103', '101', '102', '104', '107suffix'])
+            self.assertEqual(observed, ['103', '101', '107suffix'])
+
+            actual_open = open
+            proc_reads = []
+            def open_stat(path):
+                proc_reads.append(Path(path).parent.name)
+                return actual_open(path)
+            def get_session(pid):
+                if pid == 101:
+                    raise PermissionError
+                return 88 if pid == 104 else 77
+            with mock.patch.object(capture.os, 'scandir', return_value=nullcontext(entries)), \
+                 mock.patch.object(capture.os, 'stat', side_effect=stat), \
+                 mock.patch.object(capture.os, 'getsid', side_effect=get_session), \
+                 mock.patch.object(capture, 'open', side_effect=open_stat, create=True):
+                self.assertEqual(capture._group_members(77, 10, session=77), [101])
+            # The different-group PID 102 is still probed within the session.
+            self.assertEqual(proc_reads, ['103', '101', '102', '105', '106', '107suffix'])
+
+    def test_live_session_filter_requires_proc_namespace_and_session_leader(self):
+        cases = [(b'NSpid:\t123\n', 77, {'session': 77}),
+                 (b'NSpid:\t999\t123\n', 77, {}),
+                 (b'NSpid:\t999\n', 77, {}),
+                 (b'Name:\tpython\n', 77, {}),
+                 (b'NSpid:\t123\n', 88, {}),
+                 (b'NSpid:\t123\n', PermissionError(), {})]
+        for status, session, options in cases:
+            with self.subTest(status=status, session=session), \
+                 mock.patch.object(capture.os, 'getpid', return_value=123), \
+                 mock.patch.object(capture.os, 'getsid', side_effect=[session]), \
+                 mock.patch.object(capture, 'open', mock.mock_open(read_data=status), create=True), \
+                 mock.patch.object(capture, '_group_members', return_value=[101]) as scan:
+                self.assertEqual(capture.live_group_members(77, 10), [101])
+                scan.assert_called_once_with(77, 10, **options)
 
     def test_group_scan_preserves_unreadable_proc_result(self):
         with mock.patch.object(capture.os, 'scandir', side_effect=PermissionError):

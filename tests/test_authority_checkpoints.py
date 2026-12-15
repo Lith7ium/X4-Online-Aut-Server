@@ -39,7 +39,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(second.sha256, hashlib.sha256(self.source.read_bytes()).hexdigest())
         self.assertNotEqual(first.sha256, second.sha256)
 
-    def test_only_an_exact_publication_from_this_store_reuses_xml_validation(self):
+    def test_xml_validation_is_local_to_one_store_and_exact_manifest_bytes(self):
         self.write_save()
         checkpoint = self.store.publish(self.source, marker='a' * 32)
         with mock.patch.object(checkpoints, '_validate_save', wraps=checkpoints._validate_save) as validate:
@@ -59,6 +59,73 @@ class CheckpointTests(unittest.TestCase):
             validate.assert_called_once_with(checkpoint.path)
             with self.assertRaises(CheckpointError):
                 self.store.latest_marked_confirmed()
+
+    def test_reopened_store_rehashes_every_read_and_reuses_only_last_parse(self):
+        self.write_save()
+        confirmed = self.store.publish(self.source, marker='a' * 32)
+        self.store.confirm(confirmed)
+        current = self.store.publish(self.source, marker='a' * 32)
+        reopened = CheckpointStore(self.store_dir)
+        with mock.patch.object(checkpoints, '_validate_save', wraps=checkpoints._validate_save) as validate, \
+                mock.patch.object(checkpoints, '_file_digest', wraps=checkpoints._file_digest) as digest:
+            for _ in range(3):
+                self.assertEqual(reopened.latest_marked_confirmed(), confirmed)
+            validate.assert_called_once_with(confirmed.path)
+            self.assertEqual(digest.call_args_list, [mock.call(confirmed.path)] * 3)
+
+            # Two generations can have identical save bytes and markers.
+            self.assertEqual(reopened.latest(), current)
+            self.assertEqual(reopened.latest_marked_confirmed(), confirmed)
+            self.assertEqual(validate.call_args_list, [
+                mock.call(confirmed.path), mock.call(current.path), mock.call(confirmed.path)])
+
+    def test_reopened_store_rejects_same_size_change_even_with_restored_mtime(self):
+        self.write_save()
+        checkpoint = self.store.publish(self.source)
+        reopened = CheckpointStore(self.store_dir)
+        self.assertEqual(reopened.latest(), checkpoint)
+        path = checkpoint.path
+        before = path.stat()
+        changed = bytearray(path.read_bytes())
+        changed[4] ^= 1  # gzip timestamp, leaving the XML and compressed size intact
+        path.write_bytes(changed)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with self.assertRaisesRegex(CheckpointError, 'checkpoint content does not match manifest'):
+            reopened.latest()
+
+    def test_different_valid_gzip_during_parse_cannot_prime_validation(self):
+        self.write_save()
+        checkpoint = self.store.publish(self.source)
+        reopened = CheckpointStore(self.store_dir)
+        original = checkpoint.path.read_bytes()
+        alternate = bytearray(original)
+        alternate[4] ^= 1
+        validate = checkpoints._validate_save
+
+        def swap_during_parse(path):
+            path.write_bytes(alternate)
+            try:
+                return validate(path)
+            finally:
+                path.write_bytes(original)
+
+        with mock.patch.object(checkpoints, '_validate_save', side_effect=swap_during_parse):
+            with self.assertRaisesRegex(CheckpointError, 'checkpoint content does not match manifest'):
+                reopened.latest()
+            with self.assertRaisesRegex(CheckpointError, 'staged save differs from the source copy'):
+                reopened.publish(self.source)
+        with mock.patch.object(checkpoints, '_validate_save', wraps=validate) as retry:
+            self.assertEqual(reopened.latest(), checkpoint)
+            retry.assert_called_once_with(checkpoint.path)
+
+    def test_xml_validation_enforces_both_stream_limits(self):
+        self.write_save()
+        with mock.patch.object(checkpoints, 'MAX_COMPRESSED', self.source.stat().st_size - 1):
+            with self.assertRaisesRegex(CheckpointError, 'compressed save exceeds limit'):
+                checkpoints._validate_save(self.source)
+        with mock.patch.object(checkpoints, 'MAX_XML', 8):
+            with self.assertRaisesRegex(CheckpointError, 'decompressed save exceeds limit'):
+                checkpoints._validate_save(self.source)
 
     def test_confirmed_pointer_survives_a_new_unconfirmed_publication(self):
         self.write_save()
@@ -317,6 +384,8 @@ with tempfile.TemporaryDirectory() as directory:
     def test_restart_revalidates_xml_even_when_hashes_agree(self):
         self.write_save()
         checkpoint = self.store.publish(self.source)
+        reopened = CheckpointStore(self.store_dir)
+        self.assertEqual(reopened.latest(), checkpoint)
         invalid = gzip.compress(b'<savegame><broken></savegame>')
         checkpoint.path.write_bytes(invalid)
         manifest_path = checkpoint.path.parent / 'manifest.json'
@@ -328,8 +397,9 @@ with tempfile.TemporaryDirectory() as directory:
         pointer = json.loads(pointer_path.read_bytes())
         pointer['manifest_sha256'] = hashlib.sha256(metadata).hexdigest()
         pointer_path.write_text(json.dumps(pointer))
-        with self.assertRaises(CheckpointError):
-            CheckpointStore(self.store_dir).latest()
+        for reader in (reopened, reopened, CheckpointStore(self.store_dir)):
+            with self.assertRaisesRegex(CheckpointError, 'incomplete or invalid gzip/XML save'):
+                reader.latest()
 
 
 if __name__ == '__main__':

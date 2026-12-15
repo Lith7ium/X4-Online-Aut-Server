@@ -18,6 +18,22 @@ _MAX_QUEUED_PACKETS = 4096
 _WAIT_HOOK_INTERVAL = .25
 
 
+class LocalParticipantUnavailable(RuntimeError):
+    """The launcher can no longer verify X4's local participant socket."""
+
+
+class LocalParticipantTimeout(TimeoutError):
+    """Keep local game timeouts distinct from failures of the network channel."""
+
+    def __init__(self, operation, *, sent, heartbeats=0):
+        super().__init__('participant state indeterminate' if sent else 'participant deadline expired before command')
+        self.details = {
+            'command': operation,
+            'phase': 'awaiting_receipt' if sent else 'before_dispatch',
+            'game_heartbeats_after_send': heartbeats,
+        }
+
+
 class LocalParticipantControl:
     """Synchronous WorldCoordinator participant adapter for exactly one handle."""
 
@@ -95,7 +111,7 @@ class LocalParticipantControl:
             for _ in range(_MAX_QUEUED_PACKETS):
                 check_while_waiting()
                 if time.monotonic() >= deadline:
-                    raise TimeoutError('participant deadline expired before command')
+                    raise LocalParticipantTimeout(operation, sent=False)
                 try:
                     data, peer = self.sock.recvfrom(769)
                 except BlockingIOError:
@@ -108,8 +124,9 @@ class LocalParticipantControl:
             self.sock.settimeout(previous_timeout)
         check_while_waiting(force=True)
         if time.monotonic() >= deadline:
-            raise TimeoutError('participant deadline expired before command')
+            raise LocalParticipantTimeout(operation, sent=False)
         self.sock.sendto(f'CMD|{prefix}|{operation}'.encode('ascii'), self.peer)
+        heartbeats = 0
         while time.monotonic() < deadline:
             check_while_waiting()
             try:
@@ -117,16 +134,17 @@ class LocalParticipantControl:
             except socket.timeout:
                 continue
             if time.monotonic() >= deadline:
-                raise TimeoutError('participant state indeterminate')
+                break
             if peer != self.peer:
                 continue
             if data == hello:
+                heartbeats += 1
                 continue
             if data != expected:
                 raise RuntimeError('unexpected participant receipt')
             self.fault = False
             return
-        raise TimeoutError('participant state indeterminate')
+        raise LocalParticipantTimeout(operation, sent=True, heartbeats=heartbeats)
 
     def pause(self, handles):
         if self.handle is None or handles != (self.handle,):

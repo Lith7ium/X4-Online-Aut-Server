@@ -15,7 +15,9 @@ import threading
 import time
 import warnings
 
-from lockstep.launcher import game, profile, steam
+from lockstep.launcher import profile, steam
+
+from .windows_fixture_workspace import verify_windows_executable
 
 
 def _record_cleanup_issue(error, message):
@@ -262,6 +264,7 @@ class WindowsX4Process:
         self._phase = 'new'
         self._job = None
         self.pid = None
+        self.executable_sha256 = None
 
     def _check_thread(self):
         if threading.current_thread() is not self._thread:
@@ -287,7 +290,7 @@ class WindowsX4Process:
             _record_cleanup_issue(exception, 'Windows X4 job cleanup could not be confirmed')
         return False
 
-    def start(self, view, *, profile_id, guard):
+    def start(self, view, *, profile_id, guard, stock_steam_build=None):
         """Start only a pinned X4 in the caller's exclusively controlled view.
 
         Guard must verify the view/profile and other launch prerequisites. A
@@ -301,7 +304,7 @@ class WindowsX4Process:
         view = Path(view)
         if not view.is_absolute() or not view.is_dir() or guard() is not True:
             raise ValueError('owned absolute view and successful guard required')
-        game.verify_exe(view)
+        self.executable_sha256 = verify_windows_executable(view, stock_steam_build)
         ready, _ = steam.status()
         if not ready or guard() is not True:
             raise RuntimeError('direct Steam startup or guard unavailable')
@@ -416,6 +419,19 @@ class WindowsX4Process:
         if self._phase != 'running':
             raise RuntimeError('X4 process is not running under this owner')
         return self.pid == pid and self._job.owns_running_pid(pid)
+
+    def pid_observer(self):
+        """Read the retained job/root from a worker which stops before this owner closes."""
+        self._check_thread()
+        if self._phase != 'running':
+            raise RuntimeError('running X4 owner required')
+        job, pid = self._job, self.pid
+
+        def observe(expected):
+            return (expected == pid and self.pid == pid and self._job is job and
+                    self._phase == 'running' and job.owns_running_pid(pid))
+
+        return observe
 
     @property
     def cleanup_confirmed(self):

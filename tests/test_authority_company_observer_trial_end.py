@@ -1,11 +1,11 @@
 """Private cockpit trial cancellation through the ordinary observer callbacks."""
-import socket
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from authority import company_motion_observer
 from authority.company_motion_client import CompanyMotionClient
+from authority.company_motion_service import CompanyMotionService
 from authority.company_motion_observer import CompanyMotionObserver
 
 EPOCH, GENERATION, NEXT_GENERATION = 'a' * 32, 'b' * 32, 'c' * 32
@@ -36,21 +36,73 @@ class CockpitTrialEndTests(unittest.TestCase):
     def end(self, serial=1, generation=GENERATION):
         return ['END', 'cockpit', str(serial), EPOCH, str(TRIAL_INDEX), generation, SECTOR]
 
+    def test_lost_window_reset_retries_until_each_cockpit_renews_its_serial(self):
+        messages = []
+        observer = CompanyMotionObserver((EPOCH, OWN_INDEX), lambda body: messages.append(body.split('|')) or True,
+                                         cockpit_playback_slots=3)
+        observer.bind_views(lambda _: None)
+        slots = ('cockpit', 'cockpit2', 'cockpit3')
+        for index, slot in enumerate(slots, start=1):
+            self.view(observer, slot, index=index)
+            observer.snapshot(self.sample(1, index=index))
+        old = messages.copy()
+        observer.reset_window()
+        resets = messages[3:]
+        self.assertEqual(resets, [['RESET_VIEW', *remote[1:6], SECTOR] for remote in old])
+        self.assertEqual(observer.resume_routes(), [])
+        for index, slot in enumerate(slots, start=1):
+            # The first RESET_VIEW and a later old heartbeat can cross in flight.
+            self.view(observer, slot, index=index)
+            self.assertEqual(messages[-1], resets[index - 1])
+            count = len(messages)
+            observer.snapshot(self.sample(2, index=index))
+            self.assertEqual(len(messages), count)
+            self.view(observer, slot, serial=3, index=index)
+            self.view(observer, slot, serial=1, index=index)
+            observer.snapshot(self.sample(3, index=index))
+            new = messages[-1]
+            self.assertEqual(new[:7], ['REMOTE', slot, '3', EPOCH, str(index), GENERATION, '3'])
+            self.seen(observer, old[index - 1])
+            self.assertEqual(observer.stats()['samples_confirmed'], index - 1)
+            self.seen(observer, new)
+        self.assertEqual(observer.stats()['samples_confirmed'], 3)
+        observer.reset_world()
+        self.assertEqual([row[0] for row in messages[-3:]], ['END'] * 3)
+
+    def test_expired_automatic_radar_view_cannot_reuse_the_old_serial(self):
+        messages = []
+        observer = CompanyMotionObserver((EPOCH, OWN_INDEX), lambda body: messages.append(body.split('|')) or True,
+                                         cockpit_playback_slots=1)
+        observer.bind_views(lambda _: None)
+        with patch('authority.company_motion_observer.time.monotonic', return_value=0) as clock:
+            self.view(observer)
+            observer.snapshot(self.sample(1))
+            clock.return_value = 4
+            observer.expire()
+            self.assertEqual(messages[-1], ['RESET_VIEW', *self.end()[1:]])
+            self.view(observer)
+            observer.snapshot(self.sample(2))
+            self.assertEqual(messages[-1][0], 'RESET_VIEW')
+            self.view(observer, serial=2)
+            observer.snapshot(self.sample(3))
+            self.assertEqual(messages[-1][:3], ['REMOTE', 'cockpit', '2'])
+
     def test_link_reset_ends_pending_trial_before_any_seen(self):
         observer, messages = self.make()
         self.view(observer)
-        observer.snapshot(self.sample(1))
+        server = CompanyMotionService()
+        self.addCleanup(server.close)
+        grant = server.admit(1, '1' * 32, OWN_INDEX, SECTOR, '2' * 32, EPOCH)
+        source = SimpleNamespace(registry=(EPOCH, OWN_INDEX), poll=lambda _: None)
+        client = CompanyMotionClient(server.port, grant, source, lambda _: True,
+            on_snapshot=observer.snapshot, on_end=observer.end,
+            on_flight_trail=lambda sample, _rows, _assessment: observer.snapshot(sample))
+        self.addCleanup(client.close)
+        client._snapshot(self.sample(1))
         remote, = messages
-        owned, remote_socket = socket.socketpair()
-        with owned, remote_socket:
-            client = CompanyMotionClient.__new__(CompanyMotionClient)
-            client._connection = owned
-            client._visible = {TRIAL_INDEX: (SECTOR, GENERATION)}
-            client._hidden = set()
-            client._pilot_roster = None
-            client._on_end = observer.end
-            client._stats = dict(visibility_ends=0)
-            client.close()
+        self.assertIn(TRIAL_INDEX, client._flight_anchors)
+        client.close()
+        self.assertEqual(client._flight_anchors, {})
         self.assertEqual(messages, [remote, self.end()])
         observer.end(TRIAL_INDEX, GENERATION)
         self.seen(observer, remote)

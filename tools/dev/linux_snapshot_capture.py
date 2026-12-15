@@ -56,11 +56,14 @@ def output_path(path):
     return out
 
 
-def prepare_case(out, game, home, *, base_game_only=False, software_rendering=False, graphics_xml=None):
+def prepare_case(out, game, home, *, base_game_only=False, software_rendering=False, graphics_xml=None, steam=True,
+                 provider_fsr1_performance=False, inputmap_xml=None):
+    if provider_fsr1_performance and (not software_rendering or steam or graphics_xml is not None):
+        raise ValueError('FSR1 Performance requires the generated GOG software provider profile')
     case = out / 'case'
     profile = case / 'home/.config/EgoSoft/X4/45841'
     for path in (profile / 'save', case / 'tmp', case / 'cache', case / 'data', case / 'runtime',
-                 case / 'game', case / 'extensions', case / 'home/.steam'):
+                 case / 'game', case / 'extensions'):
         path.mkdir(parents=True, exist_ok=True)
     (case / 'runtime').chmod(0o700)
     if graphics_xml is None:
@@ -68,12 +71,22 @@ def prepare_case(out, game, home, *, base_game_only=False, software_rendering=Fa
         # defaults also disable chromatic aberration to avoid color artifacts on RADV.
         dimensions = PROVIDER_RENDER_SIZE if software_rendering else (800, 600)
         graphics_xml = config_xml(*dimensions, fast=software_rendering, disable_chromatic_aberration=True)
+        if provider_fsr1_performance:
+            profile_xml = ET.fromstring(graphics_xml)
+            ET.SubElement(profile_xml, 'upmode').text = 'fsr_performance'
+            graphics_xml = ET.tostring(profile_xml, encoding='unicode', xml_declaration=True)
     (profile / 'config.xml').write_text(graphics_xml, encoding='utf-8')
-    for name in ('root', 'steam.pid', 'sdk32', 'sdk64'):
-        source = home / '.steam' / name
-        if source.exists():
-            (case / 'home/.steam' / name).symlink_to(source)
-    (case / 'home/.steam/steam').symlink_to('root')
+    if inputmap_xml is not None:
+        with (profile / 'inputmap.xml').open('xb') as output:
+            output.write(inputmap_xml)
+    if steam:
+        steam_dir = case / 'home/.steam'
+        steam_dir.mkdir(exist_ok=True)
+        for name in ('root', 'steam.pid', 'sdk32', 'sdk64'):
+            source = home / '.steam' / name
+            if source.exists():
+                (steam_dir / name).symlink_to(source)
+        (steam_dir / 'steam').symlink_to('root')
     binds = []
     dlcs = () if base_game_only else sorted((game / 'extensions').glob('ego_dlc_*'))
     for dlc in dlcs:
@@ -94,20 +107,47 @@ def prepare_case(out, game, home, *, base_game_only=False, software_rendering=Fa
     return case, profile, binds, lock
 
 
-def command_for(case, game, binds, lock, display, auth, username, seed=276944566):
+def launch_parts(case, display, auth, username, seed, *, steam):
     env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': str(case / 'home'), 'USER': username,
            'LOGNAME': username, 'DISPLAY': display, 'XAUTHORITY': str(auth),
            'XDG_CONFIG_HOME': str(case / 'home/.config'), 'XDG_CACHE_HOME': str(case / 'cache'),
            'XDG_DATA_HOME': str(case / 'data'), 'XDG_RUNTIME_DIR': str(case / 'runtime'),
-           'TMPDIR': str(case / 'tmp'), 'SteamAppId': '392160', 'SteamGameId': '392160',
-           'LD_LIBRARY_PATH': str(case / 'game/lib'), 'SDL_AUDIODRIVER': 'dummy', 'ALSOFT_DRIVERS': 'null'}
+           'TMPDIR': str(case / 'tmp'), 'LD_LIBRARY_PATH': str(case / 'game/lib'),
+           'SDL_AUDIODRIVER': 'dummy', 'ALSOFT_DRIVERS': 'null'}
+    if steam:
+        env.update(SteamAppId='392160', SteamGameId='392160')
     program = [str(case / 'game/X4'), '-personalfolderid', '45841', '-skipintro', '-debug', 'scripts',
                '-logfile', 'engine-output.log', '-nocputhrottle', '-noworkshopsync', f'-seed:{seed}']
-    return live.namespace_command(case, game, binds, lock, env, program, username)
+    return env, program
+
+
+def command_for(case, game, binds, lock, display, auth, username, seed=276944566, *, steam=True):
+    env, program = launch_parts(case, display, auth, username, seed, steam=steam)
+    return live.namespace_command(case, game, binds, lock, env, program, username,
+                                  allow_missing_extensions=not steam)
 
 
 def owned_group_members(group_id, started):
     """Report surviving members of the launched process group, without signalling them."""
+    return _group_members(group_id, started)
+
+
+def live_group_members(group_id, started):
+    """Scan for an already checked live launcher, using its session if verified."""
+    try:
+        # A procfs mounted for an ancestor namespace uses different PID and
+        # session numbers. Require the single local NSpid before mixing APIs.
+        with open('/proc/self/status', 'rb') as stream:
+            local_pid = next((line.split()[1:] for line in stream if line.startswith(b'NSpid:')), [])
+        same_namespace = local_pid == [str(os.getpid()).encode('ascii')]
+        if same_namespace and os.getsid(group_id) == group_id:
+            return _group_members(group_id, started, session=group_id)
+    except OSError:
+        pass
+    return owned_group_members(group_id, started)
+
+
+def _group_members(group_id, started, *, session=None):
     found = []
     try:
         # Snapshot names before inspecting entries, as Path.glob did. Do not
@@ -119,10 +159,19 @@ def owned_group_members(group_id, started):
         return found
     for process_path in process_paths:
         try:
+            if session is not None:
+                # Processes can change groups within their session, but cannot
+                # enter an existing session from outside it.
+                try:
+                    if os.getsid(int(process_path.rsplit('/', 1)[1])) != session:
+                        continue
+                except (OSError, ValueError):
+                    pass
             with open(process_path + '/stat') as stream:
                 fields = stream.read().rsplit(')', 1)[1].split()
-            if (os.stat(process_path).st_uid == os.geteuid() and int(fields[2]) == group_id
-                    and int(fields[19]) >= started):
+            if int(fields[2]) != group_id or int(fields[19]) < started:
+                continue
+            if os.stat(process_path).st_uid == os.geteuid():
                 found.append(int(process_path.rsplit('/', 1)[1]))
         except (OSError, ValueError, IndexError):
             continue

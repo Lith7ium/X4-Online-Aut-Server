@@ -63,6 +63,40 @@ real=.3;assert(control:on_update());paused=false;real=.31;assert(control:on_upda
 game=102;real=.4;assert(control:on_update());assert(#reports==2 and reports[2].reason=='resume_observed')
 ''')
 
+    def test_transient_pause_recovery_requires_opt_in_and_fresh_settlement(self):
+        self.lua(r'''
+paused=true;start();cfg.recover_transient_pause=true
+assert(submit(1,'pause'));paused=false;real=.05
+assert(control:on_update() and called.pause==0 and #reports==0)
+paused=true;start();assert(submit(1,'pause'));assert(control:on_update() and called.pause==0)
+paused=false;real=.1;assert(control:on_update() and called.pause==1)
+real=.15;assert(control:on_update() and called.pause==1 and #reports==0)
+paused=true;real=.2;assert(control:on_update() and #reports==0)
+real=.25;game=101;assert(control:on_update() and #reports==0)
+real=.32;assert(control:on_update() and #reports==0)
+real=.36;local ok,result=control:on_update()
+assert(ok and result=='confirmed' and #reports==1 and reports[1].reason=='pause_observed')
+assert(called.pause==1)
+''')
+
+    def test_transient_pause_never_repeats_a_call_or_extends_the_deadline(self):
+        self.lua(r'''
+cfg.recover_transient_pause=true
+start();assert(submit(1,'pause') and called.pause==1)
+paused=true;real=.1;assert(control:on_update())
+paused=false;real=.15;assert(control:on_update() and called.pause==1)
+-- A late first call still has the original deadline.
+paused=true;real=0;start();assert(submit(1,'pause'))
+paused=false;real=1.95;assert(control:on_update() and called.pause==2)
+real=2.1;local ok,result=control:on_update()
+assert(not ok and result=='timeout' and called.pause==2)
+-- If the pause clears after expiry, never invoke the engine.
+paused=true;real=0;start();assert(submit(1,'pause'))
+paused=false;real=2.1;ok,result=control:on_update()
+assert(not ok and result=='timeout' and called.pause==2)
+assert(not control:on_update() and called.pause==2)
+''')
+
     def test_save_requires_pause_exclusivity_and_native_event_not_file_confirmation(self):
         self.lua(r'''
 start()

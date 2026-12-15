@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from authority.local_participant_control import LocalParticipantControl, LocalParticipantGroup
+from authority.local_participant_control import LocalParticipantControl, LocalParticipantGroup, LocalParticipantTimeout
 
 
 class LocalParticipantControlTest(unittest.TestCase):
@@ -94,8 +94,9 @@ class LocalParticipantControlTest(unittest.TestCase):
         controller.wait_hook = expire
         with patch.object(controller, 'sock', sock), patch(
                 'authority.local_participant_control.time.monotonic', side_effect=lambda: now):
-            with self.assertRaisesRegex(TimeoutError, 'before command'):
+            with self.assertRaisesRegex(LocalParticipantTimeout, 'before command') as failure:
                 controller.request('resume')
+        self.assertEqual(failure.exception.details['phase'], 'before_dispatch')
         sock.sendto.assert_not_called()
         self.assertTrue(controller.fault)
 
@@ -107,13 +108,44 @@ class LocalParticipantControlTest(unittest.TestCase):
             controller.epoch = 'b' * 32
             controller.peer = peer.getsockname()
             controller.handle = 1
-            with self.assertRaises(TimeoutError):
+            with self.assertRaises(LocalParticipantTimeout) as failure:
                 controller.pause((1,))
+            self.assertEqual(failure.exception.details, {
+                'command': 'pause', 'phase': 'awaiting_receipt', 'game_heartbeats_after_send': 0})
             with self.assertRaises(RuntimeError):
                 controller.resume((1,))
         finally:
             controller.close()
             peer.close()
+
+    def test_running_ui_without_receipt_is_distinct_from_a_silent_game(self):
+        controller = LocalParticipantControl(enabled=True, timeout=1)
+        self.addCleanup(controller.close)
+        controller.epoch = 'b' * 32
+        controller.peer = ('127.0.0.1', 14000)
+        now = 0.0
+        heartbeat = f'HELLO|{controller.lease}|{controller.epoch}'.encode()
+        packets = iter([BlockingIOError(), (heartbeat, controller.peer), (heartbeat, ('127.0.0.1', 14001)),
+                        (heartbeat, controller.peer), socket.timeout()])
+
+        def receive(_size):
+            nonlocal now
+            packet = next(packets)
+            if not isinstance(packet, BlockingIOError):
+                now += .25
+            if isinstance(packet, Exception):
+                raise packet
+            return packet
+
+        sock = Mock(wraps=controller.sock)
+        sock.recvfrom.side_effect = receive
+        sock.sendto = Mock()
+        with patch.object(controller, 'sock', sock), patch(
+                'authority.local_participant_control.time.monotonic', side_effect=lambda: now):
+            with self.assertRaises(LocalParticipantTimeout) as failure:
+                controller.request('pause')
+        self.assertEqual(failure.exception.details['game_heartbeats_after_send'], 2)
+        sock.sendto.assert_called_once()
 
 
 class LocalParticipantGroupTest(unittest.TestCase):

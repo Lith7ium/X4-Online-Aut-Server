@@ -166,8 +166,9 @@ class RecoveryBridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             case=Path(d)/'case'; profile=case/'home/.config/EgoSoft/X4/45841'
             profile.mkdir(parents=True);(profile/'content.xml').write_text('');(profile/'config.xml').write_text('')
-            def fake_install(case,port,lease,epoch,marker_required):
+            def fake_install(case,port,lease,epoch,marker_required,net_module=None):
                 self.assertTrue(marker_required)
+                self.assertIsNone(net_module)
                 lab=case/'extensions/x4_lan_lab';ui=lab/'ui'
                 ui.mkdir(parents=True);(lab/'md').mkdir();(lab/'native').mkdir()
                 (lab/'native/x4lan_net.so').write_bytes(b'')
@@ -189,6 +190,7 @@ class RecoveryBridgeTests(unittest.TestCase):
             self.assertIn("net:send('RECOVERY_READY|'",bridge)
             self.assertIn("net:send('ACTIVATED|'",bridge)
             self.assertNotIn("net:send('HELLO|'",bridge)
+            self.assertNotIn('AUTH_PROVIDER_TIME', bridge)
             self.assertIn("return state=='done' and not failed",recover)
             if shutil.which('luajit'):
                 for f in ('authority_checkpoint_marker_probe.lua','authority_recovery_probe.lua','authority_world_bridge_probe.lua'):
@@ -198,5 +200,13 @@ class RecoveryBridgeTests(unittest.TestCase):
                 subprocess.run(['luajit',str(ROOT/'tests/authority_recovery_bridge_combined.lua'),
                     str(ui/'authority_recovery_probe.lua'),str(ui/'authority_world_bridge_probe.lua')],
                     check=True,capture_output=True)
+                staged_bridge = ui / 'authority_world_bridge_probe.lua'
+                with patch.object(subject.bridge_install, 'install_probe',
+                                  side_effect=lambda *args, **kwargs: staged_bridge.write_text(
+                                      (ROOT/'tools/dev/authority_world_bridge_probe.lua').read_text())):
+                    subject.install_probe(case, profile, 1234, LEASE, EPOCH, time_witness=True)
+                subprocess.run(['luajit', str(ROOT/'tests/authority_recovery_bridge_combined.lua'),
+                                str(ui/'authority_recovery_probe.lua'), str(staged_bridge), 'witness'],
+                               check=True, capture_output=True)
 
 if __name__=='__main__': unittest.main()

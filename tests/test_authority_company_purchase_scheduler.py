@@ -7,6 +7,7 @@ from authority import company_purchase_scheduler as scheduler
 from authority import company_purchase_control as control
 from authority.company_purchase_control import CompanyPurchasePeerLost
 from authority.company_purchase_ledger import CompanyPurchaseLedger
+from authority.company_ships import CompanyShip, SavedStationBerth
 
 
 def order(number):
@@ -164,6 +165,71 @@ class SaleSchedulerTests(unittest.TestCase):
 
 
 class SchedulerTests(unittest.TestCase):
+    def saved_berth_world(self, *, trade='confirmed', seed=None, captain='733', docked=True):
+        undock = Mock()
+        undock.begin.return_value = undock.poll.return_value = None
+        world = world_fixture(self, pilot_count=1, undock=undock)
+        world.peers[1]['company_undock_version'] = 1
+        purchase = order(1)
+        sector, station = purchase['sector'], purchase['station_code']
+        berth = SavedStationBerth(station, 'dock_area', 'external_bay', 'slot_a', seed, '[0x603]')
+        world.reservations[1] = CompanyShip(7354, '[0x101]', sector, None, 'WRN-302', captain,
+                                            saved_berth=berth if docked else None)
+        if trade:
+            world.ledger.begin(7354, 'WRN-302', purchase)
+            receipt = confirmed(purchase) if trade == 'confirmed' else dict(purchase, outcome='unknown')
+            world.ledger.finish(purchase['purchase_id'], receipt)
+        request = dict(request_id='b' * 32, sector=sector, station_code=station,
+                       bay_seed='0', bay_macro='external_bay', dockarea_macro='dock_area')
+        return world, undock, request
+
+    def test_returning_pilot_needs_native_clearance_and_cannot_reuse_the_saved_berth(self):
+        world, undock, request = self.saved_berth_world()
+        second = dict(request, request_id='c' * 32)
+        with patch.object(control, 'poll_company_undock', side_effect=[request, None, second, None]) as exchange:
+            for now in (0, .5, 1):
+                world.step(now)
+            undock.begin.assert_called_once_with(
+                dict(registry_epoch='a' * 32, ship_index=7354, ship_code='WRN-302', captain_seed='733'), request)
+            world.native.begin.assert_not_called()
+            self.assertFalse(world.schedule.before_world_transition())
+            undock.poll.return_value = dict(request, outcome='confirmed')
+            self.assertTrue(world.schedule.before_world_transition())
+            world.step(1.5)
+            self.assertEqual(exchange.call_args.args[4], dict(request, outcome='confirmed'))
+            for now in (2, 2.5, 3):
+                world.step(now)
+            self.assertEqual(exchange.call_args.args[4], dict(second, outcome='refused', reason='purchase_required'))
+            undock.begin.assert_called_once()
+
+    def test_native_berth_refusal_overrides_both_the_save_and_trade_history(self):
+        world, undock, request = self.saved_berth_world(seed='127')
+        request['bay_seed'] = '127'
+        refusal = dict(request, outcome='refused', reason='berth_mismatch')
+        undock.begin.return_value = refusal
+        with patch.object(control, 'poll_company_undock', side_effect=[request, None]) as exchange:
+            for now in (0, .5, 1, 1.5):
+                world.step(now)
+            undock.begin.assert_called_once()
+            self.assertEqual(exchange.call_args.args[4], refusal)
+
+    def test_prior_receipt_or_similar_berth_alone_cannot_dispatch(self):
+        cases = [
+            ({'trade': None}, {}), ({'trade': 'unknown'}, {}), ({'captain': None}, {}),
+            ({'docked': False}, {}), ({'seed': '7'}, {}), ({}, {'bay_seed': '7'}),
+            ({}, {'sector': 'sector_2'}), ({}, {'station_code': 'ABC-123'}),
+            ({}, {'bay_macro': 'other_bay'}), ({}, {'dockarea_macro': 'other_area'}),
+        ]
+        for options, changes in cases:
+            with self.subTest(options=options, changes=changes):
+                world, undock, request = self.saved_berth_world(**options)
+                request.update(changes)
+                with patch.object(control, 'poll_company_undock', side_effect=[request, None]) as exchange:
+                    for now in (0, .5, 1, 1.5):
+                        world.step(now)
+                    self.assertEqual(exchange.call_args.args[4]['outcome'], 'refused')
+                    undock.begin.assert_not_called()
+
     def test_fleet_dispatch_polls_once_then_preserves_target_on_wrong_native_receipt(self):
         from authority import company_fleet_dispatch
         for corrupt in (False, True):

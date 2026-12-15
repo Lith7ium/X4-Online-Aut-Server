@@ -45,11 +45,49 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def install_probe(case, profile, port, lease, epoch, *, early_pause=False, marker_timeout=None):
+def install_time_witness(probe):
+    """Reuse the recovered bridge's clock, engine reader, and native update."""
+    declarations = """local witness_clock, witness_next, witness_game
+local witness_segment = 0
+local function witness_time()
+ if C.IsGamePaused() then
+  witness_game = nil
+  return
+ end
+ local wall = witness_clock()
+ if type(wall) ~= 'number' or not (wall >= 0 and wall < math.huge) then return end
+ if witness_next and wall < witness_next then return end
+ local game = engine.game_time()
+ if type(game) ~= 'number' or not (game >= 0 and game < math.huge) then
+  witness_game = nil
+  return
+ end
+ if not witness_game or game < witness_game then witness_segment = witness_segment + 1 end
+ witness_next, witness_game = wall + 5, game
+ DebugError(string.format('[X4LAN] AUTH_PROVIDER_TIME segment=%d monotonic_s=%.9f game_s=%.9f',
+  witness_segment, wall, game))
+end
+"""
+    probe = replace_once(probe, 'local activated=false\n', 'local activated=false\n' + declarations)
+    socket_start = "  net=checked_control_socket(assert(lib.open('127.0.0.1',cfg.authority_control_port)))\n"
+    probe = replace_once(probe, socket_start, '  witness_clock=lib.monotonic\n' + socket_start)
+    update = ' local ok,reason=bridge:update();assert(ok,reason)\n'
+    return replace_once(probe, update, update + """ if witness_clock and not pcall(witness_time) then
+  witness_clock = nil
+  DebugError('[X4LAN] AUTH_PROVIDER_TIME unavailable')
+ end
+""")
+
+
+def install_probe(case, profile, port, lease, epoch, *, early_pause=False, marker_timeout=None,
+                  time_witness=False, net_module=None):
     """Install modified copies only in a new disposable case."""
     if marker_timeout is not None and (type(marker_timeout) is not int or not 1 <= marker_timeout <= 330):
         raise ValueError('invalid recovery marker timeout')
-    bridge_install.install_probe(case, port, lease, epoch, marker_required=True)
+    if net_module is None:
+        bridge_install.install_probe(case, port, lease, epoch, marker_required=True)
+    else:
+        bridge_install.install_probe(case, port, lease, epoch, marker_required=True, net_module=net_module)
     lab = case/'extensions/x4_lan_lab'; ui = lab/'ui'
     marker = (ROOT/'tools/dev/authority_checkpoint_marker_probe.lua').read_text()
     stored = """RegisterEvent('X4AuthorityCheckpointMarker.Stored',function(_,marker)
@@ -104,6 +142,8 @@ end)
   next_hello=now+.25
  end
 """, '')
+    if time_witness:
+        probe = install_time_witness(probe)
     (ui/'authority_world_bridge_probe.lua').write_text(probe)
     files = [*extension.BASE_UI, 'ui/authority_checkpoint_marker_probe.lua', 'ui/authority_recovery_probe.lua',
              'ui/authority_control_state.lua', 'ui/x4_control_engine.lua', 'ui/local_control_bridge.lua',
@@ -185,7 +225,7 @@ def install_saved_identity_fixture(case, data):
     return target
 
 
-def acquire_lock_with_handlers(handlers, lockbox, uid, gid):
+def acquire_lock_with_handlers(handlers, lockbox, uid, gid, *, path=None):
     """Record the lock before delivering signals; caller owns cleanup in finally."""
     signals=(signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     for number in signals:
@@ -194,7 +234,7 @@ def acquire_lock_with_handlers(handlers, lockbox, uid, gid):
     def remember(number, _frame): deferred[0]=deferred[0] or number
     try:
         for number in signals: previous[number]=signal.signal(number, remember)
-        fd, info = live.create_lock_target(snapshot.LOCK_TARGET, uid, gid)
+        fd, info = live.create_lock_target(snapshot.LOCK_TARGET if path is None else path, uid, gid)
         lockbox.append((fd,info))
     finally:
         for number, handler in previous.items(): signal.signal(number,handler)

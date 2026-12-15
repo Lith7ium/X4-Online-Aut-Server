@@ -42,6 +42,7 @@ class LocalControlBridge:
         self._marker_required = marker_required
         self._marker_script = marker_script
         self._pending_marker = None
+        self._verified_publication = None
         profile = Path(profile)
         if profile.is_symlink() or profile.name != '45841' or not profile.is_dir():
             raise ValueError('isolated 45841 profile required')
@@ -119,6 +120,7 @@ class LocalControlBridge:
         self._request('resume', 'confirmed')
 
     def save(self):
+        self._verified_publication = None
         marker = secrets.token_hex(16) if self._marker_required else None
         number = self._request('save', 'native_event_only', marker=marker)
         self._pending_save = number
@@ -128,6 +130,11 @@ class LocalControlBridge:
     @property
     def pending_marker(self):
         return self._pending_marker
+
+    def verified_publication_marker(self, checkpoint, script_name):
+        """Match a prior XML check. The caller must independently verify the current bytes."""
+        return (not self._poisoned and self._pending_save is None
+                and self._verified_publication == (checkpoint, script_name))
 
     def checkpoint_published(self, checkpoint):
         number = self._pending_save
@@ -144,11 +151,14 @@ class LocalControlBridge:
                 or evidence.save_name != expected):
             raise ValueError('published checkpoint identity mismatch')
         if self._pending_marker is not None:
-            verify_saved_marker(checkpoint, self._pending_marker,
-                                script_name=self._marker_script, cue_name='MarkerState')
+            if verify_saved_marker(checkpoint, self._pending_marker,
+                                   script_name=self._marker_script, cue_name='MarkerState') is not True:
+                raise ValueError('published checkpoint marker not verified')
         self._poisoned = False
         prefix = f'{self._lease}|{self._epoch}|{number}'
         self._exchange(f'VERIFY|{prefix}', f'VERIFIED|{prefix}')
+        if self._pending_marker is not None:
+            self._verified_publication = checkpoint, self._marker_script
         self._pending_save = None
         self._pending_marker = None
         return True

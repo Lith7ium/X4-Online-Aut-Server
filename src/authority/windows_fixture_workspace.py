@@ -16,22 +16,58 @@ https://learn.microsoft.com/windows-server/administration/windows-commands/taskl
 import csv
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 
 from authority.file_fingerprints import fingerprint
+from authority.client_seat_overlay import COMPANY_COCKPIT_HEALTH_MD
+from authority.company_radar_contact_scene import radar_contact_action_template, render_radar_contact_action
+from authority.windows_stock_build import WindowsExecutableMismatch, verify_stock_steam_build
 from lockstep.launcher import game, profile, steam
 
 
 PROFILE_ID = profile.CAPTURE_PROFILE
 MAX_LOG_BYTES = 8 << 20
 _EXTENSION_ID = 'x4_lan_lab'
+_MENU_EXTENSION_ID = 'x4_authority_multiplayer_menu'
+_MENU_DESCRIPTOR = Path('ui/session_descriptor.lua')
+_MENU_HEALTH = Path('md/company_cockpit_health.xml')
+_MENU_RADAR_PLACEMENT = Path('md/company_radar_contact_action.xml')
+_MENU_COCKPIT_CROSSING = Path('md/company_cockpit_crossing.xml')
+_HEALTH_LEASE = b'__COCKPIT_HEALTH_LEASE__'
+_COCKPIT_CROSSING_NONCE = b'__COCKPIT_CROSSING_NONCE__'
 _SAVE_NAME = 'save_009.xml.gz'
 _SID = re.compile(r'S-1-(?:[0-9]+-){1,14}[0-9]+\Z', re.IGNORECASE)
+
+
+def verify_windows_executable(game_directory, stock_steam_build=None):
+    """Check the selected stock build or use the legacy launcher's exact pin."""
+    if stock_steam_build is not None:
+        return verify_stock_steam_build(game_directory, stock_steam_build)
+    try:
+        game.verify_exe(game_directory)
+    except SystemExit:
+        executable = game_directory / 'X4.exe'
+        try:
+            with executable.open('rb') as stream:
+                size = os.fstat(stream.fileno()).st_size
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            installed = f'The installed X4.exe is {size} bytes with SHA-256 {digest}.'
+        except OSError:
+            installed = 'Could not read the installed executable size and SHA-256.'
+        raise WindowsExecutableMismatch(
+            'This kit requires the pinned Windows X4.exe from Steam build 23660954. '
+            'The X4 9.00 version label alone is insufficient. '
+            f'{installed} Ask the test organizer for a kit verified with your installed build.'
+        ) from None
+    return game.EXE_SHA256
 
 
 def _is_windows():
@@ -193,8 +229,16 @@ class WindowsFixtureWorkspace:
 
     def __init__(self, game_directory, view_directory, run_directory, *,
                  base_game_only=False, fresh_company_profile=False,
-                 use_pilot_graphics=False, graphics_config=None):
+                 use_pilot_graphics=False, graphics_config=None, menu_profile=False, stock_steam_build=None):
+        if stock_steam_build is not None and not menu_profile:
+            raise ValueError('a stock Steam build selection requires a multiplayer menu profile')
+        self.stock_steam_build = stock_steam_build
         self.base_game_only = base_game_only
+        self.menu_profile = menu_profile
+        self.extension_id = _MENU_EXTENSION_ID if menu_profile else _EXTENSION_ID
+        self._menu_inputs = {}
+        self._menu_health = self._menu_radar_placement = None
+        self._menu_cockpit_crossing = None
         self.fresh_company_profile = fresh_company_profile
         self.use_pilot_graphics = use_pilot_graphics
         self.graphics_config = graphics_config
@@ -239,7 +283,7 @@ class WindowsFixtureWorkspace:
         if not self.fresh_company_profile and _exists(capture_directory):
             raise FileExistsError(str(capture_directory))
         _check_disjoint((game_root, documents_root, self.view_directory, self.run_directory))
-        game.verify_exe(game_root)
+        verify_windows_executable(game_root, self.stock_steam_build)
         game_drive = os.path.splitdrive(str(game_root))[0].casefold()
         view_drive = os.path.splitdrive(str(self.view_directory))[0].casefold()
         if game_drive != view_drive:
@@ -249,12 +293,12 @@ class WindowsFixtureWorkspace:
         profile_options = {}
         if self.use_pilot_graphics:
             account_id = _active_steam_account_id() if self.graphics_config is None else None
-            profile_options['graphics_xml'] = profile.human_graphics_xml(
+            profile_options = profile.human_pilot_options(
                 documents_root, source=self.graphics_config, account_id=account_id)
 
         # From here onward, failures intentionally leave owned partial artifacts.
         self._state = 'preparing'
-        extension_ids = {_EXTENSION_ID}
+        extension_ids = {self.extension_id}
         if not self.base_game_only:
             extension_ids.update(game.dlc_ids(game_root))
         extension_ids = sorted(extension_ids)
@@ -271,15 +315,18 @@ class WindowsFixtureWorkspace:
         self.save_dir = self.profile_directory / 'save'
         _ordinary(self.profile_directory, directory=True)
         _ordinary(self.save_dir, directory=True)
-        for name in ('config.xml', 'content.xml'):
+        settings = ['config.xml', 'content.xml']
+        if 'inputmap_xml' in profile_options:
+            settings.append('inputmap.xml')
+        for name in settings:
             _ordinary(self.profile_directory / name, directory=False)
         _restrict_directory(self.profile_directory, sid)
         _restrict_directory(self.save_dir, sid)
-        for name in ('config.xml', 'content.xml'):
+        for name in settings:
             _restrict_file(self.profile_directory / name, sid)
         self._initial_settings = {
             self.profile_directory / name: _read_small_file(self.profile_directory / name)
-            for name in ('config.xml', 'content.xml')
+            for name in settings
         }
 
         view_options = {'base_game_only': True} if self.base_game_only else {}
@@ -331,11 +378,11 @@ class WindowsFixtureWorkspace:
                 if not self.base_game_only and (game_root / 'extensions').is_dir():
                     expected_dlcs.update(child.name for child in (game_root / 'extensions').glob('ego_dlc_*')
                                          if child.is_dir())
-                allowed = expected_dlcs | ({_EXTENSION_ID} if allow_fixture else set())
+                allowed = expected_dlcs | ({self.extension_id} if allow_fixture else set())
                 if set(children) != allowed:
                     raise ValueError('game DLC links differ from source')
                 if allow_fixture:
-                    _directory_identity(self.view / 'extensions' / _EXTENSION_ID)
+                    _directory_identity(self.view / 'extensions' / self.extension_id)
                 entries['extensions'] = (_entry_observation(entry), children)
             else:
                 entries[entry.name] = _entry_observation(entry)
@@ -367,7 +414,7 @@ class WindowsFixtureWorkspace:
             raise RuntimeError('prepared workspace and one overlay manifest required')
         if _exists(self.log_path):
             raise ValueError('unexpected X4 log before process start')
-        extension_root = self.view / 'extensions' / _EXTENSION_ID
+        extension_root = self.view / 'extensions' / self.extension_id
         manifest = {}
         for relative, expected_hash in hashes.items():
             if (type(relative) is not str or not relative or '\\' in relative or
@@ -382,13 +429,16 @@ class WindowsFixtureWorkspace:
             if digest != expected_hash:
                 raise ValueError('fixture overlay file differs from manifest')
             manifest[path] = (identity, expected_hash)
-        config = extension_root / 'ui' / 'config.lua'
+        config_name = 'controller_config.lua' if self.menu_profile else 'config.lua'
+        config = extension_root / 'ui' / config_name
         if config not in manifest:
             raise ValueError('fixture config is missing from overlay manifest')
         save_files = list(self.save_dir.iterdir())
-        if len(save_files) != 1 or save_files[0].name != _SAVE_NAME:
+        if self.menu_profile:
+            if save_files:
+                raise ValueError('private menu profile must start without saves')
+        elif len(save_files) != 1 or save_files[0].name != _SAVE_NAME:
             raise ValueError('exactly one staged fixture save is required')
-        save_identity = _ordinary(save_files[0], directory=False)
         overlay_directory_pins = self._capture_fixture_tree(extension_root, manifest)
         view_entries = self._capture_view_entries(self.game_directory, allow_fixture=True)
         old_extensions, current_extensions = self._view_entries['extensions'], view_entries['extensions']
@@ -403,7 +453,8 @@ class WindowsFixtureWorkspace:
         for path, expected in self._initial_settings.items():
             if _read_small_file(path) != expected:
                 raise ValueError('profile settings changed before launch')
-        self._file_pins[save_files[0]] = save_identity
+        if save_files:
+            self._file_pins[save_files[0]] = _ordinary(save_files[0], directory=False)
         self._overlay_directory_pins = overlay_directory_pins
         self._manifest = manifest
         self._view_entries = view_entries
@@ -411,14 +462,210 @@ class WindowsFixtureWorkspace:
         self.guard()
         return True
 
+    def menu_descriptor_temp_directory(self, destination):
+        """Return the pinned same-volume container outside the game's manifest."""
+        if not self.menu_profile or self._state != 'registered':
+            raise RuntimeError('registered menu workspace required')
+        expected = self.view / 'extensions' / self.extension_id / _MENU_DESCRIPTOR
+        if destination != expected or destination in self._manifest or _exists(destination):
+            raise ValueError('unexpected private menu descriptor destination')
+        self.guard()
+        container = self.view_directory
+        if (self.view != container / 'game' or container not in self._directory_pins
+                or self._directory_pins[container][0] != self._overlay_directory_pins[expected.parent][0]):
+            raise RuntimeError('private menu descriptor requires a pinned same-volume container')
+        return container
+
+    def register_menu_input(self, path):
+        """Pin one sidecar-created save or session descriptor in the already owned view."""
+        if not self.menu_profile or self._state != 'registered':
+            raise RuntimeError('registered menu workspace required')
+        self._check_pins()
+        descriptor = self.view / 'extensions' / self.extension_id / _MENU_DESCRIPTOR
+        if path not in (self.save_dir / _SAVE_NAME, descriptor) or path in self._menu_inputs:
+            raise ValueError('unexpected private menu input')
+        identity = _ordinary(path, directory=False)
+        if path == descriptor:
+            data = _read_small_file(path)
+            self._manifest[path] = (identity, hashlib.sha256(data).hexdigest())
+        else:
+            path.chmod(stat.S_IREAD)
+            observed = _ordinary(path, directory=False)
+            if identity[:2] != observed[:2]:
+                raise RuntimeError('private staged save was replaced')
+            identity = observed
+            self._file_pins[path] = identity
+        self._menu_inputs[path] = identity
+        self.guard()
+
+    def publish_menu_descriptor(self, temporary, destination):
+        """Publish the staged descriptor and undo our publication if pinning fails."""
+        if (temporary.parent != self.menu_descriptor_temp_directory(destination)
+                or not temporary.name.startswith('.session-') or temporary.lstat().st_nlink != 1):
+            raise ValueError('unexpected private menu descriptor staging path')
+        identity = _ordinary(temporary, directory=False)
+        body = _read_small_file(temporary)
+        os.replace(temporary, destination)
+        self._verify_menu_replacement(destination, identity, body)
+        try:
+            self.register_menu_input(destination)
+        except BaseException:
+            try:
+                self._check_pins()
+                self._verify_menu_replacement(destination, identity, body)
+                destination.chmod(stat.S_IREAD | stat.S_IWRITE)
+                destination.unlink()
+                self._menu_inputs.pop(destination, None)
+                self._manifest.pop(destination, None)
+            except BaseException:
+                self._state = 'poisoned'
+                raise
+            raise
+
+    def _verify_menu_replacement(self, path, identity, expected):
+        """Reopen only our renamed file, allowing a brief Windows sharing lock."""
+        try:
+            for attempt in range(3):
+                try:
+                    if _directory_identity(path.parent) != self._overlay_directory_pins[path.parent]:
+                        raise RuntimeError('private menu replacement directory changed')
+                    observed = _ordinary(path, directory=False)
+                    if (observed[:2] != identity[:2] or path.lstat().st_nlink != 1
+                            or _read_small_file(path) != expected or _ordinary(path, directory=False) != observed):
+                        raise RuntimeError('private menu replacement changed')
+                    return observed
+                except OSError as error:
+                    if (attempt == 2 or not (isinstance(error, PermissionError)
+                                             or getattr(error, 'winerror', None) in (32, 33))):
+                        raise
+                    time.sleep(.05)
+        except BaseException as error:
+            self._state = 'poisoned'
+            if not isinstance(error, Exception):
+                raise
+            raise RuntimeError('private menu replacement could not be verified; workspace locked') from error
+
+    def arm_menu_cockpit_health(self, nonce):
+        """Replace only the registered canonical health MD for this admission."""
+        if not self.menu_profile or self._state != 'registered' or self._menu_health is not None:
+            raise RuntimeError('unarmed registered menu workspace required')
+        if type(nonce) is not str or not re.fullmatch(r'[0-9a-f]{32}', nonce):
+            raise ValueError('invalid private cockpit health nonce')
+        template = (Path(__file__).resolve().parents[2] / COMPANY_COCKPIT_HEALTH_MD).read_bytes()
+        if template.count(_HEALTH_LEASE) != 1:
+            raise ValueError('unexpected private cockpit health template')
+        armed = template.replace(_HEALTH_LEASE, nonce.encode('ascii'))
+        receipt = object()
+        self._replace_menu_md(_MENU_HEALTH, template, armed)
+        self._menu_health = receipt, template, armed
+        return receipt
+
+    def clear_menu_cockpit_health(self, receipt):
+        if self._menu_health is None or self._menu_health[0] is not receipt:
+            raise ValueError('private cockpit health belongs to another attempt')
+        _, template, armed = self._menu_health
+        self._replace_menu_md(_MENU_HEALTH, armed, template)
+        self._menu_health = None
+
+    def arm_menu_radar_placement(self, nonce):
+        """Arm only the registered canonical radar MD for this admission."""
+        if not self.menu_profile or self._state != 'registered' or self._menu_radar_placement is not None:
+            raise RuntimeError('unarmed registered menu workspace required')
+        template = radar_contact_action_template()
+        armed = render_radar_contact_action(nonce)
+        receipt = object()
+        self._replace_menu_md(_MENU_RADAR_PLACEMENT, template, armed)
+        self._menu_radar_placement = receipt, template, armed
+        return receipt
+
+    def clear_menu_radar_placement(self, receipt):
+        if self._menu_radar_placement is None or self._menu_radar_placement[0] is not receipt:
+            raise ValueError('private radar placement belongs to another attempt')
+        _, template, armed = self._menu_radar_placement
+        self._replace_menu_md(_MENU_RADAR_PLACEMENT, armed, template)
+        self._menu_radar_placement = None
+
+    def arm_menu_cockpit_crossing(self, nonce):
+        """Bind the registered crossing MD to this admission's motion nonce."""
+        if not self.menu_profile or self._state != 'registered' or self._menu_cockpit_crossing is not None:
+            raise RuntimeError('unarmed registered menu workspace required')
+        if type(nonce) is not str or not re.fullmatch(r'[0-9a-f]{32}', nonce):
+            raise ValueError('invalid private cockpit crossing nonce')
+        template = (Path(__file__).resolve().parent / _MENU_COCKPIT_CROSSING).read_bytes()
+        if template.count(_COCKPIT_CROSSING_NONCE) != 1:
+            raise ValueError('unexpected private cockpit crossing template')
+        armed = template.replace(_COCKPIT_CROSSING_NONCE, nonce.encode('ascii'))
+        receipt = object()
+        self._replace_menu_md(_MENU_COCKPIT_CROSSING, template, armed)
+        self._menu_cockpit_crossing = receipt, template, armed
+        return receipt
+
+    def clear_menu_cockpit_crossing(self, receipt):
+        if self._menu_cockpit_crossing is None or self._menu_cockpit_crossing[0] is not receipt:
+            raise ValueError('private cockpit crossing belongs to another attempt')
+        _, template, armed = self._menu_cockpit_crossing
+        self._replace_menu_md(_MENU_COCKPIT_CROSSING, armed, template)
+        self._menu_cockpit_crossing = None
+
+    def _replace_menu_md(self, relative, expected, replacement):
+        if relative not in (_MENU_HEALTH, _MENU_RADAR_PLACEMENT, _MENU_COCKPIT_CROSSING):
+            raise ValueError('unsupported private menu MD asset')
+        self.guard()
+        extension = self.view / 'extensions' / self.extension_id
+        if _exists(extension / _MENU_DESCRIPTOR):
+            raise RuntimeError('withdraw the current menu descriptor before altering private menu MD')
+        path = extension / relative
+        pin = self._manifest.get(path)
+        if (pin is None or path.lstat().st_nlink != 1 or pin[1] != hashlib.sha256(expected).hexdigest()
+                or _read_small_file(path) != expected):
+            raise ValueError('private menu MD differs from its manifest')
+        if self._directory_pins[self.view_directory][0] != self._overlay_directory_pins[path.parent][0]:
+            raise RuntimeError('private menu MD requires a pinned same-volume container')
+        with tempfile.NamedTemporaryFile(dir=self.view_directory, prefix='.menu-md-', delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(replacement)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                _restrict_file(temporary, self._sid)
+                identity = _ordinary(temporary, directory=False)
+                self.guard()
+                if _read_small_file(path) != expected or _read_small_file(temporary) != replacement:
+                    raise ValueError('private menu MD changed before replacement')
+                os.replace(temporary, path)
+                installed = self._verify_menu_replacement(path, identity, replacement)
+                self._manifest[path] = installed, hashlib.sha256(replacement).hexdigest()
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def remove_menu_input(self, path):
+        """Withdraw only an input installed for this attempt."""
+        if not self.menu_profile or self._state != 'registered':
+            raise RuntimeError('registered menu workspace required')
+        if path not in self._menu_inputs:
+            return
+        self.guard()
+        if _ordinary(path, directory=False) != self._menu_inputs[path]:
+            raise RuntimeError('private menu input changed')
+        # Windows opens staged data read-only. Only remove the private known inode.
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        path.unlink()
+        self._menu_inputs.pop(path)
+        self._manifest.pop(path, None)
+        self._file_pins.pop(path, None)
+        self.guard()
+
     def guard(self):
         """Check sampled directory, view, manifest, and staged-save identities."""
+        if self._state == 'poisoned':
+            raise RuntimeError('workspace locked after an unverifiable menu replacement')
         if self._state not in ('prepared', 'registered'):
             raise RuntimeError('workspace is not guardable')
         self._check_pins()
         if self._manifest is not None:
             current_directories = self._capture_fixture_tree(
-                self.view / 'extensions' / _EXTENSION_ID, self._manifest)
+                self.view / 'extensions' / self.extension_id, self._manifest)
             if current_directories != self._overlay_directory_pins:
                 raise RuntimeError('fixture overlay tree changed')
             for path, expected in self._overlay_directory_pins.items():
@@ -438,6 +685,20 @@ class WindowsFixtureWorkspace:
         if self._state not in ('prepared', 'registered'):
             raise RuntimeError('workspace log is unavailable')
         self.guard()
+        return self._read_log_snapshot()
+
+    def read_menu_log(self):
+        """Check the retained log and all its ancestors between scheduled menu tree inspections."""
+        if not self.menu_profile or self._state != 'registered':
+            raise RuntimeError('registered menu workspace required')
+        if self._log_file is None:
+            return self.read_log()
+        for directory in self.log_path.parents:
+            if _directory_identity(directory) != self._directory_pins.get(directory):
+                raise RuntimeError('workspace log directory identity changed')
+        return self._read_log_snapshot()
+
+    def _read_log_snapshot(self):
         if self._log_file is None:
             try:
                 path_info = self.log_path.lstat()
@@ -483,7 +744,8 @@ class WindowsFixtureWorkspace:
                 _file_identity(path_after) != self._log_identity or
                 not snapshot.startswith(self._log_snapshot)):
             raise RuntimeError('X4 log changed or shrunk while reading')
-        if snapshot == self._log_snapshot:
+        # The complete retained prefix has already matched above.
+        if len(snapshot) == len(self._log_snapshot):
             return self._log_snapshot
         self._log_snapshot = snapshot
         return snapshot
@@ -528,11 +790,12 @@ class WindowsFixtureWorkspace:
         The caller must invoke this only after X4 never started or its owned
         process cleanup was confirmed. This method cannot prove that condition.
         """
-        if self._state == 'prepared':
+        if self._state in ('prepared', 'poisoned'):
             return False
         if self._state != 'registered':
             raise RuntimeError('registered workspace required')
-        config = self.view / 'extensions' / _EXTENSION_ID / 'ui' / 'config.lua'
+        config_name = 'controller_config.lua' if self.menu_profile else 'config.lua'
+        config = self.view / 'extensions' / self.extension_id / 'ui' / config_name
         expected = self._manifest.get(config)
         if expected is None:
             raise RuntimeError('pinned fixture config missing')
@@ -543,6 +806,27 @@ class WindowsFixtureWorkspace:
         self._manifest.pop(config)
         self._state = 'redacted'
         return True
+
+    def write_pilot_result(self, result):
+        """Publish the complete pilot result only in the retained owned run directory."""
+        if self._state != 'closed' or self.run_directory not in self._directory_pins:
+            raise RuntimeError('closed owned pilot run directory required')
+        directories = (self.run_directory, *self.run_directory.parents)
+        if any(_directory_identity(path) != self._directory_pins[path] for path in directories):
+            raise RuntimeError('pilot run directory identity changed')
+        report = self.run_directory / 'result.json'
+        with tempfile.TemporaryDirectory(dir=self.run_directory) as staging:
+            candidate = Path(staging) / 'result.json'
+            with candidate.open('x', encoding='utf-8') as output:
+                json.dump(result, output, indent=2, allow_nan=False)
+                output.write('\n')
+            if any(_directory_identity(path) != self._directory_pins[path] for path in directories):
+                raise RuntimeError('pilot run directory identity changed')
+            # Publish atomically and fail if a file already occupies the name.
+            if os.name == 'nt':
+                candidate.rename(report)
+            else:
+                os.link(candidate, report)
 
     def close(self):
         """Close only this workspace's retained log handle; preserve all artifacts."""

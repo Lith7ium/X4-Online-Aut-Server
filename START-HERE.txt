@@ -1,0 +1,46 @@
+X4 Online | Internal Windows pilot test
+
+Ask the organizer for the matching diagnostic ZIP, its SHA-256, the server
+address and port, and its certificate fingerprint. A password is needed if
+the organizer set one.
+
+1. Compare the ZIP's SHA-256 to the value supplied by the organizer.
+   Extract all files into a writable folder.
+2. Start Steam, confirm Python 3.11 or later is available as "python", and
+   close X4. The default launcher expects Steam build 23660954.
+   For an internal test on build 27093066, open PowerShell in the extracted
+   folder and run ".\Join-Pilot.ps1 -StockSteamBuild 27093066" instead of
+   double-clicking in step 3. Add any test options supplied by the organizer.
+   If your copy of X4 9.00 has a different executable, give the organizer
+   the file size and SHA-256 printed by the launcher. An existing
+   Documents/Egosoft/X4 folder from your normal installation is required.
+3. Double-click X4 Multiplayer.cmd in the extracted folder. The normal
+   clickable kit includes a verified network DLL listed in BUILD.json.
+   If Windows has marked the verified archive as downloaded and blocks the
+   local scripts, select Unblock in the ZIP's Properties and extract again.
+   Follow any execution policy enforced by your administrator.
+
+4. In the launched X4 main menu, choose Multiplayer. Enter the address and
+   port, then the password if required. Compare the first certificate
+   fingerprint with the organizer's before confirming it. Choose a free ship.
+   Use X4's Return to Start Menu to leave the session and stay in the same game
+   process. Exit X4 normally when finished.
+
+This mode runs a separate, multiplayer-enabled X4 profile and view. Opening
+X4 normally through Steam uses your stock profile and lacks the private
+multiplayer companion. The launcher retains the test profile and run output.
+If Steam discovery fails, pass -Game with the full installed folder path.
+Use -WorkRoot for an existing writable folder on the game's drive. If needed,
+-GraphicsConfig accepts the full path to your normal X4 config.xml for a
+read-only graphics settings import.
+
+For organizer diagnostics, open PowerShell in this folder and use Join-Pilot.ps1.
+A source-only ZIP with a null network_dll in BUILD.json needs the matching DLL
+and its independently supplied SHA-256 passed with -NetworkDll and
+-NetworkDllSha256. The invitation-based Company motion and cockpit playback
+test is also available.
+
+   .\Join-Pilot.ps1 -ConnectionFile 'C:\X4 Test\connection.json'
+
+The advanced entry point is .\tools\run_authority_windows_client.ps1.
+See docs/AUTHORITY-WINDOWS-CLIENT-PACKAGE.md for other test modes.

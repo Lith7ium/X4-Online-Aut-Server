@@ -4,7 +4,9 @@ import argparse
 import ast
 import gzip
 import hashlib
+import json
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -25,6 +27,8 @@ REQUIRED = {
     'src/authority/lua/replica_motion_binding.lua',
     'tools/dev/authority_company_pose_overlay.py',
     'tools/dev/authority_company_pose_trial.py',
+    'tools/dev/authority_company_radar_contact_resolver.xml',
+    'tools/dev/authority_company_radar_contact_action.xml',
     'tools/dev/authority_company_shuttle_pair.py',
     'tools/dev/authority_company_shuttle_pair.lua',
     'tools/dev/authority_company_shuttle_create.xml',
@@ -64,6 +68,7 @@ REQUIRED = {
     'tools/dev/authority_identity_fixture.xml',
     'tools/dev/authority_loopback_simulated_client.py',
     'tools/dev/authority_provider_server.py',
+    'tools/dev/authority_provider_net_module.py',
     'tools/dev/authority_registered_npc_source.py',
     'tools/dev/authority_registered_npc_source.lua',
     'tools/dev/authority_saved_replica_control.xml',
@@ -72,6 +77,8 @@ REQUIRED = {
     'tools/run_authority_server.sh',
     'tools/run_authority_client.sh',
     'tools/dev/authority_linux_player_client.py',
+    'tools/dev/authority_linux_menu_sessions.py',
+    'tools/dev/authority_menu_same_process.py',
     'tools/dev/authority_recovered_loopback_server.py',
     'tools/dev/authority_recovered_tls_gateway.py',
     'tools/dev/authority_checkpoint_marker_probe.lua',
@@ -94,6 +101,14 @@ REQUIRED = {
     'tools/dev/native_gate_snapshot.lua',
 }
 SUPPORT = {
+    'tools/run_authority_container.py',
+    'tools/dev/authority_container_history.py',
+    'tools/hosting_trial/Containerfile',
+    'tools/hosting_trial/CONTAINER-INTERNAL.md',
+    'tools/run_authority_pilot.py',
+    'X4 Multiplayer.desktop',
+    'docs/AUTHORITY-NATIVE-CLIENT.md',
+    'docs/AUTHORITY-PVP-SHIELD-TRIAL.md',
     'tools/make_authority_server_package.py',
     'tools/dev/authority_combat_capture_receipt.py',
     'tools/dev/authority_combat_hit_evidence.py',
@@ -151,26 +166,47 @@ def select_paths(commit):
     return sorted(paths)
 
 
-def build(revision, output):
+def build_native_udp(commit, directory):
+    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
+        raise ValueError('building the native provider UDP module requires Linux x86-64')
+    source = git('show', f'{commit}:src/native/net.c')
+    (directory / 'net.c').write_bytes(source)
+    subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+                    'net.c', '-ldl', '-o', 'x4lan_net.so'], cwd=directory, check=True)
+    module = directory / 'x4lan_net.so'
+    manifest = directory / 'x4lan_net.build.json'
+    manifest.write_text(json.dumps({
+        'module_sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
+        'source_sha256': hashlib.sha256(source).hexdigest(),
+    }, sort_keys=True) + '\n', encoding='ascii')
+    return module, manifest
+
+
+def build(revision, output, *, prebuild_net=False):
     commit = git('rev-parse', '--verify', '--end-of-options', revision + '^{commit}').decode('ascii').strip()
     paths = select_paths(commit)
     if output.exists() or output.is_symlink():
         raise FileExistsError(f'output already exists: {output}')
 
-    with tempfile.NamedTemporaryFile(prefix='.authority-package-', dir=output.parent, delete=False) as target:
-        temporary = Path(target.name)
-        try:
-            with subprocess.Popen(['git', 'archive', '--format=tar', '--prefix=' + PREFIX,
-                                   commit, '--', *paths], cwd=ROOT, stdout=subprocess.PIPE) as archive:
-                with gzip.GzipFile(filename='', mode='wb', compresslevel=1, fileobj=target, mtime=0) as compressed:
-                    shutil.copyfileobj(archive.stdout, compressed)
-                if archive.wait() != 0:
-                    raise RuntimeError('git archive failed')
-            target.flush()
-            os.fsync(target.fileno())
-            os.link(temporary, output)
-        finally:
-            temporary.unlink()
+    with tempfile.TemporaryDirectory(prefix='authority-net-build-') as scratch:
+        extra = []
+        if prebuild_net:
+            files = build_native_udp(commit, Path(scratch))
+            extra = ['--prefix=' + PREFIX + 'native/', *(f'--add-file={path}' for path in files)]
+        command = ['git', 'archive', '--format=tar', *extra, '--prefix=' + PREFIX, commit, '--', *paths]
+        with tempfile.NamedTemporaryFile(prefix='.authority-package-', dir=output.parent, delete=False) as target:
+            temporary = Path(target.name)
+            try:
+                with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE) as archive:
+                    with gzip.GzipFile(filename='', mode='wb', compresslevel=1, fileobj=target, mtime=0) as compressed:
+                        shutil.copyfileobj(archive.stdout, compressed)
+                    if archive.wait() != 0:
+                        raise RuntimeError('git archive failed')
+                target.flush()
+                os.fsync(target.fileno())
+                os.link(temporary, output)
+            finally:
+                temporary.unlink()
     with output.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     return commit, digest
@@ -180,9 +216,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ref', default='HEAD', help='commit or ref to package')
     parser.add_argument('--out', type=Path, required=True, help='new .tar.gz file in an existing directory')
+    parser.add_argument('--prebuild-net', action='store_true',
+                        help='include the native Linux x86-64 provider UDP module built from the selected commit')
     args = parser.parse_args()
     try:
-        commit, digest = build(args.ref, args.out)
+        commit, digest = build(args.ref, args.out, prebuild_net=args.prebuild_net)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'{error}\n')
     print(f'Commit {commit}\nSHA-256 {digest}\n{args.out}')

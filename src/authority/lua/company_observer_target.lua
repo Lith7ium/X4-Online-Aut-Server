@@ -1,4 +1,4 @@
--- Read-only registry binding for a locally observed Company hull.
+-- Read-only registry binding for a Company hull or an explicitly selected map NPC.
 local M = {}
 local SCREEN = 'X4AuthorityCompanyObserverTarget'
 local INTERVAL, FRESHNESS = .15, .4
@@ -105,6 +105,11 @@ function M.new(pinned, own_index, engine)
             and row.index == index and row.actor == actor and row.code == code
     end
 
+    function api:suspend()
+        pending, observed, next_poll = nil, nil, nil
+        if engine.on_suspend then pcall(engine.on_suspend) end
+    end
+
     function api:close()
         closed, pending, observed = true, nil, nil
     end
@@ -192,7 +197,12 @@ local function new_x4(pinned, own_index, registry_ready, map_target)
         local ship_ref, sector_ref = native_ref(actor), native_ref(space)
         if not ship_ref or not sector_ref then return nil end
         local owner, known, radar, stored = GetComponentData(ship_ref, 'owner', 'isknown', 'isradarvisible', 'isinternallystored')
-        if owner ~= 'player' or known ~= true or stored ~= false or (mode ~= 'map' and radar ~= true) then return nil end
+        if known ~= true or stored ~= false or (mode ~= 'map' and radar ~= true) then return nil end
+        if owner ~= 'player' then
+            if mode ~= 'map' or type(owner) ~= 'string' or owner == '' then return nil end
+            local pilot, assigned, ai = GetComponentData(ship_ref, 'pilot', 'assignedpilot', 'assignedaipilot')
+            if not (pilot or assigned or ai) then return nil end
+        end
         if (mode == 'hud' and not C.GetComponentScreenPosition(actor, 32, 32).onScreen)
                 or (mode == 'hudmap' and not within_cockpit_radar(cockpit, actor)) then return nil end
         local sector = GetComponentData(sector_ref, 'macro')
@@ -217,6 +227,7 @@ local function new_x4(pinned, own_index, registry_ready, map_target)
     return M.new(pinned, own_index, {
         scope = map_target and 'm' or 'h',
         clock = GetCurRealTime, target = target, parse_actor = resolve.parse_hex,
+        on_suspend = function() last_hud_target = nil end,
         confirm = function(value)
             if value.mode == 'hud' then last_hud_target = value end
         end,

@@ -14,6 +14,8 @@ function M.new(config,engine,report)
  end
  local timeout=config.timeout_seconds or 30
  local settle=config.pause_settle_seconds or .1
+ assert(config.recover_transient_pause==nil or type(config.recover_transient_pause)=='boolean', 'invalid pause recovery option')
+ local recover_transient_pause=config.recover_transient_pause==true
  assert(config.enable_verified_reuse==nil or type(config.enable_verified_reuse)=='boolean', 'invalid save reuse option')
  local reusable=config.enable_verified_reuse==true
  if reusable then assert(#expected_epoch<=64,'epoch too long for a checkpoint title') end
@@ -53,6 +55,13 @@ function M.new(config,engine,report)
   if not ok_ready or ready~=true or not ok_paused or type(paused)~='boolean' or not ok_time or not finite(time) or time<0 then return nil end
   return {paused=paused,time=time}
  end
+ local function issue_pause()
+  pending.pause_deferred=false
+  local ok=invoke('pause')
+  if not ok then finish('failed','pause_call');return false,'pause_call' end
+  if failed then return false,'foreign_save_event' end
+  return true,'pending'
+ end
  function state:submit(owner,epoch,id,op,params)
   if reporting then return false,'reentrant_report' end
   if owner~=expected_owner or epoch~=expected_epoch then return false,'owner_or_epoch' end
@@ -85,11 +94,9 @@ function M.new(config,engine,report)
   pending={id=id,op=op,deadline=t+timeout,start_time=observation.time}
   if op=='pause' then
    paused_confirmed=false;paused_time=nil
-   if not observation.paused then
-    local ok=invoke('pause')
-    if not ok then finish('failed','pause_call');return false,'pause_call' end
-    if failed then return false,'foreign_save_event' end
-   end
+   if not observation.paused then return issue_pause() end
+   -- A menu pause may end before the clock settles. Allow only the first native call.
+   pending.pause_deferred=recover_transient_pause
   elseif op=='resume' then
    paused_confirmed=false;paused_time=nil
    if observation.paused then
@@ -157,7 +164,10 @@ function M.new(config,engine,report)
      if not finish('confirmed','pause_observed') then return false,'report_failed' end
      return true,'confirmed'
     end
-   else pending.settled_at,pending.settled_time=nil,nil end
+   else
+    pending.settled_at,pending.settled_time=nil,nil
+    if pending.pause_deferred and t<pending.deadline then return issue_pause() end
+   end
   elseif pending.op=='resume' then
    if not observation.paused and observation.time>pending.start_time then
     if not finish('confirmed','resume_observed') then return false,'report_failed' end

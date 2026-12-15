@@ -10,11 +10,12 @@ end
 function M.new(o)
     local version = o.version or 1
     assert(version == 1 or version == 2, 'invalid Company fleet IPC version')
-    local pending, serial, running = nil, 0, false
+    local pending, serial, running, closed = nil, 0, false, false
     local prefix = 'F|' .. o.lease .. '|'
     local api = {}
 
     function api:submit(intent)
+        if closed then return end
         if not running or not o.available() or serial >= max_serial then
             o.notice('unavailable')
             return
@@ -59,6 +60,7 @@ function M.new(o)
     end
 
     function api:set_running(value)
+        if closed then return end
         running = value == true
         if not running and pending then
             if not pending.sent then
@@ -136,6 +138,11 @@ function M.new(o)
         end
     end
 
+    function api:close()
+        if closed then return true end
+        closed, running, pending = true, false, nil
+        return o.net:close() ~= false
+    end
     return api
 end
 
@@ -148,7 +155,7 @@ function M.new_x4(config, pinned, udp)
     if not pcall(ffi.typeof, 'UniverseID') then ffi.cdef('typedef uint64_t UniverseID;') end
     ffi.cdef[[bool IsGamePaused(void); bool IsPlayerValid(void); UniverseID GetPlayerControlledShipID(void);]]
     local C, capture = ffi.C, X4LAN_COMPANY_FLEET_CAPTURE
-    local seat, installed
+    local seat, detach
     local function available()
         if not seat or X4LAN_AUTHORITY_SELECTED_SEAT ~= seat or not C.IsPlayerValid() or C.IsGamePaused() then
             return false
@@ -166,14 +173,24 @@ function M.new_x4(config, pinned, udp)
             return AddUITriggeredEvent(screen, 'Lookup', {order_id = id, epoch = config.epoch, ship = ship}) ~= false
         end,
     })
-    assert(RegisterEvent(screen .. '.Result', function(_, payload) api:binding(payload) end) ~= false)
+    local event_name, target = screen .. '.Result', api
+    local function on_result(_, payload)
+        if target then target:binding(payload) end
+    end
+    local registered, result = pcall(RegisterEvent, event_name, on_result)
+    if not registered or result == false then
+        target = nil
+        api:close()
+        error('Company fleet lookup registration failed')
+    end
 
     function api:prepare(admitted_seat)
+        if not target then return false end
         if admitted_seat then
             assert(not seat or seat == admitted_seat, 'Company fleet seat changed')
             seat = admitted_seat
         end
-        if installed then return true end
+        if detach then return true end
         if type(Menus) ~= 'table' then return false end
         local map, interact
         for _, menu in ipairs(Menus) do
@@ -186,9 +203,24 @@ function M.new_x4(config, pinned, udp)
             end
         end
         if not map or not interact then return false end
-        installed = assert(capture.install_x4(map, interact, function(intent) api:submit(intent) end, available,
-            version))
+        local _, release = assert(capture.install_x4(map, interact, function(intent) api:submit(intent) end,
+            available, version))
+        detach = release
         return true
+    end
+    local close_source, clean = api.close, false
+    function api:close()
+        if not target then return clean end
+        target, seat = nil, nil
+        local stopped, released = pcall(close_source, self)
+        local unregistered, removed = pcall(UnregisterEvent, event_name, on_result)
+        local detached, owned = true, true
+        if detach then
+            detached, owned = pcall(detach)
+            detach = nil
+        end
+        clean = stopped and released and unregistered and removed ~= false and detached and owned == true
+        return clean
     end
     return api
 end

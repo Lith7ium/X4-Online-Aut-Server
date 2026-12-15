@@ -44,11 +44,6 @@ _HEX64 = re.compile(r'[0-9a-f]{64}\Z')
 _MAX_DLL = 8 * 1024 * 1024
 _FIELDS = ('world_epoch', 'connection_handle', 'baseline_id', 'load_generation',
            'checkpoint_id', 'sha256', 'attempt_id', 'slot')
-_FACTION_ASSETS = (
-    'libraries/factions.xml',
-    'libraries/icons.xml',
-    *(f'assets/textures/ui/x4lan/x4lan_player{index}.dds' for index in range(1, 17)),
-)
 
 
 def _ordinary(path, *, directory):
@@ -94,7 +89,7 @@ def install_fixture_overlay(view, *, new_test_view, bound_offer, save_path,
                             participant_port, participant_lease, windows_dll, dll_sha256,
                             registry_status=None, registry_nonce=None, motion_settings=None,
                             registry_snapshot=None, seat_index=None, company_motion=None, company_purchase=None,
-                            company_fleet=None, combat_capture=False, company_combat=False,
+                            company_fleet=None, combat_capture=False, company_combat=False, company_pvp_shield_burst=False,
                             profile_id=profile.CAPTURE_PROFILE):
     """Create one absent x4_lan_lab in an exclusively owned new test view.
 
@@ -130,6 +125,8 @@ def install_fixture_overlay(view, *, new_test_view, bound_offer, save_path,
         raise ValueError('client seat requires full registry inspection')
     if type(combat_capture) is not bool or (combat_capture and seat_index is None):
         raise ValueError('combat capture requires an admitted Company seat')
+    if company_pvp_shield_burst and not company_combat:
+        raise ValueError('Company PvP shield burst requires Company combat')
     if type(company_combat) is not bool or (company_combat and (seat_index is None or company_motion is None)):
         raise ValueError('Company combat requires Company motion')
     if (not _HEX32.fullmatch(offer.world_epoch) or
@@ -175,7 +172,7 @@ def install_fixture_overlay(view, *, new_test_view, bound_offer, save_path,
     # Fixture saves were made with the tracked faction pool. Preserve those
     # definitions and icon paths when loading the same world on a client.
     # The offered session still assigns players to the shared player faction.
-    sources.update({name: ROOT / 'src/lockstep/base' / name for name in _FACTION_ASSETS})
+    sources.update({name: extension.BASE / name for name in extension.FACTION_ASSETS})
     files = {name: _source(path, 1024 * 1024) for name, path in sources.items()}
     # The hook transforms expect LF internally. Keep each source's checkout style.
     hook_sources = ('ui/authority_download_load_probe.lua', 'ui/local_udp_module.lua')
@@ -290,6 +287,8 @@ def install_fixture_overlay(view, *, new_test_view, bound_offer, save_path,
         if company_combat:
             company_motion.enable_cockpit_health()
         config = config[:-2] + company_motion_config(company_motion, seat_index, full_registry) + '}\n'
+        if company_motion.private_radar_placement:
+            files['md/company_radar_contact_action.xml'] = company_motion.radar_placement_scene()
         ui_sources = company_motion_ui(company_motion)
         if (company_motion.playback_index is not None or company_motion.cockpit_radar_playback) and motion_settings is not None:
             raise ValueError('company hull playback requires its exclusive motion overlay')
@@ -338,7 +337,7 @@ def install_fixture_overlay(view, *, new_test_view, bound_offer, save_path,
         files.update(capture_files(observer, capture))
         ui_files.insert(ui_files.index('ui/authority_two_x4_participant_probe.lua'), 'ui/client_combat_capture.lua')
     if company_combat:
-        config = config[:-2] + company_gun_config(full_registry, seat_index) + '}\n'
+        config = config[:-2] + company_gun_config(full_registry, seat_index, pvp_shield_burst=company_pvp_shield_burst) + '}\n'
         files['ui/company_gun_source.lua'] = _source(ROOT / COMPANY_GUN_UI, 1024 * 1024)
         files['md/company_gun_source.xml'] = _source(ROOT / COMPANY_GUN_MD, 1024 * 1024)
         files['md/company_cockpit_health.xml'] = company_motion.cockpit_health_md(

@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Private install template. The local controller owns the active roster, frame
+     prediction and independent FFI checks. MD consumes one ticket before a
+     stock sector warp and provides later read-only samples. -->
+<mdscript name="X4AuthorityCompanyCockpitCrossing" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+ <cues>
+  <cue name="State" namespace="this"/>
+  <cue name="Dispatch" instantiate="true" namespace="this">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyCockpitCrossing'" control="'Dispatch'"/></conditions>
+   <actions>
+    <set_value name="$operation" exact="'Dispatch'"/>
+    <include_actions ref="Handle"/>
+   </actions>
+  </cue>
+  <cue name="Verify" instantiate="true" namespace="this">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyCockpitCrossing'" control="'Verify'"/></conditions>
+   <actions>
+    <set_value name="$operation" exact="'Verify'"/>
+    <include_actions ref="Handle"/>
+   </actions>
+  </cue>
+
+  <library name="Handle" purpose="include_actions">
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <do_if value="typeof $args == datatype.table and @$args.$nonce == '__COCKPIT_CROSSING_NONCE__'
+         and $args.$request? and $args.$request ge 1 and $args.$request le 2147483647
+         and $args.$request == ($args.$request)i
+         and typeof @$args.$generation == datatype.string and $args.$generation">
+     <set_value name="$ticket" exact="@State.$ticket"/>
+     <set_value name="$status" exact="'refused'"/>
+     <do_if value="$operation == 'Dispatch'">
+      <!-- Keep the last ticket until its exact successor is admitted.
+           Lua also requires both independent reads and restored velocity. -->
+      <do_if value="not ((not $ticket and $args.$request == 1)
+           or ($ticket and $args.$request == $ticket.$request + 1
+           and $ticket.$nonce == $args.$nonce and $ticket.$epoch == @$args.$epoch
+           and $ticket.$own == @$args.$own and $ticket.$verified_reads == 2
+           and not @$ticket.$finished))">
+       <set_value name="$status" exact="'duplicate'"/>
+      </do_if>
+      <do_else>
+       <include_actions ref="DispatchOnce"/>
+      </do_else>
+     </do_if>
+     <do_elseif value="$ticket and $ticket.$nonce == $args.$nonce and $ticket.$request == $args.$request
+          and $ticket.$epoch == @$args.$epoch and $ticket.$generation == $args.$generation
+          and $ticket.$own == @$args.$own and $ticket.$index == @$args.$index
+          and $ticket.$actor == @$args.$actor and $ticket.$code == @$args.$code
+          and $ticket.$sector == @$args.$sector and $ticket.$frame == @$args.$frame
+          and $ticket.$from_zone == @$args.$from_zone and $ticket.$to_zone == @$args.$to_zone
+          and $ticket.$at_sample == @$args.$at_sample
+          and $ticket.$x == @$args.$x and $ticket.$y == @$args.$y and $ticket.$z == @$args.$z
+          and $ticket.$verified_reads lt 2 and not @$ticket.$finished">
+      <include_actions ref="ReadBack"/>
+     </do_elseif>
+     <set_value name="$reply" exact="'%s|%s|%s|%s'.[($args.$request)i,$operation,$status,$args.$generation]"/>
+     <do_if value="$status == 'dispatched' or $status == 'dispatched_here' or $status == 'read'">
+      <set_value name="$reply" exact="$reply + '|%s|%s|%s|%s|%s|%s,%s,%s|%s,%s,%s|%s,%s,%s|%s,%s,%s|%s,%s,%s'.[
+           $args.$actor,$args.$sector,$args.$frame,$actual_zone,$age / 1s,
+           $position.x / 1m,$position.y / 1m,$position.z / 1m,
+           $velocity.x / 1m,$velocity.y / 1m,$velocity.z / 1m,
+           $basis.right.x / 1m,$basis.right.y / 1m,$basis.right.z / 1m,
+           $basis.up.x / 1m,$basis.up.y / 1m,$basis.up.z / 1m,
+           $basis.forward.x / 1m,$basis.forward.y / 1m,$basis.forward.z / 1m]"/>
+     </do_if>
+     <raise_lua_event name="'X4AuthorityCompanyCockpitCrossing.Result'" param="$reply"/>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="DispatchOnce" purpose="include_actions">
+   <actions>
+    <include_actions ref="SampleEligible"/>
+    <do_if value="$eligible and $actual_zone == $args.$from_zone">
+     <set_value name="$destination_position" exact="null"/>
+     <do_if value="@$args.$at_sample == 1">
+      <include_actions ref="TravelDestination"/>
+     </do_if>
+     <do_else>
+      <set_value name="$dx" exact="$args.$x - $position.x / 1m"/>
+      <set_value name="$dy" exact="$args.$y - $position.y / 1m"/>
+      <set_value name="$dz" exact="$args.$z - $position.z / 1m"/>
+      <do_if value="$dx^2 + $dy^2 + $dz^2 le 25">
+       <create_position name="$destination_position" x="$args.$x * 1m" y="$args.$y * 1m" z="$args.$z * 1m"/>
+      </do_if>
+     </do_else>
+     <do_if value="$destination_position != null">
+      <get_zone_at_position name="$destination_zone" value="$destination_position" sector="$sector" createifnone="false"/>
+      <do_if value="@$destination_zone.isclass.zone and $destination_zone.parent == $sector
+           and not @$destination_zone.islocalhighway and not @$destination_zone.issuperhighway
+           and '%s'.[$destination_zone] == $args.$to_zone">
+       <!-- Consume before writing. Retain the immutable link even if Lua loses
+            the result or the engine never changes parent. -->
+       <set_value name="State.$ticket" exact="table[
+            $nonce=$args.$nonce,$request=$args.$request,$epoch=$args.$epoch,$generation=$args.$generation,
+            $own=$args.$own,$index=$args.$index,$actor=$args.$actor,$code=$args.$code,
+            $sector=$args.$sector,$frame=$args.$frame,$from_zone=$args.$from_zone,$to_zone=$args.$to_zone,
+            $x=$args.$x,$y=$args.$y,$z=$args.$z,$at_sample=$args.$at_sample,$seat_entity=$seat,$ship_entity=$ship,
+            $sector_entity=$sector,$dispatch_age=$age,$last_read_age=$age,$verified_reads=0]"/>
+       <!-- A position-only warp briefly resets a turning ship to zero yaw.
+            Keep the ship's sampled attitude in the same sector frame. -->
+       <warp object="$ship" sector="$sector">
+        <position value="$destination_position"/>
+        <rotation value="$basis"/>
+       </warp>
+       <set_value name="$status" exact="if $args.$at_sample == 1 then 'dispatched_here' else 'dispatched'"/>
+      </do_if>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+
+  <!-- The actor can travel tens of metres while Dispatch waits. Never
+       move it back to the old request or warp it to a predicted point.
+       Only change parent at the live position, after validating the path. -->
+  <library name="TravelDestination" purpose="include_actions">
+   <actions>
+    <do_if value="$args.$game_time? and $args.$origin_x? and $args.$origin_y? and $args.$origin_z?
+         and $args.$rate_x? and $args.$rate_y? and $args.$rate_z?">
+     <!-- MD retains the time unit after division by 1s. Cast the short
+          interval before multiplying the numeric sector rates from Lua. -->
+     <set_value name="$elapsed" exact="($age - $args.$game_time * 1s)f"/>
+     <set_value name="$rate_squared" exact="$args.$rate_x^2 + $args.$rate_y^2 + $args.$rate_z^2"/>
+     <set_value name="$speed_squared" exact="($velocity.x)f^2 + ($velocity.y)f^2 + ($velocity.z)f^2"/>
+     <do_if value="$elapsed ge 0 and $elapsed le 0.035
+          and $rate_squared gt 605^2 and $rate_squared le 5000^2
+          and $speed_squared gt 605^2 and $speed_squared le 5000^2">
+      <set_value name="$dx" exact="$args.$origin_x + $args.$rate_x * $elapsed - ($position.x)f"/>
+      <set_value name="$dy" exact="$args.$origin_y + $args.$rate_y * $elapsed - ($position.y)f"/>
+      <set_value name="$dz" exact="$args.$origin_z + $args.$rate_z * $elapsed - ($position.z)f"/>
+      <do_if value="$dx^2 + $dy^2 + $dz^2 le 25">
+       <set_value name="$destination_position" exact="$position"/>
+      </do_if>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="ReadBack" purpose="include_actions">
+   <actions>
+    <include_actions ref="SampleEligible"/>
+    <do_if value="$eligible and $seat == $ticket.$seat_entity and $ship == $ticket.$ship_entity
+         and $sector == $ticket.$sector_entity and $age ge $ticket.$dispatch_age and $age le $ticket.$dispatch_age + 0.75s">
+     <do_if value="$actual_zone == $ticket.$to_zone">
+      <do_if value="$age gt $ticket.$last_read_age">
+       <set_value name="State.$ticket.$last_read_age" exact="$age"/>
+        <set_value name="State.$ticket.$verified_reads" exact="$ticket.$verified_reads + 1"/>
+       <set_value name="$status" exact="'read'"/>
+      </do_if>
+      <do_else>
+       <set_value name="$status" exact="'pending'"/>
+      </do_else>
+     </do_if>
+     <do_elseif value="$actual_zone == $ticket.$from_zone and $ticket.$last_read_age == $ticket.$dispatch_age">
+      <set_value name="$status" exact="'pending'"/>
+     </do_elseif>
+    </do_if>
+    <do_if value="$status == 'refused'">
+     <set_value name="State.$ticket.$finished" exact="true"/>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="SampleEligible" purpose="include_actions">
+   <actions>
+    <set_value name="$eligible" exact="false"/>
+    <do_if value="md.X4AuthorityShipRegistry.State.$faulted? and not md.X4AuthorityShipRegistry.State.$faulted
+         and md.X4AuthorityShipRegistry.State.$epoch? and md.X4AuthorityShipRegistry.State.$ships?
+         and md.X4AuthorityShipRegistry.State.$byship? and md.X4AuthorityShipRegistry.State.$last?
+         and @$args.$epoch == md.X4AuthorityShipRegistry.State.$epoch
+         and $args.$own? and $args.$own ge 1 and $args.$own le 200000
+         and $args.$own == ($args.$own)i and $args.$own le md.X4AuthorityShipRegistry.State.$last
+         and $args.$index? and $args.$index ge 1 and $args.$index le 200000
+         and $args.$index == ($args.$index)i and $args.$index le md.X4AuthorityShipRegistry.State.$last
+         and $args.$index != $args.$own
+         and typeof @$args.$from_zone == datatype.string and $args.$from_zone
+         and typeof @$args.$to_zone == datatype.string and $args.$to_zone and $args.$to_zone != $args.$from_zone
+         and $args.$x? and $args.$x ge -10000000 and $args.$x le 10000000
+         and $args.$y? and $args.$y ge -10000000 and $args.$y le 10000000
+         and $args.$z? and $args.$z ge -10000000 and $args.$z le 10000000">
+     <set_value name="$seat" exact="@md.X4AuthorityShipRegistry.State.$ships.{$args.$own}"/>
+     <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{$args.$index}"/>
+     <set_value name="$sector" exact="@player.sector"/>
+     <do_if value="@$seat.isclass.ship and $seat.isoperational and $seat.owner == faction.player and $seat.trueowner == faction.player
+          and @md.X4AuthorityShipRegistry.State.$byship.{$seat} == $args.$own
+          and $seat == player.controlled and $seat == player.occupiedship and $seat == player.container and $seat.pilot == player.entity
+          and @$sector.isclass.sector and $seat.sector == $sector and '%s'.[$sector] == @$args.$sector
+          and $sector.macro.id == @$args.$frame
+          and @$seat.parent.isclass.zone and not @$seat.zone.islocalhighway and not @$seat.zone.issuperhighway
+          and not @$seat.dock.exists and not @$seat.assigneddock.exists and not @$seat.parkedat.exists
+          and not $seat.isinternallystored and $seat.isphysicsready and @$seat.currentradarrange gt 0m
+          and @$ship.isclass.ship and $ship.isoperational and $ship.owner == faction.player and $ship.trueowner == faction.player
+          and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == $args.$index
+          and '%s'.[$ship] == @$args.$actor and $ship.idcode == @$args.$code
+          and $ship != player.ship and $ship != player.controlled and $ship != player.occupiedship and $ship != player.container
+          and not @player.entity.hascontext.{$ship}
+          and $ship.sector == $sector and $ship.distanceto.{$seat} le $seat.currentradarrange
+          and $ship.attention ge attention.visible and $ship.isphysicsready
+          and @$ship.parent.isclass.zone and not @$ship.zone.islocalhighway and not @$ship.zone.issuperhighway
+          and not @$ship.dock.exists and not @$ship.assigneddock.exists and not @$ship.parkedat.exists
+          and not $ship.isinternallystored and not @$ship.pilot.exists and not @$ship.assignedpilot.exists
+          and not @$ship.assignedaipilot.exists and not @$ship.commander.exists and not @$ship.order.exists
+          and not $ship.orders.count and not $ship.tradeorders.count
+          and $ship.parent.parent == $sector and $sector.parent == $ship.cluster">
+      <include_actions ref="SampleAligned"/>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="SampleAligned" purpose="include_actions">
+   <actions>
+    <set_value name="$p" exact="$ship.parent.relativerotation.{$sector}"/>
+    <set_value name="$s" exact="$sector.relativerotation.{$ship.cluster}"/>
+    <set_value name="$basis_error" exact="$p.forward.x^2 + $p.forward.y^2 + ($p.forward.z - 1)^2 + $p.up.x^2 + ($p.up.y - 1)^2 + $p.up.z^2 + $s.forward.x^2 + $s.forward.y^2 + ($s.forward.z - 1)^2 + $s.up.x^2 + ($s.up.y - 1)^2 + $s.up.z^2"/>
+    <do_if value="$basis_error lt 0.00000001">
+     <set_value name="$seat_position" exact="$seat.relativeposition.{$sector}"/>
+     <set_value name="$rx" exact="$args.$x - $seat_position.x / 1m"/>
+     <set_value name="$ry" exact="$args.$y - $seat_position.y / 1m"/>
+     <set_value name="$rz" exact="$args.$z - $seat_position.z / 1m"/>
+     <set_value name="$radar" exact="$seat.currentradarrange / 1m"/>
+     <set_value name="$actual_zone" exact="'%s'.[$ship.parent]"/>
+     <set_value name="$position" exact="$ship.relativeposition.{$sector}"/>
+     <set_value name="$velocity" exact="$ship.velocity"/>
+     <!-- Velocity is ship-local. Capture the axes here, before Dispatch can warp the ship. -->
+     <set_value name="$basis" exact="$ship.relativerotation.{$sector}"/>
+     <set_value name="$age" exact="player.age"/>
+     <set_value name="$eligible" exact="$rx^2 + $ry^2 + $rz^2 le $radar^2
+          and $position.x ge -10000000m and $position.x le 10000000m
+          and $position.y ge -10000000m and $position.y le 10000000m
+          and $position.z ge -10000000m and $position.z le 10000000m
+          and $velocity.x ge -5000m and $velocity.x le 5000m
+          and $velocity.y ge -5000m and $velocity.y le 5000m
+          and $velocity.z ge -5000m and $velocity.z le 5000m"/>
+    </do_if>
+   </actions>
+  </library>
+ </cues>
+</mdscript>

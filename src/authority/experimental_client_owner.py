@@ -318,16 +318,20 @@ class ExperimentalClientOwner:
             self._ship_motion_credential = credential
             self._phase = 'active'
 
-    def poll(self, timeout=0):
-        """Pump loading or participant I/O; loading accepts only timeout zero."""
+    def poll(self, timeout=0, *, wake_reader=None):
+        """Pump loading or active participant I/O with an optional motion wake reader."""
         phase = self._phase
         with self._operation(phase):
             if phase == 'loading':
                 if type(timeout) not in (int, float) or timeout != 0:
                     raise ValueError('load polling does not wait')
+                if wake_reader is not None:
+                    raise ValueError('load polling does not accept a wake reader')
                 return self._load.poll()
             if phase == 'active':
-                return self._participant.poll(timeout)
+                if wake_reader is None:
+                    return self._participant.poll(timeout)
+                return self._participant.poll(timeout, wake_reader=wake_reader)
             raise RuntimeError('client owner unavailable for polling')
 
     def close(self):

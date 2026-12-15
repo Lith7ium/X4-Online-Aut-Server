@@ -22,7 +22,10 @@ class CompanyObserverTargetTests(unittest.TestCase):
         self.assertIn('$target.distanceto.{player.controlled} le player.controlled.currentradarrange', radar.get('exact'))
         guards = ' '.join(node.get('value') for node in script.iter('do_if'))
         for field in ('State.$epoch == $args.$epoch', 'State.$last ge $args.$count', '$registered le $args.$count', 'not md.X4AuthorityShipRegistry.State.$faulted',
-                      '$target.owner == faction.player', '$target.isoperational', '$target != player.occupiedship',
+                      '$target.owner == faction.player', "$mode == 'map' and $target.owner != null",
+                      '$target.trueowner != faction.player', '@$target.pilot.isclass.npc',
+                      '$target.pilot.assignedcontrolled == $target', '$target.isoperational',
+                      '$target != player.occupiedship',
                       '$target != player.controlled', '$target.sector == player.sector',
                       '$target.attention ge attention.visible', '$target.isphysicsready',
                       'State.$ships.{$registered} == $target', '$registered != $args.$own'):
@@ -58,6 +61,7 @@ local now, requested, target = 0, nil, remote
 local handlers = {}
 local ready, hud, on_screen, operational, known, radar_visible, stored = true, true, true, true, true, true, false
 local owner, external, occupied, paused = 'player', false, own, false
+local map_owner, ai = 'player', nil
 local distance, radar_range = 1000, 5000
 local requests = 0
 Menus = {{name='MapMenu', holomap=map_id}}
@@ -69,7 +73,8 @@ GetComponentData = function(id, field)
     if id == sector then return sector_macro end
     if id == sector_b then return map_sector end
     if id == own and field == 'maxradarrange' then return radar_range end
-    return owner, known, radar_visible, stored
+    if field == 'pilot' then return ai, nil, ai end
+    return id == other and map_owner or owner, known, radar_visible, stored
 end
 RegisterEvent = function(event, handler)
     assert(event == 'X4AuthorityCompanyObserverTarget.Result')
@@ -255,12 +260,59 @@ change_selection_on_fill = true
 map:tick()
 assert(requests == prior) -- Discard a selection changed within the map read.
 change_selection_on_fill = false
+
+-- The normal player's reader opens exactly one selected, rendered NPC view.
+rendered, selected = {remote, other}, {other}
+map_owner = 'argon'
+map:tick()
+assert(requests == prior) -- Non-player hull without a local pilot indication.
+ai = sector
+local stream_module = dofile('src/authority/lua/company_observer_stream.lua')
+local sent, incoming = {}, {}
+local stream = stream_module.new({cockpit=observer, map=map}, epoch, {
+    send=function(_, packet) sent[#sent + 1] = packet; return true end,
+    receive=function() return table.remove(incoming, 1) end,
+}, '', function() return now end)
+now = now + .16
+stream:tick(true)
+local npc_request = requested
+assert(npc_request.mode == 'map' and npc_request.target == other)
+receipt(nil, table.concat({npc_request.request_id, epoch, 'UNAVAILABLE', 0,
+                           '0', '0', '0'}, '|')) -- The MD AI-pilot/registry result is mandatory.
+stream:tick(true)
+assert(map:current() == nil)
+now = now + .16
+stream:tick(true)
+assert(requested.request_id ~= npc_request.request_id)
+npc_request = requested
+receipt(nil, table.concat({npc_request.request_id, epoch, 'OBSERVED', 7200,
+                           '0x20000000000028', map_sector, map_code}, '|'))
+stream:tick(true)
+local serial
+for _, packet in ipairs(sent) do
+    serial = packet:match('^VIEW|map|(%d+)|' .. epoch .. '|' .. map_sector .. '|7200|') or serial
+end
+assert(serial and map:current().index == 7200)
+local remote_sample = {'REMOTE', 'map', serial, epoch, '7200', ('c'):rep(32), '1', map_sector,
+                       '10','20','30','-','-','-','1','1'}
+incoming[1] = table.concat(remote_sample, '|')
+stream:tick(true)
+assert(sent[#sent]:find('^SEEN|map|' .. serial .. '|' .. epoch .. '|7200|'))
+rendered = {remote}
+incoming[1] = table.concat(remote_sample, '|')
+local prior_count = #sent
+stream:tick(true)
+assert(map:current() == nil)
+for i = prior_count + 1, #sent do assert(not sent[i]:find('^SEEN|')) end
+prior = requests
+
 selected = {own}
 rendered = {own, remote, other}
 map:tick()
 assert(requests == prior)
 Menus[1].shown = false
 assert(map:current() == nil and observer:current() == nil)
+stream:close()
 observer:close()
 map:close()
 observer:tick()

@@ -11,7 +11,9 @@ _IDENTIFIERS = {
     'station_code': re.compile(r'[A-Z0-9]{3}-[A-Z0-9]{3}'),
     'bay_macro': re.compile(r'[a-z][a-z0-9_]{0,127}'),
     'dockarea_macro': re.compile(r'[a-z][a-z0-9_]{0,127}'),
-    'bay_seed': re.compile(r'-?[1-9][0-9]{0,19}'),
+    # X4 can report zero on a real occupied bay. It must match literally.
+    # Each engine separately verifies the ship's actual dock object.
+    'bay_seed': re.compile(r'0|-?[1-9][0-9]{0,19}'),
 }
 
 

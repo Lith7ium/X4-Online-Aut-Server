@@ -6,11 +6,13 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tools/dev'), str(ROOT / 'src')]
 import authority_portable_seed as seed
+import authority_container_history as history
 from authority.checkpoints import CheckpointStore
 from authority.company_purchase_ledger import CompanyPurchaseLedger, PURCHASE_LEDGER_NAME
 from authority.registry_availability_evidence import verify_join_snapshot
@@ -53,6 +55,40 @@ class PortableSeedTests(unittest.TestCase):
                                              'final_receipt': receipt(self.checkpoint, evidence)}}
         (self.source / 'result.json').write_text(json.dumps(self.result))
         (self.source / 'private.log').write_text('omit')
+
+    def test_valid_snapshot_and_receipt_cannot_replace_the_actual_save_marker(self):
+        # Seal an otherwise consistent generation without the MD checkpoint cue.
+        save = self.root / 'no-marker.gz'
+        save.write_bytes(gzip.compress(build_xml()))
+        unmarked = self.store.publish(save, marker=RUN)
+        self.store.confirm(unmarked)
+        self.result.update(final_checkpoint_id=unmarked.checkpoint_id,
+                           final_checkpoint_sha256=unmarked.sha256)
+        self.result['registry_snapshot']['final_receipt'] = receipt(unmarked, verify_join_snapshot(unmarked))
+        (self.source / 'result.json').write_text(json.dumps(self.result))
+
+        with self.assertRaisesRegex(ValueError, 'missing or ambiguous marker cue'):
+            seed.export(self.source, self.archive)
+        self.assertFalse(self.archive.exists())
+        with self.assertRaisesRegex(ValueError, 'missing or ambiguous marker cue'):
+            history.native_successor(self.source, self.root / 'runs')
+        self.assertFalse((self.root / 'runs').exists())
+
+    def test_native_restart_rechecks_pointers_and_bytes_after_ledger_check(self):
+        for path in (self.store.directory / 'CURRENT', self.store.directory / 'CONFIRMED', self.checkpoint.path):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+
+                def change_after_snapshot(*args, **kwargs):
+                    path.write_bytes(original + b' ')
+
+                try:
+                    with patch.object(history.supervisor, 'verify_purchase_ledger', change_after_snapshot):
+                        with self.assertRaisesRegex(ValueError, 'checkpoint changed|does not match manifest'):
+                            history.native_successor(self.source, self.root / 'runs')
+                finally:
+                    path.write_bytes(original)
+                self.assertFalse((self.root / 'runs').exists())
 
     def test_format3_roundtrip_omits_extra_files_and_result_fields(self):
         seed.export(self.source, self.archive)

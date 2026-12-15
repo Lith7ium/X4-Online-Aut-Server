@@ -323,8 +323,8 @@ class LoadWatch:
             os.close(fd)
 
 
-def readonly_save_command(case, game, binds, lock, display, auth, username, seed, target):
-    command = snapshot.command_for(case, game, binds, lock, display, auth, username, seed)
+def readonly_save_command(case, game, binds, lock, display, auth, username, seed, target, *, steam=True):
+    command = snapshot.command_for(case, game, binds, lock, display, auth, username, seed, steam=steam)
     index = command.index('--die-with-parent')
     command[index:index] = ['--ro-bind', str(target), str(target)]
     return command

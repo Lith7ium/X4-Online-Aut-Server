@@ -10,8 +10,9 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from authority.client_seat_overlay import company_motion_md, company_motion_ui
-from authority.company_motion_frames import MAX_COUNTER
+from authority.client_seat_overlay import company_motion_config, company_motion_md, company_motion_ui
+from authority.company_motion_client import CompanyMotionClient
+from authority.company_motion_frames import MAX_COUNTER, MAX_SAMPLE_AGE
 from authority.company_motion_reconnect import ReconnectingCompanyMotionClient
 from authority.company_motion_observer import MAX_OBSERVER_DATAGRAM
 from authority.company_motion_source import CompanyMotionSource
@@ -19,6 +20,163 @@ from authority.company_npc_measurement import NPC_CODE, NPC_INDEX, PILOT_INDEX, 
 
 
 class CompanyMotionSourceTest(unittest.TestCase):
+    def test_only_opted_in_cockpit_passes_shield_preview_to_health_bridge(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                source = CompanyMotionSource()
+                self.addCleanup(source.close)
+                source.enable_cockpit_health(**({'shield_preview_trial': True} if enabled else {}))
+                config = source.configure('a' * 32, 1)
+                self.assertEqual('shield_preview_trial' in config, enabled)
+                if enabled:
+                    self.assertIs(config['shield_preview_trial'], True)
+                with patch('authority.company_motion_source.CompanyCockpitHealthBridge') as bridge:
+                    actual = source.bind_cockpit_health({'epoch': 'a' * 32, 'index': 1, 'generation': 'b' * 32})
+                self.assertIs(actual, bridge.return_value)
+                self.assertEqual('shield_preview_trial' in bridge.call_args.kwargs, enabled)
+                if enabled:
+                    self.assertIs(bridge.call_args.kwargs['shield_preview_trial'], True)
+
+    def test_private_radar_contact_is_authenticated_fresh_and_fenced(self):
+        for options in ({}, {'cockpit_radar_playback': True, 'playback_index': 2}):
+            with self.assertRaisesRegex(ValueError, 'requires automatic cockpit'):
+                CompanyMotionSource(private_radar_contact=True, **options)
+        epoch = 'a' * 32
+        source = CompanyMotionSource(cockpit_radar_playback=True, private_radar_contact=True)
+        self.addCleanup(source.close)
+        config = source.configure(epoch, 1)
+        self.assertIs(config['private_radar_contact'], True)
+        destination = ('127.0.0.1', config['port'])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as native, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as foreign, \
+                patch('authority.company_motion_source.native_capture_now', return_value=50.0) as clock:
+            native.bind(('127.0.0.1', 0))
+            validate = lambda address: address == native.getsockname()
+            source.observe(validate)
+
+            def scope(stamp, revision=1, sector='sector_a', radius=900, *, nonce=config['nonce'], peer=native):
+                row = f'RADAR_SCOPE|{nonce}|{epoch}|1|{revision}|{sector}|{radius}|{stamp}'
+                peer.sendto(source._prefix() + row.encode('ascii'), destination)
+
+            def send(row):
+                native.sendto(source._prefix() + row.encode('ascii'), destination)
+
+            scope(49.9, peer=foreign)
+            scope(49.9, nonce='b' * 32)
+            scope(49.74)
+            scope(50.01)
+            scope(49.9, radius=100000001)
+            source.poll(validate)
+            self.assertIsNone(source.radar_contact_scope())
+
+            scope(49.85)
+            scope(49.9, radius=1000)
+            scope(49.89, revision=2)
+            scope(49.95, sector='sector_b')
+            source.poll(validate)
+            self.assertEqual(source.radar_contact_scope(), ('sector_a', 1000.0, 49.9, 1))
+            scope(50.0, radius=1100)
+            source.poll(validate)
+            self.assertEqual(source.radar_contact_scope(), ('sector_a', 1100.0, 50.0, 1))
+            clock.return_value = 50.25
+            self.assertIsNotNone(source.radar_contact_scope())
+            clock.return_value = 50.251
+            self.assertIsNone(source.radar_contact_scope())
+            scope(50.2)
+            source.poll(validate)
+            self.assertEqual(source.radar_contact_scope(), ('sector_a', 900.0, 50.2, 2))
+
+            scope(50.22, sector='-', radius=0)
+            scope(50.23)
+            source.poll(validate)
+            self.assertIsNone(source.radar_contact_scope())
+            scope(50.24, revision=2)
+            source.poll(validate)
+            self.assertEqual(source.radar_contact_scope(), ('sector_a', 900.0, 50.24, 3))
+            send('GAP')
+            scope(50.25, revision=2)
+            source.poll(validate)
+            self.assertIsNone(source.radar_contact_scope())
+
+            clock.return_value = 50.4
+            scope(50.3, revision=3)
+            send(f'SAMPLE3|{epoch}|1|1|sector_b|10|50.31|1|2|3|0|0|0|')
+            scope(50.32, revision=3, sector='sector_b')
+            source.poll(validate)
+            self.assertIsNone(source.radar_contact_scope())
+            scope(50.33, revision=4, sector='sector_b')
+            source.poll(validate)
+            self.assertEqual(source.radar_contact_scope(), ('sector_b', 900.0, 50.33, 5))
+            source.discard_pending_motion()
+            scope(50.39, revision=4, sector='sector_b')
+            source.poll(validate)
+            self.assertIsNone(source.radar_contact_scope())
+            clock.return_value = 50.5
+            scope(50.45, revision=4, sector='sector_b')
+            source.poll(validate)
+            self.assertEqual(source.radar_contact_scope(), ('sector_b', 900.0, 50.45, 6))
+            source.close()
+            self.assertIsNone(source.radar_contact_scope())
+
+    def test_placement_returns_only_to_the_current_cockpit_with_its_native_revision(self):
+        epoch, generation = 'a' * 32, 'c' * 32
+        contact = dict(index=2, code='ABC-002', generation=generation, sector_macro='sector_a',
+                       sector_revision=0, sequence=3, x=10.5, y=0, z=1)
+        readonly = CompanyMotionSource(cockpit_radar_playback=True, private_radar_contact=True)
+        self.addCleanup(readonly.close)
+        self.assertFalse(readonly.forward_radar_contact(contact, lambda address: True))
+
+        source = CompanyMotionSource(cockpit_radar_playback=True, private_radar_placement=True)
+        self.addCleanup(source.close)
+        config = source.configure(epoch, 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cockpit, \
+                patch('authority.company_motion_source.native_capture_now', return_value=50.0) as clock:
+            cockpit.bind(('127.0.0.1', 0))
+            cockpit.settimeout(0.25)
+            def owns_cockpit(address):
+                return address == cockpit.getsockname()
+
+            observer = source.observe(owns_cockpit)
+            scope_frame = f'RADAR_SCOPE|{config["nonce"]}|{epoch}|1|17|sector_a|35000|50'
+            cockpit.sendto(source._prefix() + scope_frame.encode('ascii'), ('127.0.0.1', config['port']))
+            source.poll(owns_cockpit)
+            self.assertEqual(source.radar_contact_scope(), ('sector_a', 35000.0, 50.0, 1))
+            self.assertFalse(source.forward_radar_contact(contact, owns_cockpit))
+            observer.set_pilot_roster((2,))
+            self.assertEqual(cockpit.recv(1024), source._prefix() + f'ROSTER|{epoch}|1|2'.encode('ascii'))
+            self.assertFalse(source.forward_radar_contact(contact, lambda address: False))
+            self.assertFalse(source.forward_radar_contact(dict(contact, index=1), owns_cockpit))
+            self.assertFalse(source.forward_radar_contact(dict(contact, sector_macro='sector_b'), owns_cockpit))
+            with self.assertRaisesRegex(ValueError, 'invalid radar contact'):
+                source.forward_radar_contact(dict(contact, x=float('nan')), owns_cockpit)
+            self.assertTrue(source.forward_radar_contact(contact, owns_cockpit))
+            expected = f'RADAR_CONTACT|{epoch}|2|ABC-002|{generation}|sector_a|0|3|10.5|0|1|17|50.5|1'
+            self.assertEqual(cockpit.recv(1024), source._prefix() + expected.encode('ascii'))
+            for revision, start in ((0, 1), (2, 0), (2, True), (2, 4)):
+                with self.assertRaisesRegex(ValueError, 'invalid radar contact'):
+                    source.forward_radar_contact(dict(contact, sector_revision=revision, visit_start_sequence=start),
+                                                 owns_cockpit)
+            visit = dict(contact, sector_revision=2, visit_start_sequence=2)
+            self.assertTrue(source.forward_radar_contact(visit, owns_cockpit))
+            expected = f'RADAR_CONTACT|{epoch}|2|ABC-002|{generation}|sector_a|2|3|10.5|0|1|17|50.5|1|2'
+            self.assertEqual(cockpit.recv(1024), source._prefix() + expected.encode('ascii'))
+            clock.return_value = 50.251
+            self.assertFalse(source.forward_radar_contact(contact, owns_cockpit))
+
+    def test_continuous_playback_requires_automatic_cockpit_and_serializes_explicit_opt_in(self):
+        for options in ({}, {'cockpit_radar_playback': True, 'playback_index': 1074}):
+            with self.assertRaisesRegex(ValueError, 'requires automatic cockpit'):
+                CompanyMotionSource(cockpit_continuous_playback=True, **options)
+        for enabled in (False, True):
+            source = CompanyMotionSource(cockpit_radar_playback=True, cockpit_continuous_playback=enabled)
+            try:
+                installed = company_motion_config(source, 1073, {
+                    'epoch': 'a' * 32, 'operational_bits': '1' * 2000,
+                })
+                self.assertEqual('cockpit_continuous_playback=true' in installed, enabled)
+            finally:
+                source.close()
+
     def test_local_npc_measurement_opt_in_requires_pinned_read_only_seat(self):
         target = (NPC_INDEX, NPC_CODE)
         operational = '1' * PILOT_INDEX
@@ -58,7 +216,7 @@ class CompanyMotionSourceTest(unittest.TestCase):
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as owned, \
                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as foreign, \
-                patch('authority.company_motion_source._npc_now', return_value=100) as clock:
+                patch('authority.company_motion_source.native_capture_now', return_value=100) as clock:
             owned.bind(('127.0.0.1', 0))
             validate = Mock(side_effect=lambda address: address == owned.getsockname())
             observer = source.observe(validate)
@@ -104,8 +262,10 @@ class CompanyMotionSourceTest(unittest.TestCase):
             self.assertEqual(source.poll(validate)['sequence'], 3)
             self.assertIsNone(source.take_npc_measurement())
 
+            self.assertEqual(source.motion_gap_count, 0)
             send(point(4, 99.7), 'GAP', point(5, 99.8))
             self.assertIsNone(source.poll(validate))
+            self.assertEqual(source.motion_gap_count, 1)
             self.assertIsNone(source.take_npc_measurement())
             send(own(4), point(5, 99.8))
             self.assertEqual(source.poll(validate)['sequence'], 4)
@@ -153,7 +313,7 @@ class CompanyMotionSourceTest(unittest.TestCase):
         prefix = source._prefix()
         point = f'NPC_POINT|{NPC_INDEX}|{NPC_CODE}|{SECTOR}|0xabc|1|visible|99.9|12|1|2|3|4|5|6'.encode()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as owned, \
-                patch('authority.company_motion_source._npc_now', return_value=100):
+                patch('authority.company_motion_source.native_capture_now', return_value=100):
             owned.bind(('127.0.0.1', 0))
             validate = lambda address: address == owned.getsockname()
             owned.sendto(prefix + point, destination)
@@ -262,6 +422,241 @@ class CompanyMotionSourceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'foreign local'):
                 source.poll(validate)
 
+    def test_lua_visit_survives_udp_loss_and_does_not_repeat_after_pause(self):
+        luajit = shutil.which('luajit')
+        runner = [luajit] if luajit else [sys.executable, 'tests/run_fixture_lua.py']
+        trace = subprocess.check_output(
+            [*runner, 'tests/authority_company_motion_source.lua', 'sector-visits'], cwd=ROOT).splitlines()
+        samples = {int(row.split(b'|')[3]): row for row in trace if row != b'GAP'}
+        self.assertEqual([int(row.split(b'|')[-2]) for row in samples.values()],
+                         [1, 1, 3, 4, 4, 4, 4, 4, 9, 10, 10])
+        source = CompanyMotionSource(sector_visit_trial=True, flight_trail_trial=True)
+        self.addCleanup(source.close)
+        config = source.configure('a' * 32, 1961)
+        self.assertIs(config['sector_visit_trial'], True)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as game:
+            game.bind(('127.0.0.1', 0))
+
+            def receive(*sequences):
+                for sequence in sequences:
+                    payload = samples[sequence] if sequence else b'GAP'
+                    game.sendto(source._prefix() + payload, ('127.0.0.1', config['port']))
+                return source.poll(lambda peer: peer == game.getsockname())
+
+            first = receive(1, 2)
+            # B3 and A4 disappear. Both subsequent A samples have a rate
+            # in Lua, but the first delivered pose must open a new baseline.
+            returned = receive(5, 6)
+            self.assertEqual(source.coalesced_return(first, returned), [3, 4])
+            self.assertEqual(returned['orientation'], dict(yaw=0.25, pitch=-0.5, roll=0))
+            self.assertIsNone(returned['real_velocity'])
+            self.assertEqual(source.flight_trail.previous_points(returned), [])
+            resumed = receive(0, 7)
+            self.assertIsNone(source.coalesced_return(returned, resumed))
+            self.assertIsNone(resumed['real_velocity'])
+            moving = receive(3, 4, 8)  # two stale arrivals
+            self.assertEqual(moving['real_velocity']['x'], 10)
+            self.assertIsNone(source.coalesced_return(resumed, moving))
+            second_return = receive(11)
+            self.assertEqual(source.coalesced_return(moving, second_return), [9, 10])
+            self.assertIsNone(second_return['real_velocity'])
+
+    def test_sector_visit_datagrams_fit_existing_limits_and_require_matching_mode(self):
+        epoch = 'a' * 32
+        # Long decimal representations in Lua's %.17g format, including
+        # negative exponents and the largest supported sequence number.
+        tiny = '2.2250738585072014e-308'
+        for version in (3, 4):
+            fields = [f'SAMPLE{version}', epoch, '200000', str(MAX_COUNTER), 'a' * 128,
+                      tiny, tiny, *(['-' + tiny] * (9 if version == 4 else 6))]
+            for enabled in (False, True):
+                with self.subTest(version=version, enabled=enabled), socket.socket(
+                        socket.AF_INET, socket.SOCK_DGRAM) as game:
+                    source = CompanyMotionSource(sector_visit_trial=enabled)
+                    self.addCleanup(source.close)
+                    config = source.configure(epoch, 200000)
+                    game.bind(('127.0.0.1', 0))
+
+                    def send(with_visit):
+                        suffix = [str(MAX_COUNTER)] if with_visit else []
+                        payload = '|'.join([*fields, *suffix, '']).encode()
+                        game.sendto(source._prefix() + payload, ('127.0.0.1', config['port']))
+                        return source.poll(lambda peer: peer == game.getsockname())
+
+                    with self.assertRaisesRegex(ValueError, 'motion packet'):
+                        send(not enabled)
+                    self.assertEqual(send(enabled)['sequence'], MAX_COUNTER)
+
+    def test_visit_boundaries_must_fit_the_received_measurements(self):
+        epoch = 'a' * 32
+        source = CompanyMotionSource(sector_visit_trial=True)
+        self.addCleanup(source.close)
+        destination = ('127.0.0.1', source.configure(epoch, 1)['port'])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as game:
+            game.bind(('127.0.0.1', 0))
+
+            def receive(sequence, sector, first):
+                packet = f'SAMPLE3|{epoch}|1|{sequence}|{sector}|{sequence}|{sequence}|1|2|3|10|0|0|{first}|'
+                game.sendto(source._prefix() + packet.encode(), destination)
+                return source.poll(lambda peer: peer == game.getsockname())
+
+            baseline = receive(5, 'sector_a', 2)
+            for sector, start in [('sector_a', 1), ('sector_a', 5), ('sector_a', 6),
+                                  ('sector_b', 2), ('sector_b', 5), ('sector_b', 9),
+                                  ('sector_b', 0), ('sector_b', '06'), ('sector_b', '-1')]:
+                with self.subTest(sector=sector, start=start), self.assertRaisesRegex(ValueError, 'visit'):
+                    receive(8, sector, start)
+            # Neither a rejected boundary nor several dropped A measurements
+            # should invent a visit or suppress ordinary flight.
+            latest = receive(8, 'sector_a', 2)
+            self.assertEqual(latest['real_velocity']['x'], 10)
+            self.assertIsNone(source.coalesced_return(baseline, latest))
+            self.assertIsNone(receive(10, 'sector_b', 9)['real_velocity'])
+
+    def test_only_a_measured_different_sector_proves_a_coalesced_return(self):
+        source = CompanyMotionSource()
+        self.addCleanup(source.close)
+        epoch = 'a' * 32
+        destination = ('127.0.0.1', source.configure(epoch, 1)['port'])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as game:
+            game.bind(('127.0.0.1', 0))
+
+            def sample(sequence, sector='sector_a'):
+                data = f'SAMPLE3|{epoch}|1|{sequence}|{sector}|{sequence}|{sequence}|1|2|3|-|-|-|'
+                game.sendto(source._prefix() + data.encode(), destination)
+
+            def poll():
+                return source.poll(lambda peer: peer == game.getsockname())
+
+            sample(1)
+            first = poll()
+            game.sendto(source._prefix() + b'GAP', destination)
+            sample(4)
+            self.assertIsNone(source.coalesced_return(first, poll()))
+            sample(3, 'sector_b')  # Out of order, so it cannot establish a visit.
+            sample(5)
+            self.assertIsNone(source.coalesced_return(first, poll()))
+            sample(6, 'sector_b')
+            sample(7)
+            sample(8)
+            latest = poll()
+            self.assertEqual(source.coalesced_return(first, latest), [6, 7])
+            self.assertIsNone(source.coalesced_return(latest, latest))
+            source.discard_pending_motion()
+            self.assertIsNone(source.coalesced_return(first, latest))
+
+    def test_bounded_drain_retains_final_brake_but_respects_gap_age_and_peer(self):
+        source = CompanyMotionSource(cockpit_radar_playback=True, cockpit_max_pilots=1)
+        self.addCleanup(source.close)
+        epoch = 'a' * 32
+        config = source.configure(epoch, 1073)
+        destination = ('127.0.0.1', config['port'])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as owned, \
+                patch('authority.company_motion_source.native_capture_now', return_value=102) as clock:
+            owned.bind(('127.0.0.1', 0))
+            validate = Mock(side_effect=lambda address: address == owned.getsockname())
+            source.observe(validate)
+            view = f'VIEW|cockpit|1|{epoch}|sector_a|1074|0xabc|KHI-630'
+
+            def send(body):
+                owned.sendto(source._prefix() + body.encode('ascii'), destination)
+
+            def sample(sequence, rate=0):
+                send(f'SAMPLE3|{epoch}|1073|{sequence}|sector_a|20|{100 + sequence / 10}'
+                     f'|{sequence}|2|3|{rate}|0|0|')
+
+            def backlog(sequence):
+                sample(sequence)
+                for _ in range(32):
+                    send(view)
+                self.assertIsNone(source.poll(validate))  # One VIEW is still queued.
+
+            sample(1, rate=10)
+            self.assertEqual(source.poll(validate)['sequence'], 1)
+            backlog(2)
+            brake = source.poll(validate)
+            self.assertEqual((brake['sequence'], brake['real_velocity']), (2, dict(x=0, y=0, z=0)))
+            self.assertIsNone(source.poll(validate))
+
+            backlog(3)
+            send('GAP')
+            self.assertIsNone(source.poll(validate))
+            backlog(4)
+            sample(5, rate=12)
+            self.assertEqual(source.poll(validate)['sequence'], 5)
+            backlog(6)
+            clock.return_value = 100.6 + MAX_SAMPLE_AGE
+            self.assertIsNone(source.poll(validate))
+            clock.return_value = 102
+            validate.side_effect = None
+            # The observer suffix cannot release a deferred sample once native ownership fails.
+            validate.return_value = True
+            backlog(7)
+            validate.return_value = False
+            self.assertIsNone(source.poll(validate))
+            validate.return_value = True
+            self.assertIsNone(source.poll(validate))
+
+    def test_client_resume_and_rebind_keep_fresh_pose_behind_old_datagrams(self):
+        source = CompanyMotionSource(cockpit_radar_playback=True, cockpit_max_pilots=1)
+        self.addCleanup(source.close)
+        epoch = 'a' * 32
+        config = source.configure(epoch, 1073)
+        destination = ('127.0.0.1', config['port'])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as owned, \
+                patch('authority.company_motion_client.socket.create_connection') as connect, \
+                patch('authority.company_motion_source.native_capture_now', return_value=100) as clock:
+            owned.bind(('127.0.0.1', 0))
+            validate = lambda address: address == owned.getsockname()
+            source.observe(validate)
+            connect.return_value.send.side_effect = len
+            credential = dict(epoch=epoch, generation='b' * 32, session_epoch='c' * 32,
+                              index=1073, ticket='f' * 64)
+
+            def send(body):
+                owned.sendto(source._prefix() + body.encode('ascii'), destination)
+
+            def sample(sequence):
+                send(f'SAMPLE3|{epoch}|1073|{sequence}|sector_a|20|{100 + sequence / 10}'
+                     f'|{sequence}|2|3|0|0|0|')
+
+            def backlog(sequence):
+                sample(sequence)
+                for _ in range(32):
+                    send(f'VIEW|cockpit|1|{epoch}|sector_a|1074|0xabc|KHI-630')
+                self.assertIsNone(source.poll(validate))
+                sample(sequence + 1)  # Also leave an unread own pose in the old drain.
+
+            def after_resume(window, running):
+                if window == 3 and running:
+                    sample(3)  # Native capture after the resume, in the same UDP drain.
+                    clock.return_value = 100.31
+
+            client = CompanyMotionClient(1, credential, source, validate, on_clock=after_resume)
+            bind = dict(kind='motion_bound', window=1, running=True, last_sequence=0)
+            client._receive(bind)
+            backlog(1)
+            clock.return_value = 100.21
+            client._receive(dict(kind='motion_state', window=2, running=False))
+            clock.return_value = 100.25
+            resume = dict(kind='motion_state', window=3, running=True)
+            with patch('authority.company_motion_client.read_frames', return_value=[resume]):
+                client.poll()
+            self.assertIsNotNone(client._awaiting_sample)
+            self.assertEqual(client._awaiting_sample['sequence'], 3)
+            self.assertIsNone(source.poll(validate))
+
+            backlog(4)
+            clock.return_value = 100.51
+            client.close(transport_lost=True)
+            rebound = CompanyMotionClient(1, credential, source, validate)
+            self.addCleanup(rebound.close)
+            clock.return_value = 100.55
+            rebound._receive(dict(bind, window=3))
+            sample(6)
+            self.assertEqual(source.poll(validate)['sequence'], 6)
+            self.assertIsNone(source.poll(validate))
+
     def test_first_local_motion_stages_require_matching_datagram_owned_peer_and_valid_pose(self):
         stages = []
         source = CompanyMotionSource(on_stage=stages.append)
@@ -326,6 +721,7 @@ class CompanyMotionSourceTest(unittest.TestCase):
             observer = source.observe(validate)
             set_views = Mock()
             observer.bind_views(set_views)
+            observer.set_pilot_roster(())
             observer.set_pilot_roster((12, 7354))
             foreign.sendto(prefix + b'GAP', destination)
             clock.return_value = 10.5
@@ -336,7 +732,7 @@ class CompanyMotionSourceTest(unittest.TestCase):
             source.poll(validate)
             clock.return_value = 11
             source.poll(validate)
-            expected = prefix + f'ROSTER|{epoch}|1|12|7354'.encode()
+            expected = prefix + f'ROSTER|{epoch}|2|12|7354'.encode()
             self.assertEqual(owned.recv(576), expected)
 
             observer.set_pilot_roster((12, 7354))
@@ -349,7 +745,11 @@ class CompanyMotionSourceTest(unittest.TestCase):
             source.poll(validate)
             self.assertEqual(owned.recv(576), expected)
             observer.set_pilot_roster(())
-            self.assertEqual(owned.recv(576), prefix + f'ROSTER|{epoch}|2'.encode())
+            self.assertEqual(owned.recv(576), prefix + f'ROSTER|{epoch}|3'.encode())
+            observer.set_pilot_roster(None)
+            self.assertEqual(owned.recv(576), prefix + f'ROSTER|{epoch}|4|-'.encode())
+            observer.set_pilot_roster(())
+            self.assertEqual(owned.recv(576), prefix + f'ROSTER|{epoch}|5'.encode())
             set_views.assert_not_called()
 
 
@@ -404,6 +804,83 @@ class CompanyMotionObserverTest(unittest.TestCase):
 
     def seen(self, remote, *, actor='0xabcdef', code='WRN-302', peer=None):
         self.send('|'.join(('SEEN', *remote[1:8], actor, code, *remote[8:])), peer=peer)
+
+    def test_opt_in_map_receives_launcher_stamp_and_transport_end(self):
+        default_source = CompanyMotionSource()
+        self.addCleanup(default_source.close)
+        self.assertNotIn('private_map_marker', default_source.configure(self.epoch, 1961))
+        self.assertNotIn('company_map_marker.lua', company_motion_ui(default_source))
+        self.source.close()
+        self.source = CompanyMotionSource(private_map_marker=True)
+        self.addCleanup(self.source.close)
+        config = self.source.configure(self.epoch, 1961)
+        self.assertIs(config['private_map_marker'], True)
+        self.assertIn('company_map_marker.lua', company_motion_ui(self.source))
+        self.destination = ('127.0.0.1', config['port'])
+        self.prefix = f'C|{config["lease"]}|{config["generation"]}|'.encode('ascii')
+        self.observer = self.source.observe(self.validate)
+        self.observer.bind_views(self.views.append)
+        self.view('cockpit', 1)
+        self.view('map', 5)
+        self.poll()
+        with patch('authority.company_motion_observer.time.monotonic', return_value=36.25), \
+                patch('authority.company_motion_observer.time.perf_counter', return_value=36.25):
+            self.observer.snapshot(self.sample(6))
+            cockpit = self.remote()
+            raw = self.owned.recv(MAX_OBSERVER_DATAGRAM).removeprefix(self.prefix).decode('ascii').split('|')
+            self.assertEqual((len(raw), raw[:4]), (17, ['REMOTE', 'map', '5', self.epoch]))
+            self.assertEqual(raw[14:], ['1', '6', '36.25'])
+            self.seen(cockpit)
+            self.seen(raw[:-1])
+            self.poll()
+            self.assertEqual(self.source.observer_stats()['slots']['map']['samples_confirmed'], 1)
+            self.observer.transport_lost(7354, self.generation)
+        self.assertEqual(self.owned.recv(MAX_OBSERVER_DATAGRAM), self.prefix +
+                         f'END|map|5|{self.epoch}|7354|{self.generation}|sector_a'.encode('ascii'))
+
+        # Lua renews the same selection at a new serial after END. The
+        # launcher's view subscription stays selected and rejects stale SEEN.
+        self.view('map', 6)
+        self.seen(raw[:-1])
+        self.poll()
+        self.assertEqual(self.views, [[{'sector_macro': 'sector_a', 'indices': [7354]}]])
+        self.assertEqual(self.source.observer_stats()['slots']['map']['samples_confirmed'], 1)
+        replacement = 'c' * 32
+        self.observer.snapshot(dict(self.sample(1), generation=replacement))
+        self.assertEqual(self.remote()[1], 'cockpit')
+        fresh = self.owned.recv(MAX_OBSERVER_DATAGRAM).removeprefix(self.prefix).decode('ascii').split('|')
+        self.assertEqual(fresh[1:8], ['map', '6', self.epoch, '7354', replacement, '1', 'sector_a'])
+        self.seen(fresh[:-1])
+        self.poll()
+        stats = self.source.observer_stats()['slots']['map']
+        self.assertEqual(stats['samples_confirmed'], 2)
+        self.assertEqual(stats['last_confirmed']['generation'], replacement)
+
+    def test_server_npc_reading_follows_only_the_matching_acknowledged_pose(self):
+        self.view('cockpit', 1)
+        self.view('map', 1, code='OLD-001')
+        self.poll()
+        sample = self.sample(1)
+        health = dict(shield=5724, shieldmax=5750, hull=6400, hullmax=6400)
+        self.observer.snapshot(sample)
+        self.observer.correlate_npc_health(sample, 'WRN-302', health)
+        cockpit, map_view = self.remote(), self.remote()
+        self.seen(cockpit, peer=self.foreign)
+        self.seen(map_view, code='OLD-001')
+        self.poll()
+        slots = self.source.observer_stats()['slots']
+        self.assertIsNone(slots['cockpit']['last_confirmed'])
+        self.assertNotIn('server_npc_health', slots['map']['last_confirmed'])
+        self.seen(cockpit)
+        self.poll()
+        self.assertEqual(self.source.observer_stats()['last_confirmed']['server_npc_health'], health)
+        self.clear('map', 2)
+        self.poll()
+        self.observer.snapshot(self.sample(2))
+        self.observer.correlate_npc_health(sample, 'WRN-302', health)
+        self.seen(self.remote())
+        self.poll()
+        self.assertNotIn('server_npc_health', self.source.observer_stats()['last_confirmed'])
 
     def test_simultaneous_views_deduplicate_subscription_but_confirm_each_slot(self):
         self.view('cockpit', 1)

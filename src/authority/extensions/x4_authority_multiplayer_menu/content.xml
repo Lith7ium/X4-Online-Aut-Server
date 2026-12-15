@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<content id="x4_authority_multiplayer_menu" name="X4 Multiplayer" version="100" save="false">
+  <dependency version="900" />
+</content>

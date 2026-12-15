@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Read-only, on demand. Lua paces requests and sweeps again from zero.
+     Cursor positions are local to this changing list. Never infer a loss
+     of knowledge from a skipped row, a shorter page or a later sweep. -->
+<mdscript name="X4AuthorityCompanyMapReader" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+ <cues>
+  <cue name="Read" instantiate="true" namespace="this">
+   <conditions>
+    <event_ui_triggered screen="'X4AuthorityCompanyMapReader'" control="'Read'"/>
+   </conditions>
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <do_if value="typeof $args == datatype.table and typeof @$args.$request_id == datatype.string and $args.$request_id
+          and typeof @$args.$epoch == datatype.string and $args.$epoch
+          and (typeof @$args.$cursor).isnumeric and $args.$cursor ge 0 and $args.$cursor le 65535
+          and $args.$cursor == ($args.$cursor)i">
+     <set_value name="$cursor" exact="($args.$cursor)i"/>
+     <set_value name="$next" exact="0"/>
+     <set_value name="$status" exact="'REFUSED'"/>
+     <set_value name="$rows" exact="''"/>
+     <do_if value="md.X4AuthorityShipRegistry.State.$epoch? and md.X4AuthorityShipRegistry.State.$faulted?
+           and not md.X4AuthorityShipRegistry.State.$faulted and md.X4AuthorityShipRegistry.State.$epoch == $args.$epoch
+           and @player.galaxy.exists">
+      <find_sector name="$sectors" space="player.galaxy" multiple="true" known="true" sortbyvalue="loop.element.seed"/>
+      <find_station name="$stations" space="player.galaxy" multiple="true" known="true" sortbyvalue="loop.element.seed"/>
+      <set_value name="$total" exact="$sectors.count + $stations.count"/>
+      <do_if value="$total le 65535">
+       <set_value name="$status" exact="'OK'"/>
+       <set_value name="$position" exact="$cursor"/>
+       <do_while value="$position lt $total and $position lt $cursor + 8">
+        <set_value name="$position" operation="add" exact="1"/>
+        <do_if value="$position le $sectors.count">
+         <set_value name="$sector" exact="$sectors.{$position}"/>
+         <set_value name="$station" exact="null"/>
+        </do_if>
+        <do_else>
+         <set_value name="$offset" exact="$position - $sectors.count"/>
+         <set_value name="$station" exact="$stations.{$offset}"/>
+         <set_value name="$sector" exact="@$station.sector"/>
+        </do_else>
+        <include_actions ref="AppendKnown"/>
+       </do_while>
+       <do_if value="$position lt $total">
+        <set_value name="$next" exact="$position"/>
+       </do_if>
+      </do_if>
+     </do_if>
+     <raise_lua_event name="'X4AuthorityCompanyMapReader.Result'" param="'%s|%s|%s|%s|%s'.[$args.$request_id,$args.$epoch,$status,$cursor,$next] + $rows"/>
+    </do_if>
+   </actions>
+  </cue>
+
+  <library name="AppendKnown" purpose="include_actions">
+   <actions>
+    <do_if value="@$sector.isclass.sector and $sector.isknown and @$sector.macro.id">
+     <find_sector name="$matches" macro="$sector.macro" multiple="true"/>
+     <do_if value="$matches.count == 1 and $matches.{1} == $sector">
+      <do_if value="$position le $sectors.count">
+       <set_value name="$rows" exact="$rows + '|%s,-,-'.[$sector.macro.id]"/>
+      </do_if>
+      <do_elseif value="@$station.isclass.station and $station.isoperational and $station.sector == $sector
+            and $station.isknown and @$station.idcode and @$station.macro.id">
+       <!-- Count every matching code, including unknown or inactive stations.
+            No information about those candidates leaves the server. -->
+       <find_station name="$local" space="$sector" multiple="true" checkoperational="false"/>
+       <set_value name="$count" exact="0"/>
+       <do_for_each name="$candidate" in="$local">
+        <do_if value="@$candidate.idcode == $station.idcode">
+         <set_value name="$count" operation="add" exact="1"/>
+        </do_if>
+       </do_for_each>
+       <do_if value="$count == 1 and $local.indexof.{$station} gt 0">
+        <set_value name="$rows" exact="$rows + '|%s,%s,%s'.[$sector.macro.id,$station.idcode,$station.macro.id]"/>
+       </do_if>
+      </do_elseif>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+ </cues>
+</mdscript>

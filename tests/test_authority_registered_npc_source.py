@@ -91,13 +91,15 @@ class RegisteredNpcMeasurementTests(unittest.TestCase):
         self.assertEqual(rows, [])
 
 
-class RegisteredNpcSourceTests(unittest.TestCase):
+class RegisteredNpcSourceHarness(unittest.TestCase):
+    observe_health = False
+
     def setUp(self):
         self.now = time.monotonic()
         self.unreserved = True
         self.service = CompanyMotionService()
         self.addCleanup(self.service.close)
-        self.source = RegisteredNpcSource(target(), clock=lambda: self.now)
+        self.source = RegisteredNpcSource(target(), clock=lambda: self.now, observe_health=self.observe_health)
         self.addCleanup(self.source.close)
         self.source.attach(self.service, lambda: self.unreserved)
         if sys.platform.startswith('linux'):
@@ -120,14 +122,120 @@ class RegisteredNpcSourceTests(unittest.TestCase):
         self.sender.connect(self.source._socket.getsockname())
         self.addCleanup(self.sender.close)
 
-    def send(self, sequence=1, *, sector='sector_a', code='ABC-401', owner='argon', actor='0x301', velocity=None):
+    def send(self, sequence=1, *, sector='sector_a', code='ABC-401', owner='argon', actor='0x301', velocity=None,
+             health=None):
         rates = ('-', '-', '-') if velocity is None else tuple(str(value) for value in velocity)
         row = ('SAMPLE3', EPOCH, '40', str(sequence), code, owner, actor, sector, str(sequence),
                str(self.now), '45.125', '-2.25', '3000.5', *rates)
+        if health is not None:
+            row = ('SAMPLE3H', *row[1:], *map(str, health))
         self.sender.send(self.source._prefix + '|'.join(row).encode('ascii'))
 
     def observation(self):
-        return self.service._npc_observation
+        return self.service._npc_observations.get(40)
+
+
+class RegisteredNpcHealthTests(RegisteredNpcSourceHarness):
+    observe_health = True
+
+    def confirm_join(self, marker, *, owner='argon'):
+        checkpoint = Checkpoint('join', Path('/join'), 'a' * 64, 101, marker * 32)
+        candidate = self.source.join_candidate()
+        self.assertIsNotNone(candidate)
+        candidate.observe('component', 5, dict(SAVED, owner=owner, id='[0x207]'), 40)
+        self.source.confirm_join_checkpoint(checkpoint, dict(SNAPSHOT, run_id=checkpoint.marker), candidate)
+        return checkpoint
+
+    def start_observation(self):
+        self.confirm_join('c')
+        self.service.set_running(True)
+        self.send(health=(574, 600, 800, 800))
+        self.source.poll()
+        return self.observation().binding
+
+    def test_second_join_requires_fresh_checkpoint_and_discards_pre_pause_udp(self):
+        first = self.start_observation()
+        self.now = time.monotonic()
+        self.send(2, health=(575, 600, 800, 800))
+        self.service.set_running(False)
+        # A synchronous checkpoint can precede the next call to poll().
+        self.now = time.monotonic()
+        join = self.confirm_join('d')
+        self.assertFalse(self.source.reserved_or_unverified(join, ()))
+        self.source.poll()
+        self.service.set_running(True)
+        self.source.poll()
+        self.assertIsNone(self.observation())
+        self.now = time.monotonic()
+        self.send(1, health=(548, 600, 800, 800))
+        self.source.poll()
+        new = self.observation()
+        self.assertNotEqual(first.generation, new.binding.generation)
+        self.assertEqual(new.binding.window, self.service.window)
+        self.assertEqual(new.health['shield'], 548)
+        self.assertIsNone(new.last_sample['real_velocity'])
+        self.assertEqual(self.source.stats()['stale_samples_discarded'], 1)
+        self.assertEqual(self.source.stats()['verified_resumptions'], 1)
+
+    def test_stale_checkpoint_cannot_restart_observation(self):
+        self.start_observation()
+        self.service.set_running(False)
+        self.source.poll()
+        stale = self.confirm_join('c')
+        self.assertTrue(self.source.reserved_or_unverified(stale, ()))
+        self.service.set_running(True)
+        self.source.poll()
+        self.assertEqual(self.source.stats()['end_reason'], 'resume_checkpoint_unverified')
+
+    def test_owner_change_cannot_restart_observation(self):
+        self.start_observation()
+        self.service.set_running(False)
+        changed = self.confirm_join('d', owner='teladi')
+        self.assertTrue(self.source.reserved_or_unverified(changed, ()))
+        self.service.set_running(True)
+        self.source.poll()
+        self.assertEqual(self.source.stats()['end_reason'], 'resume_checkpoint_unverified')
+
+    def test_runtime_actor_must_still_match_after_resume(self):
+        self.start_observation()
+        self.service.set_running(False)
+        self.confirm_join('d')
+        self.service.set_running(True)
+        self.now = time.monotonic()
+        self.send(actor='0x999', health=(574, 600, 800, 800))
+        self.source.poll()
+        self.assertIsNone(self.observation())
+        self.assertEqual(self.source.stats()['end_reason'], 'invalid_native_sample')
+
+    def test_reading_is_bound_to_its_sample_and_never_reused(self):
+        self.service.set_running(True)
+        self.send(health=(574, 600, 800, 800))
+        self.source.poll()
+        self.assertEqual(self.observation().health, dict(shield=574, shieldmax=600, hull=800, hullmax=800))
+        self.now = time.monotonic()
+        self.send(2)
+        self.source.poll()
+        self.assertEqual(self.observation().last_sample['sequence'], 2)
+        self.assertIsNone(self.observation().health)
+        self.assertEqual(self.source.stats()['health_samples'], 1)
+
+    def test_invalid_native_health_retires_before_a_queued_reading_can_escape(self):
+        self.service.set_running(True)
+        self.send(health=(574, 600, 800, 800))
+        self.send(2, health=('nan', 600, 800, 800))
+        self.source.poll()
+        self.assertEqual(self.source.stats()['end_reason'], 'invalid_native_sample')
+        self.assertEqual(self.source.stats()['samples'], 0)
+        self.assertIsNone(self.observation())
+
+
+class RegisteredNpcSourceTests(RegisteredNpcSourceHarness):
+    def test_health_is_not_accepted_without_opt_in(self):
+        self.service.set_running(True)
+        self.send(health=(574, 600, 800, 800))
+        self.source.poll()
+        self.assertEqual(self.source.stats()['end_reason'], 'invalid_native_sample')
+        self.assertIsNone(self.observation())
 
     def test_owned_sample_has_exact_identity_position_and_velocity_without_application_authority(self):
         self.source.poll()
@@ -186,8 +294,9 @@ class RegisteredNpcSourceTests(unittest.TestCase):
         candidate = self.source.join_candidate()
         snapshot = dict(SNAPSHOT, run_id=join.marker)
 
-        def scan(checkpoint, *, observe_universe):
+        def scan(checkpoint, *, observe_universe, observe_info=None):
             self.assertEqual(checkpoint, join)
+            self.assertIsNone(observe_info)
             observe_universe('component', 5, dict(SAVED, id='[0x201]'), 40)
             return snapshot
 
@@ -248,24 +357,82 @@ class RegisteredNpcSourceTests(unittest.TestCase):
         self.assertEqual(self.observation().last_sample['real_velocity']['x'], 7.0)
         self.assertFalse(self.service._application_pending)
 
-    def test_fresh_packet_after_silent_source_deadline_cannot_revive_it(self):
+    def test_capture_gap_reacquires_with_new_generation_and_no_initial_velocity(self):
         self.service.set_running(True)
-        self.send()
-        self.source.poll()
-        self.now += 2.5
-        self.send(2)
-        self.source.poll()
-        self.assertEqual(self.source.stats()['end_reason'], 'source_expired')
-        self.assertIsNone(self.observation())
+        with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: self.now):
+            self.send()
+            self.source.poll()
+            old_binding = self.observation().binding
+            self.now += 2.5
+            self.send(2, velocity=(100, 0, 0))
+            self.source.poll()
+            new_binding = self.observation().binding
+            self.assertNotEqual(old_binding.generation, new_binding.generation)
+            self.assertEqual(old_binding.window, new_binding.window)
+            self.assertIsNone(self.observation().last_sample['real_velocity'])
+            self.assertFalse(self.service.publish_npc_sample(old_binding, None))
+            stats = self.source.stats()
+            self.assertIsNone(stats['end_reason'])
+            self.assertEqual(stats['expiry'], {'cause': 'capture_gap', 'previous_sequence': 1,
+                             'previous_capture': self.now - 2.5, 'next_sequence': 2,
+                             'next_capture': self.now, 'checked_at': self.now})
+            self.now += .1
+            self.send(3, velocity=(110, 0, 0))
+            self.source.poll()
+            self.assertIs(self.observation().binding, new_binding)
+            self.assertEqual(self.observation().last_sample['real_velocity']['x'], 110)
+            self.assertFalse(self.service._application_pending)
 
-    def test_missing_samples_expire(self):
+    def expire_observation(self):
         self.service.set_running(True)
         self.send()
         self.source.poll()
         self.now += 3
         self.source.poll()
         self.assertIsNone(self.observation())
-        self.assertEqual(self.source.stats()['end_reason'], 'source_expired')
+        stats = self.source.stats()
+        self.assertIsNone(stats['end_reason'])
+        self.assertEqual(stats['expiry'], {'cause': 'no_fresh_capture', 'previous_sequence': 1,
+                         'previous_capture': self.now - 3, 'checked_at': self.now})
+
+    def test_missing_samples_expire_until_fresh_owned_sample(self):
+        with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: self.now):
+            self.expire_observation()
+            self.send(2)
+            self.source.poll()
+            self.assertEqual(self.observation().last_sample['sequence'], 2)
+
+    def test_suspended_source_remains_fenced_by_native_end_identity_and_window(self):
+        for failure, reason in (
+                ('end', 'native_snapshot_sector_missing'),
+                ('replay', 'invalid_native_sample'),
+                ('actor', 'invalid_native_sample'),
+                ('reservation', 'source_guard_failed'),
+                ('missed_pause', 'motion_window_ended')):
+            with self.subTest(failure=failure):
+                # Each case owns a separate native peer and source lease.
+                case = type(self)()
+                case.setUp()
+                try:
+                    with patch('authority.company_motion_service.time.monotonic', side_effect=lambda: case.now):
+                        case.expire_observation()
+                        if failure == 'end':
+                            case.sender.send(case.source._prefix + b'END|snapshot_sector_missing')
+                        elif failure == 'replay':
+                            case.send(1)
+                        elif failure == 'actor':
+                            case.send(2, actor='0x401')
+                        elif failure == 'reservation':
+                            case.unreserved = False
+                        else:
+                            case.service.set_running(False)
+                            case.service.set_running(True)
+                        case.send(3)
+                        case.source.poll()
+                        self.assertEqual(case.source.stats()['end_reason'], reason)
+                        self.assertIsNone(case.observation())
+                finally:
+                    case.doCleanups()
 
     def test_initial_runtime_resolution_has_no_two_second_python_deadline(self):
         self.service.set_running(True)

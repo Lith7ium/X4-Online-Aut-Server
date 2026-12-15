@@ -1,4 +1,4 @@
-"""Offline checks for the provider's one-shot stock undock evidence."""
+"""Offline checks for the provider's serialized stock undock evidence."""
 from pathlib import Path
 import shutil
 import socket
@@ -32,10 +32,11 @@ class NativeUndockTests(unittest.TestCase):
         owner.start()
         self.peer.send(f'UNDOCK_HELLO|{self.provider._lease}'.encode())
 
-    def row(self, status, *, witness='0', actors=ACTORS, station=REQUEST['station_code']):
-        ordered = (REQUEST['sector'], station, REQUEST['bay_seed'], REQUEST['bay_macro'], REQUEST['dockarea_macro'])
-        row = (REQUEST['request_id'], status, BINDING['registry_epoch'], str(BINDING['ship_index']),
-               BINDING['ship_code'], *ordered, BINDING['captain_seed'], witness, 'Wait', 'running', *actors)
+    def row(self, status, *, witness='0', actors=ACTORS, station=REQUEST['station_code'],
+            binding=BINDING, request=REQUEST):
+        ordered = (request['sector'], station, request['bay_seed'], request['bay_macro'], request['dockarea_macro'])
+        row = (request['request_id'], status, binding['registry_epoch'], str(binding['ship_index']),
+               binding['ship_code'], *ordered, binding['captain_seed'], witness, 'Wait', 'running', *actors)
         self.peer.send('|'.join(('UNDOCK_RESULT', self.provider._lease, *row)).encode())
 
     def begin(self):
@@ -54,6 +55,31 @@ class NativeUndockTests(unittest.TestCase):
         self.assertEqual(self.provider.begin(BINDING, REQUEST), expected)
         with self.assertRaisesRegex(ValueError, 'request ID reused'):
             self.provider.begin(BINDING, dict(REQUEST, bay_seed='1'))
+
+    def test_successive_ships_have_independent_receipts_and_no_replay(self):
+        self.begin()
+        second = dict(REQUEST, request_id='c' * 32, bay_seed='0')
+        other_ship = dict(BINDING, ship_code='BBS-493', ship_index=1077, captain_seed='24')
+        with self.assertRaisesRegex(RuntimeError, 'already active'):
+            self.provider.begin(other_ship, second)
+        self.row('awaiting')
+        self.row('undocked', witness='1')
+        self.assertEqual(self.provider.poll(), dict(REQUEST, outcome='confirmed'))
+
+        self.assertIsNone(self.provider.begin(other_ship, second))
+        wire = self.peer.recv(1024).decode().split('|')
+        self.assertEqual(wire[2:6], [second['request_id'], other_ship['registry_epoch'], '1077', 'BBS-493'])
+        self.row('undocked', witness='1')  # Late result for the first ship.
+        self.assertIsNone(self.provider.poll())
+        args = dict(binding=other_ship, request=second, actors=('0x201', '0x202', '0x103', '0x204'))
+        self.row('awaiting', **args)
+        self.row('undocked', witness='1', **args)
+        self.assertEqual(self.provider.poll(), dict(second, outcome='confirmed'))
+        self.assertEqual(self.provider.begin(BINDING, REQUEST), dict(REQUEST, outcome='confirmed'))
+        self.assertEqual(self.provider.begin(other_ship, second), dict(second, outcome='confirmed'))
+        self.peer.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(1024)
 
     def test_changed_actors_leave_dispatch_unknown_and_fenced(self):
         self.begin()
@@ -137,6 +163,7 @@ reply(issued[2], 'idle')
 step(.375)
 local write=issued[3]
 assert(#issued==3 and not write.check_only and write.nonce~=issued[2].nonce)
+assert(issued[1].request_id==id and issued[2].request_id==id and write.request_id==id)
 assert(write.checked_ship=='0x01' and write.checked_captain=='0x02'
        and write.checked_station=='0x03' and write.checked_bay=='0x04')
 -- The engine may have submitted the order. No acknowledgement is observed.

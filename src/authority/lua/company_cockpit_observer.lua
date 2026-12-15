@@ -2,6 +2,7 @@
 local M = {}
 local SCREEN = 'X4AuthorityCompanyCockpitObserver'
 local INTERVAL, FRESHNESS = 0.15, 0.45
+local CONTACT_FRESHNESS, MAX_CONTACT_RANGE = 0.25, 100000000
 local MAX_INDEX = 200000
 local MAX_PILOTS = 3
 local COCKPIT_SLOTS = {'cockpit', 'cockpit2', 'cockpit3'}
@@ -29,6 +30,11 @@ end
 local function same_hull(a, b)
     return a ~= nil and b ~= nil and a.actor == b.actor and a.space == b.space
         and a.sector_macro == b.sector_macro and a.code == b.code
+        and a.captain == b.captain
+end
+
+local function same_cockpit(a, b)
+    return a.own_actor == b.own_actor and a.own_sector == b.own_sector
 end
 
 local function clone_row(row)
@@ -36,6 +42,8 @@ local function clone_row(row)
     return {
         epoch = row.epoch, sector_macro = row.sector_macro, index = row.index,
         code = row.code, actor = row.actor, mode = row.mode,
+        observation_only = row.observation_only,
+        idle_captain = row.idle_captain,
     }
 end
 
@@ -70,12 +78,12 @@ function M.new(pinned, own_index, engine)
         last = now
         local ok, probe = pcall(engine.probe)
         if not ok then probe = nil end
-        if pending then
+        if not probe or (pending and not same_cockpit(pending.probe, probe)) then
+            pending, next_poll = nil, nil
+        elseif pending then
             local expired = now >= pending.deadline
             local mismatch = false
-            if probe == nil then
-                mismatch = true
-            elseif pending.probe.mode ~= 'radar' then
+            if pending.probe.mode ~= 'radar' then
                 mismatch = not same_hull(pending.probe, probe) or pending.probe.mode ~= probe.mode
             elseif probe.mode ~= 'radar' then
                 mismatch = true
@@ -189,6 +197,11 @@ function M.new(pinned, own_index, engine)
             and row.index == index and row.actor == actor and row.code == code
     end
 
+    function api:suspend()
+        pending, observed, next_poll = nil, nil, nil
+        if engine.on_suspend then pcall(engine.on_suspend) end
+    end
+
     function api:close()
         closed, pending, observed = true, nil, nil
     end
@@ -208,11 +221,19 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
 
     local pending, last, next_poll
     local slots, roster = {}, {}
+    local function is_active_pilot(index)
+        for _, pilot_index in ipairs(roster) do
+            if pilot_index == index then return true end
+        end
+        return false
+    end
+    local contact_scope, contact_revision = nil, 0
     local sequence = 0
     local closed = false
 
     local function clear_all()
         for k = 1, max_pilots do slots[k] = nil end
+        contact_scope = nil
     end
 
     local function inspect()
@@ -227,12 +248,20 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
         last = now
         local ok, probe = pcall(engine.probe)
         if not ok then probe = nil end
-        if pending and (now >= pending.deadline or probe == nil) then
-            pending = nil
+        if contact_scope and (not probe or probe.own_actor ~= contact_scope.actor
+                or probe.own_sector ~= contact_scope.sector
+                or now - contact_scope.requested_at > CONTACT_FRESHNESS) then
+            contact_scope = nil
         end
         if probe == nil then
+            pending, next_poll = nil, nil
             clear_all()
             return nil, now
+        end
+        if pending and not same_cockpit(pending.probe, probe) then
+            pending, next_poll = nil, nil
+        elseif pending and now >= pending.deadline then
+            pending = nil
         end
         for k = 1, max_pilots do
             local entry = slots[k]
@@ -259,10 +288,23 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
     local function receive(_, row)
         if not pending or type(row) ~= 'string' or row:sub(1, #pending.id + 1) ~= pending.id .. '|' then return end
         local request = pending
-        local probe = inspect()
+        local probe, now = inspect()
         local eligible = pending == request and probe ~= nil
         pending = nil
         if not eligible or #row > 1024 then clear_all(); return end
+        local radar_range
+        if engine.read_radar_range then
+            local response, meters = row:match('^(.*)|(%d+)$')
+            radar_range = tonumber(meters)
+            if not radar_range or radar_range >= math.huge then clear_all(); return end
+            row = response
+        end
+        local scope_sector, scope_radius
+        if engine.read_contact_scope then
+            local response, sector, meters = row:match('^(.*)|([^|]+)|(%d+)$')
+            if not response then clear_all(); return end
+            row, scope_sector, scope_radius = response, sector, tonumber(meters)
+        end
         local id, actual_epoch, status, count_text, entries_text =
             row:match('^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]*)$')
         local reported = tonumber(count_text)
@@ -273,6 +315,18 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             return
         end
         local candidates = {}
+        if engine.read_contact_scope then
+            if valid_sector(scope_sector) and scope_radius and scope_radius > 0 and scope_radius <= MAX_CONTACT_RANGE
+                    and now - request.requested_at <= CONTACT_FRESHNESS
+                    and probe.own_actor and probe.own_actor == request.probe.own_actor
+                    and scope_sector == request.probe.own_sector and scope_sector == probe.own_sector then
+                if not contact_scope then contact_revision = contact_revision + 1 end
+                contact_scope = {actor = probe.own_actor, sector = scope_sector, radius = scope_radius,
+                                 requested_at = request.requested_at}
+            else
+                contact_scope = nil
+            end
+        end
         local seen_index, seen_actor = {}, {}
         if reported > 0 and entries_text ~= '' and entries_text ~= '-' then
             for chunk in (entries_text .. ';'):gmatch('([^;]*);') do
@@ -282,10 +336,14 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
                     local index = tonumber(index_text)
                     local actor_id = actor_text and engine.parse_actor(actor_text) or nil
                     local actor_key = actor_id ~= nil and tostring(actor_id) or nil
+                    local idle_ref = rmode and rmode:match('^idle:(0x[%da-fA-F]+)$')
+                    local idle_actor = engine.track_idle_pilots and idle_ref and engine.parse_actor(idle_ref)
+                    local crewed = (rmode == 'crewed' or idle_ref ~= nil) and engine.observe_crewed_pilots == true
+                        and is_active_pilot(index)
                     if index_in(index, count) and index ~= own_index and tostring(index) == index_text
                             and valid_sector(sector) and valid_code(code) and actor_id and actor_key
                             and not seen_index[index] and not seen_actor[actor_key]
-                            and (rmode == 'hud' or rmode == 'hudmap' or rmode == 'radar') then
+                            and (rmode == 'hud' or rmode == 'hudmap' or rmode == 'radar' or crewed) then
                         local hull, final_mode
                         if (rmode == 'hud' or rmode == 'hudmap') and probe.hud_hull
                                 and probe.hud_hull.actor == actor_id
@@ -295,19 +353,24 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
                             final_mode = rmode
                             if engine.confirm then engine.confirm(hull, rmode) end
                         elseif engine.verify_radar_actor then
-                            hull = engine.verify_radar_actor(actor_id, sector, code)
+                            hull = engine.verify_radar_actor(actor_id, sector, code, crewed)
                             final_mode = hull and 'radar' or nil
                         end
                         if hull and final_mode then
+                            local idle_captain = crewed and idle_actor and idle_actor == hull.captain
+                                and idle_actor or nil
                             seen_index[index] = true
                             seen_actor[actor_key] = true
                             candidates[#candidates + 1] = {
                                 hull = hull,
                                 mode = final_mode,
+                                radar_range = radar_range,
                                 deadline = request.deadline,
                                 row = {
                                     epoch = epoch, sector_macro = sector, index = index,
                                     code = code, actor = actor_text, mode = final_mode,
+                                    observation_only = crewed and not idle_captain or nil,
+                                    idle_captain = idle_captain,
                                 },
                             }
                         end
@@ -359,9 +422,13 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             sequence = sequence + 1
             next_poll = now + INTERVAL
             local id = nonce .. '-m-' .. tostring(sequence)
-            pending = {id = id, probe = probe, deadline = now + FRESHNESS}
+            pending = {id = id, probe = probe, requested_at = now, deadline = now + FRESHNESS}
             local ok, issued = pcall(engine.issue, {
                 request_id = id, epoch = epoch, count = count, own = own_index,
+                read_radar_range = engine.read_radar_range,
+                read_contact_scope = engine.read_contact_scope,
+                observe_crewed_pilots = engine.observe_crewed_pilots or nil,
+                track_idle_pilots = engine.track_idle_pilots or nil,
                 mode = 'multi', max_pilots = max_pilots, hud_mode = probe.hud_mode or 'none',
                 pilot1 = roster[1] or 0, pilot2 = roster[2] or 0, pilot3 = roster[3] or 0,
             })
@@ -370,6 +437,12 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
                 clear_all()
             end
         end
+    end
+
+    local function suspend_shared()
+        pending, next_poll = nil, nil
+        clear_all()
+        if engine.on_suspend then pcall(engine.on_suspend) end
     end
 
     local readers = {}
@@ -392,6 +465,30 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             local entry = slots[slot_idx]
             return entry and entry.mode or nil
         end
+        function reader:current_radar_range(index)
+            local _, now = inspect()
+            local entry = slots[slot_idx]
+            -- Use the current range from this very ship observation. HUD
+            -- visibility alone is insufficient to authorize an alignment.
+            if entry and entry.row.index == index and now - (entry.deadline - FRESHNESS) <= .25 then
+                return entry.radar_range
+            end
+        end
+        function reader:is_active_pilot(index)
+            return is_active_pilot(index)
+        end
+        -- Called directly after matches(), which refreshed the local ship
+        -- and its pilot. Bound MD-only checks by request time, not reply time.
+        function reader:matches_idle_captain(index, captain)
+            local entry = slots[slot_idx]
+            return entry ~= nil and captain ~= nil and entry.row.index == index
+                and entry.row.idle_captain == captain and is_active_pilot(index)
+                and last - (entry.deadline - FRESHNESS) <= CONTACT_FRESHNESS
+        end
+        function reader:cached_identity()
+            local entry = slots[slot_idx]
+            if entry then return clone_row(entry.row), entry.mode, entry.radar_range, entry.deadline end
+        end
         function reader:matches(wanted_epoch, sector, index, actor, code)
             inspect()
             local entry = slots[slot_idx]
@@ -399,6 +496,7 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             return row ~= nil and row.epoch == wanted_epoch and row.sector_macro == sector
                 and row.index == index and row.actor == actor and row.code == code
         end
+        reader.suspend = suspend_shared
         function reader:close()
             slots[slot_idx] = nil
             local any_open = false
@@ -411,8 +509,20 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
     end
 
     local multi = {
+        suspend = suspend_shared,
         slot_names = slot_names,
         readers = readers,
+        current_contact_scope = function()
+            inspect()
+            if contact_scope then
+                return {sector_macro = contact_scope.sector, radar_range_m = contact_scope.radius,
+                        requested_at = contact_scope.requested_at, revision = contact_revision,
+                        own_actor = contact_scope.actor, own_index = own_index}
+            end
+        end,
+        clear_contact_scope = function()
+            if engine.read_contact_scope then pending, contact_scope = nil, nil end
+        end,
         close = function()
             closed, pending = true, nil
             clear_all()
@@ -436,6 +546,17 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             return out
         end,
     }
+    function multi:refresh_after_arrival(index)
+        if closed or not engine.read_contact_scope then return end
+        for _, pilot in ipairs(roster) do
+            if pilot == index then
+                -- Let an outstanding MD read finish. Only the next poll moves
+                -- forward. A placement receipt is not a visibility result.
+                next_poll = nil
+                return
+            end
+        end
+    end
     function multi:set_pilot_roster(indices)
         if closed or type(indices) ~= 'table' then return false end
         local replacement, seen = {}, {}
@@ -457,6 +578,11 @@ function M.new_multi(pinned, own_index, max_pilots, engine)
             -- An in-flight result belongs to the old preferences. Let current bindings
             -- expire normally while the next tick requests a fresh result.
             roster, pending, next_poll = replacement, nil, nil
+            for slot, entry in pairs(slots) do
+                if (entry.row.observation_only or entry.row.idle_captain) and not is_active_pilot(entry.row.index) then
+                    slots[slot] = nil
+                end
+            end
         end
         return true
     end
@@ -522,7 +648,13 @@ local function make_x4_helpers(registry_ready)
         return distance ~= nil and distance >= 0 and distance <= range
     end
 
-    local function check_company_ship(cockpit, actor, require_on_screen, require_radar_range)
+    local function captain_id(ref)
+        if not ref then return nil end
+        local ok, id = pcall(ConvertIDTo64Bit, ref)
+        if ok then return resolve.actor_u64(id) end
+    end
+
+    local function check_company_ship(cockpit, actor, require_on_screen, require_radar_range, crewed)
         if not actor or actor == cockpit or not C.IsValidComponent(actor)
                 or not C.IsComponentOperational(actor) or not C.IsComponentClass(actor, 'ship') then
             return nil
@@ -538,7 +670,15 @@ local function make_x4_helpers(registry_ready)
             ship_ref, 'owner', 'isknown', 'isradarvisible', 'isinternallystored',
             'isdocked', 'isdocking', 'pilot', 'assignedpilot', 'assignedaipilot')
         if owner ~= 'player' or known ~= true or radar ~= true or stored ~= false
-                or docked ~= false or docking ~= false or pilot or assigned or ai then
+                or docked ~= false or docking ~= false then
+            return nil
+        end
+        local captain
+        if crewed then
+            captain = captain_id(ai)
+            if not captain or captain ~= captain_id(pilot) or not C.IsValidComponent(captain)
+                    or (assigned and captain ~= captain_id(assigned)) then return nil end
+        elseif pilot or assigned or ai then
             return nil
         end
         if require_on_screen and not C.GetComponentScreenPosition(actor, 32, 32).onScreen then
@@ -552,7 +692,7 @@ local function make_x4_helpers(registry_ready)
         if not valid_sector(sector) or code_ptr == nil or code_ptr == ffi.NULL then return nil end
         local code = ffi.string(code_ptr)
         if not valid_code(code) then return nil end
-        return {actor = actor, space = space, sector_macro = sector, code = code}
+        return {actor = actor, space = space, sector_macro = sector, code = code, captain = captain}
     end
 
     local function probe_hud(cockpit, map_open)
@@ -588,10 +728,10 @@ local function make_x4_helpers(registry_ready)
         return nil, 'none'
     end
 
-    local function verify_radar_actor(actor_id, expected_sector, expected_code)
+    local function verify_radar_actor(actor_id, expected_sector, expected_code, crewed)
         local cockpit = cockpit_view()
         if not cockpit then return nil end
-        local hull = check_company_ship(cockpit, actor_id, false, true)
+        local hull = check_company_ship(cockpit, actor_id, false, true, crewed)
         if not hull or hull.sector_macro ~= expected_sector or hull.code ~= expected_code then
             return nil
         end
@@ -602,13 +742,20 @@ local function make_x4_helpers(registry_ready)
     local function validate_actor(hull)
         local cockpit = cockpit_view()
         if not cockpit or not hull then return false end
-        local checked = check_company_ship(cockpit, hull.actor, false, true)
+        local checked = check_company_ship(cockpit, hull.actor, false, true, hull.captain ~= nil)
         return checked ~= nil and same_hull(checked, hull)
     end
 
     return {
         resolve = resolve,
         cockpit_view = cockpit_view,
+        cockpit_sector = function(cockpit, need_macro)
+            local sector = C.GetContextByClass(cockpit, 'sector', false)
+            if not need_macro then return sector end
+            if sector == 0 or not C.IsValidComponent(sector) then return nil end
+            local ref = native_ref(sector)
+            return ref and GetComponentData(ref, 'macro') or nil
+        end,
         probe_hud = probe_hud,
         verify_radar_actor = verify_radar_actor,
         validate_actor = validate_actor,
@@ -632,14 +779,14 @@ function M.new_x4(pinned, own_index, registry_ready, options)
         local cockpit, map_open = h.cockpit_view()
         if not cockpit then h.clear_hud(); return nil end
         local hull = h.probe_hud(cockpit, map_open)
-        if hull then return hull end
-        if radar_fallback then
-            return {mode = 'radar'}
-        end
-        return nil
+        if not hull and not radar_fallback then return nil end
+        local result = hull or {mode = 'radar'}
+        result.own_actor, result.own_sector = cockpit, h.cockpit_sector(cockpit)
+        return result
     end
     return M.new(pinned, own_index, {
         target_index = radar_fallback and target_index or nil,
+        on_suspend = h.clear_hud,
         on_withdrawal = options.on_withdrawal or function(reason)
             DebugError('[X4LAN] AUTH_COMPANY_COCKPIT_WITHDRAWAL ' .. reason)
         end,
@@ -663,9 +810,15 @@ function M.new_multi_x4(pinned, own_index, registry_ready, options)
         local cockpit, map_open = h.cockpit_view()
         if not cockpit then h.clear_hud(); return nil end
         local hud_hull, hud_mode = h.probe_hud(cockpit, map_open)
-        return {mode = 'multi', hud_hull = hud_hull, hud_mode = hud_mode}
+        return {mode = 'multi', hud_hull = hud_hull, hud_mode = hud_mode, own_actor = cockpit,
+                own_sector = h.cockpit_sector(cockpit, options.read_contact_scope)}
     end
     return M.new_multi(pinned, own_index, max_pilots, {
+        on_suspend = h.clear_hud,
+        observe_crewed_pilots = options.observe_crewed_pilots == true,
+        track_idle_pilots = options.observe_crewed_pilots == true and options.track_idle_pilots == true,
+        read_radar_range = options.read_radar_range == true or nil,
+        read_contact_scope = options.read_contact_scope == true or nil,
         clock = options.clock or GetCurRealTime,
         probe = probe,
         parse_actor = h.resolve.parse_hex,

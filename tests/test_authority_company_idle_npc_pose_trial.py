@@ -14,8 +14,10 @@ class IdleNpcPoseTrialTests(unittest.TestCase):
         pose = ET.fromstring(trial.render_pose(original, '1' * 32))
         release = ET.fromstring(trial.render_undock(
             (root_path / 'tools/dev' / trial.undock.CUE).read_bytes()))
-        recorded = release.find(".//cue[@name='Readback']/actions/do_if/set_value[@name='State.$PoseRelease']")
-        self.assertIsNotNone(recorded)
+        recorded, = release.findall(".//set_value[@name='State.$PoseRelease']")
+        standalone = release.find(".//cue[@name='Readback']/actions/do_if/do_if[@value='not $HasRequestID']")
+        self.assertIs(recorded, standalone[-1])
+        self.assertEqual(standalone[-2].get('exact'), "'undocked'")
         self.assertIsNone(release.find(".//cue[@name='Undocked']//set_value[@name='State.$PoseRelease']"))
         guards = '\n'.join(e.get('value', '') for e in pose.iter() if 'value' in e.attrib)
         for clause in ('$index != 7354', "$args.$frame != 'cluster_01_sector001_macro'",
@@ -31,6 +33,13 @@ class IdleNpcPoseTrialTests(unittest.TestCase):
         self.assertEqual(apply[0].get('name'), 'State.$TrialWrite')
         for mutation in ('teleport_player', 'assign_pilot', 'create_order', 'cancel_order'):
             self.assertEqual(list(pose.iter(mutation)), [])
+
+    def test_native_pilot_confirmation_alone_cannot_enable_the_private_pose_trial(self):
+        source = ET.parse(trial.overlay.ROOT / 'tools/dev' / trial.undock.CUE)
+        standalone = source.find(".//cue[@name='Readback']/actions/do_if/do_if[@value='not $HasRequestID']")
+        standalone.clear()
+        with self.assertRaisesRegex(ValueError, 'standalone berth departure'):
+            trial.render_undock(ET.tostring(source.getroot()))
 
     def test_one_write_with_two_distinct_position_reads(self):
         class Channel:

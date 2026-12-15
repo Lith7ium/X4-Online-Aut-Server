@@ -10,7 +10,7 @@ import zlib
 from xml.parsers import expat
 
 from .checkpoints import Checkpoint
-from .marker_evidence import _parse, MarkerEvidenceError, _PumpCallbackError
+from .marker_evidence import _parse, MarkerCue, MarkerEvidenceError, MarkerString, _PumpCallbackError
 
 
 class RegistryAvailabilityEvidenceError(ValueError):
@@ -67,27 +67,33 @@ def verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
                    verify_source_registry=verify_source_registry, pump=pump)
 
 
-def verify_join_snapshot(checkpoint, *, pump=None, observe_universe=None):
+def verify_join_snapshot(checkpoint, *, pump=None, observe_universe=None, observe_info=None,
+                         require_saved_marker=False):
     """Verify format-3 saved bytes for admission using the checkpoint's run marker.
 
     Epoch and issued count are discovered from the saved snapshot and checked
-    against the source registry. The MD checkpoint marker is a separate check
-    owned by the caller; this function only correlates the snapshot run ID.
+    against the source registry. By default this correlates only the snapshot
+    run ID. Recovery can also require the independent MD checkpoint marker.
     An optional observer receives the element name, depth and attributes of each
     universe element during the existing final pass,
     with an issued index only for components captured as available and operational.
-    Observations are valid only after verification returns successfully.
+    The optional info observer receives the save path and attributes during
+    the first pass. Observations are valid only after verification returns.
     """
     if (not isinstance(checkpoint, Checkpoint) or not isinstance(checkpoint.marker, str)
             or not _HEX32.fullmatch(checkpoint.marker)):
         raise RegistryAvailabilityEvidenceError('join checkpoint requires a run marker')
+    if type(require_saved_marker) is not bool:
+        raise RegistryAvailabilityEvidenceError('invalid saved marker option')
     return _verify(checkpoint, None, checkpoint.marker, None,
                    verify_source_registry=True, pump=pump, discover=True,
-                   observe_universe=observe_universe)
+                   observe_universe=observe_universe, observe_info=observe_info,
+                   require_saved_marker=require_saved_marker)
 
 
 def _verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
-            verify_source_registry, pump, discover=False, observe_universe=None):
+            verify_source_registry, pump, discover=False, observe_universe=None, observe_info=None,
+            require_saved_marker=False):
     if (type(verify_source_registry) is not bool or not isinstance(checkpoint, Checkpoint)
             or (discover and verify_source_registry is not True)
             or (not discover and (not isinstance(expected_epoch, str)
@@ -102,10 +108,16 @@ def _verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
         active_script = active_cue = active_source = active_source_cue = False
         fields = {}
         source_fields = {}
+        marker_cue = MarkerCue('X4AuthorityCheckpointMarker', 'MarkerState') if require_saved_marker else None
 
         def state(path, attrs):
             nonlocal scripts, cues, var_sets, source_scripts, source_cues, source_var_sets
             nonlocal active_script, active_cue, active_source, active_source_cue
+            if marker_cue is not None:
+                marker_cue.observe(path, attrs)
+            if observe_info is not None and len(path) >= 2 and path[1] == 'info':
+                observe_info(tuple(path), attrs)
+                return
             if path == ['savegame', 'md', 'script']:
                 active_script = attrs.get('name') == 'X4AuthorityRegistryAvailabilitySnapshot'
                 active_source = verify_source_registry and attrs.get('name') == 'X4AuthorityShipRegistry'
@@ -136,7 +148,12 @@ def _verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
                         raise RegistryAvailabilityEvidenceError('duplicate source registry field')
                     source_fields[name] = dict(attrs)
 
-        _parse(checkpoint, state, pump=pump)
+        sections = 'md' if observe_info is None else ('info', 'md')
+        _parse(checkpoint, state, pump=pump, section=sections)
+        # A separate script pass follows even when the XML stores strings before
+        # MD. Resolve the cue's own ID, which can differ from the run ID reference.
+        marker_string = (MarkerString(marker_cue.require_reference(), expected_run_id)
+                         if marker_cue is not None else None)
         if (scripts, cues, var_sets) != (1, 1, 1) or set(fields) != _FIELDS:
             raise RegistryAvailabilityEvidenceError('missing or ambiguous snapshot state')
         if verify_source_registry and (
@@ -216,6 +233,8 @@ def _verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
 
         def refs(path, attrs):
             nonlocal active_group, active_ref, pending
+            if marker_string is not None:
+                marker_string.observe(path, attrs)
             if path == ['savegame', 'script', 'refs']:
                 if active_ref and pending is not None:
                     raise RegistryAvailabilityEvidenceError('dangling selected table key')
@@ -307,7 +326,9 @@ def _verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
             elif len(path) > 5 and path[:4] == ['savegame', 'script', 'refs', 'ref'] and active_ref:
                 raise RegistryAvailabilityEvidenceError('nested selected table entry')
 
-        _parse(checkpoint, refs, pump=pump)
+        _parse(checkpoint, refs, pump=pump, section='script')
+        if marker_string is not None:
+            marker_string.require_match()
         if pending is not None or seen != selected_pairs:
             raise RegistryAvailabilityEvidenceError('missing or incomplete selected references')
         if discover:
@@ -385,7 +406,7 @@ def _verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
                 raise RegistryAvailabilityEvidenceError('available component is not a ship')
             found.add(component)
 
-        _parse(checkpoint, components, pump=pump)
+        _parse(checkpoint, components, pump=pump, section='universe')
         if found != wanted:
             raise RegistryAvailabilityEvidenceError('missing saved ship component definition')
         if unavailable_present:
@@ -413,7 +434,11 @@ def _verify(checkpoint, expected_epoch, expected_run_id, expected_count, *,
         raise error.error
     except RegistryAvailabilityEvidenceError:
         raise
-    except (MarkerEvidenceError, OSError, EOFError, expat.ExpatError, zlib.error) as error:
+    except MarkerEvidenceError as error:
+        if require_saved_marker:
+            raise RegistryAvailabilityEvidenceError(f'snapshot or marker verification failed: {error}') from error
+        raise RegistryAvailabilityEvidenceError('snapshot checkpoint could not be verified') from error
+    except (OSError, EOFError, expat.ExpatError, zlib.error) as error:
         raise RegistryAvailabilityEvidenceError('snapshot checkpoint could not be verified') from error
 
 

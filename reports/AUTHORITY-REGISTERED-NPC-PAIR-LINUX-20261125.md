@@ -138,6 +138,151 @@ elapsed real seconds. This run recorded it locally.
 The last-pilot checkpoint hash was
 `13a262385827f8d26522cb4d3232c904ee36fecd6d660224f29e4b89cd7e7f89`.
 
+### A moving freighter on the Fedora GOG server, 4 December
+
+With the stock captain flying MFQ-419, Fedora published 57 poses in one
+generation, covering eight distinct points in Black Hole Sun IV. Two
+different engine readings describe the same flight. Among the first 48
+publications, the rate derived from successive positions was zero 41
+times, absent six times and nonzero once. Across the corresponding 48 MD
+descriptors, the native ship-local velocity and sector-relative basis
+gave speeds of 1,115–1,148 m per game second.
+
+The capture numbers agree in order and all 48 reported game times differ
+by less than 0.5 ms. On 43 rows the two position readings agree within
+2 mm. On the other five the FFI getter already shows the next position,
+0.753–5.794 km ahead. These paired rows lack a shared logged request ID.
+For a moving NPC, combining the MD velocity with coordinates taken by
+the separate getter can join observations from different simulation steps.
+
+The table covers the four complete intervals between *successive changes*
+in the MD position series. For each, the measured velocity was rotated
+into sector axes and integrated over MD game time with the trapezoidal
+rule. The error is the distance between that displacement vector and the
+change in MD position.
+
+| Descriptor interval | Game seconds | Position change | Integrated velocity error |
+| --- | ---: | ---: | ---: |
+| 8–17 | 4.960 | 5,794.5 m | 254.5 m |
+| 17–25 | 4.125 | 4,723.8 m | 10.0 m |
+| 25–33 | 4.095 | 4,717.4 m | 17.9 m |
+| 33–42 | 4.813 | 5,512.3 m | 11.1 m |
+
+All four integrated directions agreed within 0.001°. The time of each
+simulation step inside the measurement interval is unknown. These data
+support measuring position and native velocity together in MD. They do
+not establish the freighter's position between its simulation steps.
+The pilot received zero NPC poses in this run because the client selected
+the wrong observer after constructing the two NPC readers. A constructor
+regression now covers both radar and map at `fdadf342`.
+
+Private evidence under `.local/fedora-mfq-reacquire.1XI9dWpF/fedora/`
+is `result.json` (SHA-256
+`5bf311629364a25c6b35798e7569cd8c7378628cdcfcae8e4f75ab2f656a01cb`)
+and `engine-output.log` (SHA-256
+`96e371069972ad6b19e89525b1db4517ba680ed4d75b797c7c41ac74d69a6445`).
+
+#### Moving positions confirmed by the Bazzite cockpit
+
+At `fdadf342`, a fresh copy of the same marked donor ran on Fedora GOG
+with 12 software rendering workers and FSR Performance. One authenticated
+native Linux pilot took the HVC-420 seat through the internal selected-seat
+launcher and remained stationary in IV. The stock radar reader confirmed
+MFQ-419 at 13,364 m within its 40,000 m range at cockpit game age 568.14.
+The fixed reader confirmed sequences 1–41 of 42 received poses.
+Sequence 7 was the first changing position, at sector XYZ
+(176340.141, 306.602, 5541.179), 13,576.6 m geometrically from HVC, with a
+source-derived rate of 1,133.7 m/s. Sequences 16, 24, 32 and 41 also
+confirmed changed positions, with absent rate fields. At sequence 41,
+MFQ was about 27.77 km from HVC. Native radar then lost sector context
+at cockpit game age 589.77, and sequence 42 had no native confirmation.
+The stock captain flew MFQ. The cockpit reader verified delivery and
+local radar eligibility without applying positions, changing the NPC's
+controls, or rendering a replicated flight.
+
+The Fedora source published 66 poses in one generation, comprising
+10 distinct positions and 58 rate-bearing samples. Its last position
+was (200000, 0, 15.5) at provider game age 602.755, with a derived
+rate of 679.3 m/s. Native sector context ended at provider game age
+603.27. Neither this run nor the preceding 57-pose run hit the
+two-second publication expiry. A separate controlled native gap is
+described below. The preceding run's zero cockpit receipts came from
+the constructor dropping the configured NPC reader.
+
+All 48 new MD and FFI records matched on diagnostic ordinal, actor
+and sector. On 43 pairs XYZ agreed within 2 mm. The remaining five,
+ordinals 7, 16, 24, 32 and 41, differed by 535–5,491 m. At ordinal
+16, MD returned (176340.141, 306.602, 5541.179) and FFI returned
+(181692.266, 319.705, 4315.867). Their provider game ages were
+577.502 and 577.501746 seconds. Consecutive FFI calls around that
+change were 0.457 provider-monotonic seconds apart. At each of the
+five steps, MD agreed with the previous FFI position within 0.6 mm,
+and the new FFI position agreed with the next MD read within 16 mm.
+The four complete later steps spanned 3.817–4.783 provider game
+seconds, with average displacement rates of 1,147.5–1,148.0 m/s.
+Direct native MD read 1,120.4–1,147.6 m/s throughout the 48 pairs.
+The observations bound the position steps and their order without
+resolving the freighter's path between them. The Fedora and Bazzite
+clocks were analyzed independently.
+
+The copied donor retained SHA-256
+`972b596cebcac38396321477287b84e5bf8da0a4b60ec705717be061257f6c01`.
+The actual cockpit download matched the verified provider offer,
+`checkpoint-b8b42bf3ec3d4701a513bfbb51290401`, SHA-256
+`a30a37ac21ae3a07c02114e2a4ad95444a8deae637b4d8a0cbe994d886051aeb`.
+Stock desktop exit produced the paused, marker-verified
+`checkpoint-07b72756e0ef48cf99a4aa3d0621c57d`, SHA-256
+`be114cd16483efd52a6e7d8e445017ce531d34523d3ce8c12ec5de88883cbb13`,
+with matching current and confirmed pointers. X4 exited normally.
+The Bazzite game exited normally. Its launcher correctly reported a
+surviving `dbus-launch` helper after the five-second cleanup deadline
+and exited with status 1. The enclosing systemd unit killed the helper
+before the independent cleanup check. The preceding run had the same failure. Both owned scopes and the
+private server listener were gone after closure. The evidence report
+in `.local/fedora-mfq-native-reader.MH2lrMIo/REPORT.md` has SHA-256
+`96594aae8f86586098873451337f080476c05d1443598f935b6d57c75da76e32`.
+
+#### Native publication expiry and selected-seat exit
+
+At `83bd60a6`, a new copy of the same donor ran with the same Fedora
+renderer and stationary HVC-420 cockpit. Stock radar confirmed
+MFQ-419 at 13,364 m within its 40,000 m range and the cockpit
+confirmed server sequence 1. This armed one disposable 2.6-second
+provider-monotonic test window. The hook let X4 continue to capture
+normal samples and withheld only four validated provider ingress
+observations, sequences 2–5. It neither updated the publication
+deadline nor held native control or end messages. It introduced no
+synthetic poses or NPC writes.
+
+The next genuine capture, sequence 6, followed sequence 1 by 3.844
+provider-monotonic seconds. The provider retired the old publication
+and resumed in a new generation. The same cockpit's native reader
+confirmed sequence 6 at the new baseline with velocity absent. It
+then confirmed sequence 7 at XYZ (176532.078, 307.069, 5497.238) and
+13.66 km geometric separation, with a source-derived rate of
+1,116.9 m/s. The session recorded 36 native radar confirmations.
+The injected gap verifies expiry and fresh reacquisition through a
+real native radar reader. It does not measure frequency of natural
+expiry or demonstrate movement applied by the client. A separate
+unforced capture gap from sequence 56 to 57 lasted 2.971
+provider-monotonic seconds and produced a third generation with
+velocity absent at sequence 57. It occurred after the last cockpit
+confirmation at sequence 40. Only the injected gap demonstrated
+reacquisition through the cockpit.
+
+The actual offered gzip matched the verified save,
+`checkpoint-1cef582e657241e1a7f4046db4e01454`, SHA-256
+`af0a83bd4c05011a1e302853b82012cfb2cdcb63c85d54e68ed74af50fd97777`.
+The selected-seat process ran X4 and its D-Bus daemon under one
+game-scoped bus session. Stock Exit to Desktop completed with
+launcher status 0 and confirmed zero owned child processes. Fedora
+verified a fresh paused departure marker, `checkpoint-b01e7f3ed9634d8e839147209f19bde9`, SHA-256
+`0180661baaec02d2eb4dfdeee45a7c880b5c513590a41e5fe41e65316863bf90`, with matching current and confirmed pointers. The
+private display, server listener and both owned scopes were clear.
+The cloned donor was preserved. The private evidence manifest in
+`.local/fedora-mfq-expiry-bus.9zWkKyyp/evidence.sha256` has SHA-256
+`ab2f5a6f68916a603abe913b0fe13948dc9e6bd8646d26be2db2c79acd102831`.
+
 ## One native position correction on the observing pilot
 
 At `e1c6a7bd` the Linux pilot prepared the temporary Wait on sequence 1,

@@ -216,3 +216,32 @@ send('READ', seventh, '0')
 assert(sent[#sent] == 'MARKET_PAGE|' .. lease .. '|' .. seventh
     .. '|0|buy,resourceprobe_01,8000,15,1,0,10,1|buy,satellite_mk2,12000,25,1,3,10,1'
     .. '|sell,satellite_mk2,11000,12,1,3,10,0')
+
+-- Several 250 ms retries can be waiting when the next X4 frame starts.
+-- Serve the new offset in this update without re-querying X4 or flooding replies.
+local read_prefix = 'MARKET_READ|' .. lease .. '|' .. seventh .. '|'
+local page_prefix = 'MARKET_PAGE|' .. lease .. '|' .. seventh .. '|'
+local before, reads = #sent, #requests
+input = {read_prefix .. '0', read_prefix .. '0', read_prefix .. '1', read_prefix .. '1'}
+tick(true)
+assert(#input == 4 and #sent == before)
+tick(false)
+assert(#input == 0 and #requests == reads and #sent == before + 2)
+assert(sent[before + 1]:find(page_prefix .. '0|', 1, true) == 1)
+assert(sent[before + 2]:find(page_prefix .. '1|', 1, true) == 1)
+send('READ', seventh, '1')
+assert(#sent == before + 3 and sent[#sent] == sent[before + 2])
+
+-- Bound the work on a saturated local queue and keep separate pilots'
+-- new surveys serialized. Repeated OPEN must not start a second read.
+for _ = 1, 17 do input[#input + 1] = 'invalid' end
+local eighth, ninth = string.rep('4', 32), string.rep('5', 32)
+open(eighth, 8, true)
+open(eighth, 8, true)
+open(ninth, 9, true)
+tick(false)
+assert(#input == 4 and #requests == reads)
+tick(false)
+assert(#input == 2 and #requests == reads + 1 and requests[#requests] == eighth)
+tick(false)
+assert(#input == 0 and #requests == reads + 2 and requests[#requests] == ninth)

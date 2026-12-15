@@ -43,6 +43,7 @@ class CompanyPoseOverlayTests(unittest.TestCase):
         code = probe.read_text()
         self.assertEqual(code.count("SetScript('onUpdate'"), 1)
         self.assertIn('allow_apply=true', code)
+        self.assertNotIn('inspect_timing=true', code)
         self.assertIn(load.lua_literal(str(self.profile / 'save')), code)
         self.assertLess(code.index('not registry_checkpoint:ready()'), code.index('company_pose:tick()'))
         from authority_recovered_loopback_server import redact_recovery_config
@@ -57,6 +58,25 @@ class CompanyPoseOverlayTests(unittest.TestCase):
         self.assertIn(self.lab / 'ui.xml', paths)
         self.assertIn(probe, paths)
         self.assertIsNotNone(ET.parse(self.lab / 'md/company_ship_pose.xml').find('.//warp'))
+
+    def test_trial_warp_requires_all_three_angles_and_a_writable_overlay(self):
+        flags = dict(port=23002, epoch=EPOCH, lease=LEASE, trial_company_attitude=True)
+        pose.install(self.case, self.profile, writable=True, **flags)
+        self.assertIn('trial_company_attitude=true', (self.lab / 'ui/authority_world_bridge_probe.lua').read_text())
+        doc = ET.parse(self.lab / 'md/company_ship_pose.xml')
+        apply = doc.find("./cues/library[@name='ApplyPose']/actions/do_if")
+        rotation, = doc.iter('rotation')
+        self.assertIs(rotation, apply.find('warp/rotation'))
+        for axis in ('yaw', 'pitch', 'roll'):
+            self.assertIn(f'$args.${axis}?', apply.get('value'))
+            self.assertEqual(rotation.get(axis), f'($args.${axis})deg')
+
+    def test_cold_inspection_can_read_attitude_without_installing_a_warp(self):
+        pose.install(self.case, self.profile, port=23002, epoch=EPOCH, lease=LEASE,
+                     writable=False, trial_company_attitude=True)
+        code = (self.lab / 'ui/authority_world_bridge_probe.lua').read_text()
+        self.assertIn('allow_apply=false,trial_company_attitude=true', code)
+        self.assertIsNone(ET.parse(self.lab / 'md/company_ship_pose.xml').find('.//warp'))
 
     def test_cold_inspection_omits_warp_and_archives_only_its_own_cue_without_overwrite(self):
         self.install(False)

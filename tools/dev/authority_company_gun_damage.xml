@@ -8,8 +8,9 @@
     <set_value name="$before_shield" exact="$target.shield"/>
     <set_value name="$before_hull" exact="$target.hull"/>
     <set_value name="$before_age" exact="player.age / 1s"/>
-    <apply_attackstrength object="$target" attacker="$source" hullshield="$amount"
-                          hullonly="0" shieldonly="0" hullnoshield="0">
+    <apply_attackstrength object="$target" attacker="$source"
+                          hullshield="if $npc_shield_salvo then 0 else $amount"
+                          hullonly="0" shieldonly="if $npc_shield_salvo then $amount else 0" hullnoshield="0">
      <result killed="$killed"/>
     </apply_attackstrength>
     <do_if value="@$target.shield ge 0 and @$target.hull ge 0 and @$target.maxshield ge 0 and @$target.maxhull gt 0">
@@ -54,6 +55,7 @@
      <set_value name="$killed" exact="false"/>
      <set_value name="$witness" exact="'-'"/>
      <set_value name="$encoded" exact="'-'"/>
+     <set_value name="$npc_shield_salvo" exact="false"/>
      <do_if value="@$args.$lease == @State.$lease and $args.$serial le @State.$last_serial">
       <!-- The old operation may already have changed health. Never redispatch it. -->
       <set_value name="$status" exact="'unknown'"/>
@@ -83,26 +85,67 @@
     <cancel_cue cue="this"/>
    </actions>
   </cue>
-  <cue name="Group" instantiate="true" namespace="this">
-   <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunDamage'" control="'Group'"/></conditions>
+  <library name="ReportGroup" purpose="include_actions">
    <actions>
-    <set_value name="$args" exact="event.param3"/>
+    <do_if value="$shield_salvo and not $npc_shield_salvo">
+     <raise_lua_event name="'X4AuthorityCompanyGunDamage.ShieldSalvoResult'" param="$group_result"/>
+    </do_if>
+    <do_elseif value="$npc_shield_tail">
+     <raise_lua_event name="'X4AuthorityCompanyGunDamage.NpcShieldTailResult'" param="$group_result"/>
+    </do_elseif>
+    <do_elseif value="$npc_shield_salvo">
+     <raise_lua_event name="'X4AuthorityCompanyGunDamage.NpcShieldSalvoResult'" param="$group_result"/>
+    </do_elseif>
+    <do_else>
+     <raise_lua_event name="'X4AuthorityCompanyGunDamage.GroupResult'" param="$group_result"/>
+    </do_else>
+   </actions>
+  </library>
+  <library name="CheckNpcTarget" purpose="include_actions">
+   <actions>
+    <set_value name="$npc_target_current" exact="not $npc_shield_salvo or (
+        $index == __PROVIDER_NPC_SHIELD_INDEX__ and @$target.idcode == '__PROVIDER_NPC_SHIELD_CODE__'
+        and @$target.owner and $target.owner != faction.player
+        and @$target.trueowner and $target.trueowner != faction.player
+        and $target != player.ship and $target != player.occupiedship and $target != player.controlled
+        and @$source.sector.isclass.sector and @$target.sector == $source.sector
+        and (not $npc_shield_tail or (
+          (@$target.lastattacker == $source
+           or (__PROVIDER_SHARED_NPC_SALVOS__ and $args.$partner_source? and @$target.lastattacker.isoperational
+               and @$target.lastattacker.owner == faction.player
+               and '%s'.[$target.lastattacker] == @$args.$partner_source))
+          and '%s'.[$source] == @$args.$anchor_source and '%s'.[$target] == @$args.$anchor_target
+          and @$target.hull ge $anchor_hull - 0.000001 and @$target.hull le $anchor_hull + 0.000001)))"/>
+   </actions>
+  </library>
+  <library name="ApplyGroup" purpose="include_actions">
+   <actions>
     <do_if value="typeof $args == datatype.table and @$args.$lease == '__PROVIDER_GROUP_LEASE__'
                   and @$args.$lease != '-' and typeof @$args.$generation == datatype.string
                   and typeof @$args.$epoch == datatype.string
                   and @$args.$serial ge 1 and $args.$serial le 2147483647 and ($args.$serial)i == $args.$serial
                   and @$args.$source ge 1 and $args.$source le 200000 and ($args.$source)i == $args.$source
-                  and @$args.$count ge 1 and $args.$count le 32 and ($args.$count)i == $args.$count">
+                  and @$args.$count ge 1 and ($args.$count)i == $args.$count
+                  and $args.$count le (if $npc_shield_tail then 63 else 32)">
      <set_value name="$identity" exact="'%s|%s|%s|%s|%s'.[
          $args.$lease,($args.$serial)i,$args.$generation,$args.$epoch,($args.$source)i]"/>
      <set_value name="$status" exact="'refused'"/>
      <do_if value="@$args.$lease == @State.$lease and $args.$serial le @State.$last_serial">
       <set_value name="$status" exact="'unknown'"/>
      </do_if>
-     <do_elseif value="md.X4AuthorityShipRegistry.State.$ships? and md.X4AuthorityShipRegistry.State.$byship?
+     <do_elseif value="(not $shield_salvo
+                         or (not $npc_shield_salvo and (__PROVIDER_SHIELD_SALVOS__ and $args.$count ge 2))
+                         or ($npc_shield_salvo and __PROVIDER_NPC_SHIELD_SALVOS__))
+                       and md.X4AuthorityShipRegistry.State.$ships? and md.X4AuthorityShipRegistry.State.$byship?
                        and @md.X4AuthorityShipRegistry.State.$faulted == false
                        and @md.X4AuthorityShipRegistry.State.$epoch == $args.$epoch">
       <set_value name="$source" exact="@md.X4AuthorityShipRegistry.State.$ships.{($args.$source)i}"/>
+      <do_if value="$npc_shield_tail">
+       <!-- The live Lua adapter passes the already verified direct's hull
+            as integer chunks. No anchor survives in persistent cue state. -->
+       <set_value name="$anchor_hull" exact="@$args.$anchor_block * 67108864.0
+           + @$args.$anchor_whole + @$args.$anchor_fraction / 1048576.0"/>
+      </do_if>
       <do_if value="@$source.isclass.ship and $source.isoperational
                     and $source.owner == faction.player and $source.trueowner == faction.player
                     and @md.X4AuthorityShipRegistry.State.$byship.{$source} == $args.$source">
@@ -117,14 +160,17 @@
         <set_value name="$index" exact="@$args.{$index_key}"/>
         <set_value name="$amount" exact="@$args.{$amount_key}"/>
         <do_if value="$index ge 1 and $index le 200000 and ($index)i == $index
-                      and $index != $args.$source and $amount gt 0 and $amount le 9007199254740991L">
+                      and $index != $args.$source and $amount gt 0 and $amount le 9007199254740991L
+                      and (not $shield_salvo or ($index == @$args.$target1 and $amount == 26))">
          <set_value name="$target" exact="@md.X4AuthorityShipRegistry.State.$ships.{$index}"/>
+         <include_actions ref="CheckNpcTarget"/>
          <do_if value="@$target.isclass.ship and $target.isoperational and $target != $source
                        and @md.X4AuthorityShipRegistry.State.$byship.{$target} == $index
-                       and @$target.shield ge 0 and @$target.hull gt 0">
+                       and @$target.shield ge 0 and @$target.hull gt 0 and $npc_target_current">
           <set_value name="$total" exact="$amount + (if $totals.{$index}? then $totals.{$index} else 0)"/>
-          <!-- A possibly lethal group uses the existing serial path. -->
-          <do_if value="$total lt $target.shield + $target.hull">
+          <!-- Shield salvos must fit entirely in the shield before the first stock call. -->
+          <do_if value="($shield_salvo and $target.shield ge 26 * $args.$count)
+                        or (not $shield_salvo and $total lt $target.shield + $target.hull)">
            <set_value name="$totals.{$index}" exact="$total"/>
            <append_to_list name="$targets" exact="$target"/>
            <append_to_list name="$indices" exact="$index"/>
@@ -137,11 +183,13 @@
         <set_value name="State.$lease" exact="$args.$lease"/>
         <set_value name="State.$last_serial" exact="$args.$serial"/>
         <set_value name="$entry_age" exact="player.age"/>
+        <set_value name="$wrote" exact="false"/>
         <set_value name="$status" exact="'applied'"/>
         <do_all exact="$targets.count" counter="$i">
          <set_value name="$target" exact="$targets.{$i}"/>
          <set_value name="$index" exact="$indices.{$i}"/>
          <set_value name="$amount" exact="$amounts.{$i}"/>
+         <include_actions ref="CheckNpcTarget"/>
          <do_if value="$status == 'applied' and player.age == $entry_age
                        and @md.X4AuthorityShipRegistry.State.$faulted == false
                        and @md.X4AuthorityShipRegistry.State.$epoch == $args.$epoch
@@ -150,24 +198,202 @@
                        and @md.X4AuthorityShipRegistry.State.$byship.{$source} == $args.$source
                        and @md.X4AuthorityShipRegistry.State.$ships.{$args.$source} == $source
                        and @$target.isoperational and @$target.shield ge 0 and @$target.hull gt 0
+                       and $npc_target_current
                        and @md.X4AuthorityShipRegistry.State.$byship.{$target} == $index
-                       and @md.X4AuthorityShipRegistry.State.$ships.{$index} == $target">
+                       and @md.X4AuthorityShipRegistry.State.$ships.{$index} == $target
+                       and (not $shield_salvo or (
+                        $target.shield ge 26 * ($targets.count - $i + 1)
+                        and ($i == 1 or ($target.shield == $after_shield and $target.hull == $after_hull
+                         and $target.maxshield == $max_shield and $target.maxhull == $max_hull))))">
+          <set_value name="$wrote" exact="true"/>
           <include_actions ref="ApplyStock"/>
-          <do_if value="$status == 'applied' and not $killed and $after_hull gt 0 and player.age == $entry_age">
-           <raise_lua_event name="'X4AuthorityCompanyGunDamage.GroupResult'"
-                            param="'%s|row|%s|%s|%s|%s|%s|%s'.[
+          <include_actions ref="CheckNpcTarget"/>
+          <do_if value="$status == 'applied' and not $killed and $after_hull gt 0 and player.age == $entry_age
+                        and (not $shield_salvo or (
+                         $after_shield ge 26 * ($targets.count - $i)
+                         and $before_shield - $after_shield ge 25.999999
+                         and $before_shield - $after_shield le 26.000001
+                         and $before_hull == $after_hull
+                         and @md.X4AuthorityShipRegistry.State.$faulted == false
+                         and @md.X4AuthorityShipRegistry.State.$epoch == $args.$epoch
+                         and @$source.isoperational and $source.owner == faction.player
+                         and $source.trueowner == faction.player
+                         and @md.X4AuthorityShipRegistry.State.$byship.{$source} == $args.$source
+                         and @md.X4AuthorityShipRegistry.State.$ships.{$args.$source} == $source
+                         and @$target.isoperational and $npc_target_current
+                         and @md.X4AuthorityShipRegistry.State.$byship.{$target} == $index
+                         and @md.X4AuthorityShipRegistry.State.$ships.{$index} == $target))">
+           <set_value name="$group_result" exact="'%s|row|%s|%s|%s|%s|%s|%s'.[
                                $identity,$i,$index,$entry_age / 1s,$source,$target,$encoded]"/>
+           <include_actions ref="ReportGroup"/>
           </do_if>
           <do_else><set_value name="$status" exact="'unknown'"/></do_else>
          </do_if>
-         <do_else><set_value name="$status" exact="'unknown'"/></do_else>
+         <do_else>
+          <set_value name="$status" exact="if $shield_salvo and not $wrote then 'refused' else 'unknown'"/>
+         </do_else>
         </do_all>
         <do_if value="$status == 'applied'"><set_value name="$status" exact="'complete'"/></do_if>
        </do_if>
       </do_if>
      </do_elseif>
-     <raise_lua_event name="'X4AuthorityCompanyGunDamage.GroupResult'" param="$identity + '|' + $status"/>
+     <set_value name="$group_result" exact="$identity + '|' + $status"/>
+     <include_actions ref="ReportGroup"/>
     </do_if>
+   </actions>
+  </library>
+  <library name="CheckOppositeDirects" purpose="include_actions">
+   <actions>
+    <set_value name="$current" exact="player.age == $entry_age
+         and @md.X4AuthorityShipRegistry.State.$faulted == false
+         and @md.X4AuthorityShipRegistry.State.$epoch == $args.$epoch
+         and @$first.isclass.ship and @$second.isclass.ship and $first != $second
+         and $first.isoperational and $second.isoperational
+         and $first.owner == faction.player and $first.trueowner == faction.player
+         and $second.owner == faction.player and $second.trueowner == faction.player
+         and @$first.sector.isclass.sector and @$second.sector == $first.sector
+         and @$first.hull gt 0 and @$second.hull gt 0
+         and @md.X4AuthorityShipRegistry.State.$byship.{$first} == $args.$source
+         and @md.X4AuthorityShipRegistry.State.$byship.{$second} == $args.$peer
+         and @md.X4AuthorityShipRegistry.State.$ships.{$args.$source} == $first
+         and @md.X4AuthorityShipRegistry.State.$ships.{$args.$peer} == $second"/>
+    <do_if value="$current and $burst and $first_shield?">
+     <set_value name="$current" exact="$first.sector == $entry_sector
+          and $first.shield == $first_shield and $second.shield == $second_shield
+          and $first.hull == $first_hull and $second.hull == $second_hull
+          and $first.maxshield == $first_maxshield and $second.maxshield == $second_maxshield
+          and $first.maxhull == $first_maxhull and $second.maxhull == $second_maxhull"/>
+    </do_if>
+   </actions>
+  </library>
+  <cue name="OppositeDirects" instantiate="true" namespace="this">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunDamage'" control="'OppositeDirects'"/></conditions>
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <do_if value="__PROVIDER_OPPOSITE_DIRECTS__ and typeof $args == datatype.table
+                  and @$args.$lease == '__PROVIDER_OPPOSITE_LEASE__'
+                  and typeof @$args.$generation == datatype.string
+                  and typeof @$args.$peer_generation == datatype.string
+                  and typeof @$args.$epoch == datatype.string
+                  and @$args.$serial ge 1 and $args.$serial le 2147483647 and ($args.$serial)i == $args.$serial
+                  and @$args.$source ge 1 and $args.$source le 200000 and ($args.$source)i == $args.$source
+                  and @$args.$peer ge 1 and $args.$peer le 200000 and ($args.$peer)i == $args.$peer
+                  and $args.$source != $args.$peer">
+     <set_value name="$identity" exact="'%s|%s|%s|%s|%s'.[
+         $args.$lease,($args.$serial)i,$args.$generation,$args.$epoch,($args.$source)i]"/>
+     <set_value name="$burst" exact="$args.$first_count? or $args.$second_count?"/>
+     <set_value name="$first_count" exact="if $burst then @$args.$first_count else 1"/>
+     <set_value name="$second_count" exact="if $burst then @$args.$second_count else 1"/>
+     <set_value name="$status" exact="'refused'"/>
+     <do_if value="@$args.$lease == @State.$lease and $args.$serial le @State.$last_serial">
+      <set_value name="$status" exact="'unknown'"/>
+     </do_if>
+     <do_elseif value="md.X4AuthorityShipRegistry.State.$ships? and md.X4AuthorityShipRegistry.State.$byship?
+                  and (not $burst or (__PROVIDER_OPPOSITE_BURSTS__ and $args.$generation != $args.$peer_generation
+                       and $first_count ge 1 and $first_count le 32 and ($first_count)i == $first_count
+                       and $second_count ge 1 and $second_count le 32 and ($second_count)i == $second_count
+                       and @$args.$count == $first_count + $second_count))">
+      <set_value name="$first" exact="@md.X4AuthorityShipRegistry.State.$ships.{($args.$source)i}"/>
+      <set_value name="$second" exact="@md.X4AuthorityShipRegistry.State.$ships.{($args.$peer)i}"/>
+      <set_value name="$entry_age" exact="player.age"/>
+      <include_actions ref="CheckOppositeDirects"/>
+      <do_if value="$current and @$first.shield ge 26 and @$second.shield ge 26
+                    and (not $burst or ($first.shield gt 26 * $second_count and $second.shield gt 26 * $first_count))">
+       <do_if value="$burst">
+        <set_value name="$entry_sector" exact="$first.sector"/>
+        <set_value name="$first_shield" exact="$first.shield"/>
+        <set_value name="$second_shield" exact="$second.shield"/>
+        <set_value name="$first_hull" exact="$first.hull"/>
+        <set_value name="$second_hull" exact="$second.hull"/>
+        <set_value name="$first_maxshield" exact="$first.maxshield"/>
+        <set_value name="$second_maxshield" exact="$second.maxshield"/>
+        <set_value name="$first_maxhull" exact="$first.maxhull"/>
+        <set_value name="$second_maxhull" exact="$second.maxhull"/>
+       </do_if>
+       <set_value name="State.$lease" exact="$args.$lease"/>
+       <set_value name="State.$last_serial" exact="$args.$serial"/>
+       <set_value name="$amount" exact="26"/>
+       <set_value name="$npc_shield_salvo" exact="false"/>
+       <set_value name="$proceed" exact="true"/>
+       <set_value name="$wrote" exact="false"/>
+       <do_all exact="$first_count + $second_count" counter="$i">
+        <set_value name="$forward" exact="$i le $first_count"/>
+        <set_value name="$source" exact="if $forward then $first else $second"/>
+        <set_value name="$target" exact="if $forward then $second else $first"/>
+        <set_value name="$index" exact="if $forward then $args.$peer else $args.$source"/>
+        <set_value name="$remaining" exact="if $forward then $first_count - $i else $first_count + $second_count - $i"/>
+        <include_actions ref="CheckOppositeDirects"/>
+        <do_if value="$proceed and $current and @$target.shield ge $amount
+                      and (not $burst or $target.shield gt $amount * ($remaining + 1))">
+         <set_value name="$wrote" exact="true"/>
+         <include_actions ref="ApplyStock"/>
+         <do_if value="$burst and $status == 'applied'">
+          <do_if value="$forward"><set_value name="$second_shield" exact="$after_shield"/></do_if>
+          <do_else><set_value name="$first_shield" exact="$after_shield"/></do_else>
+         </do_if>
+         <include_actions ref="CheckOppositeDirects"/>
+         <set_value name="$proceed" exact="$status == 'applied' and not $killed and $current
+                        and @$target.lastattacker == $source
+                        and (not $burst or $after_shield gt $amount * $remaining)
+                        and $before_shield - $after_shield ge 25.999999
+                        and $before_shield - $after_shield le 26.000001 and $before_hull == $after_hull"/>
+         <do_if value="$proceed">
+          <raise_lua_event name="'X4AuthorityCompanyGunDamage.OppositeDirectsResult'"
+                          param="'%s|row|%s|%s|%s|%s|%s|%s'.[
+                              $identity,$i,$index,$entry_age / 1s,$source,$target,$encoded]"/>
+         </do_if>
+        </do_if>
+        <do_else><set_value name="$proceed" exact="false"/></do_else>
+       </do_all>
+       <set_value name="$status" exact="if $proceed then 'complete' else (if $wrote then 'unknown' else 'refused')"/>
+      </do_if>
+     </do_elseif>
+     <raise_lua_event name="'X4AuthorityCompanyGunDamage.OppositeDirectsResult'" param="$identity + '|' + $status"/>
+    </do_if>
+    <cancel_cue cue="this"/>
+   </actions>
+  </cue>
+  <cue name="Group" instantiate="true" namespace="this">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunDamage'" control="'Group'"/></conditions>
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <set_value name="$shield_salvo" exact="false"/>
+    <set_value name="$npc_shield_salvo" exact="false"/>
+    <set_value name="$npc_shield_tail" exact="false"/>
+    <include_actions ref="ApplyGroup"/>
+    <cancel_cue cue="this"/>
+   </actions>
+  </cue>
+  <cue name="ShieldSalvo" instantiate="true" namespace="this">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunDamage'" control="'ShieldSalvo'"/></conditions>
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <set_value name="$shield_salvo" exact="true"/>
+    <set_value name="$npc_shield_salvo" exact="false"/>
+    <set_value name="$npc_shield_tail" exact="false"/>
+    <include_actions ref="ApplyGroup"/>
+    <cancel_cue cue="this"/>
+   </actions>
+  </cue>
+  <cue name="NpcShieldSalvo" instantiate="true" namespace="this">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunDamage'" control="'NpcShieldSalvo'"/></conditions>
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <set_value name="$shield_salvo" exact="true"/>
+    <set_value name="$npc_shield_salvo" exact="true"/>
+    <set_value name="$npc_shield_tail" exact="false"/>
+    <include_actions ref="ApplyGroup"/>
+    <cancel_cue cue="this"/>
+   </actions>
+  </cue>
+  <cue name="NpcShieldTail" instantiate="true" namespace="this">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunDamage'" control="'NpcShieldTail'"/></conditions>
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <set_value name="$shield_salvo" exact="true"/>
+    <set_value name="$npc_shield_salvo" exact="true"/>
+    <set_value name="$npc_shield_tail" exact="true"/>
+    <include_actions ref="ApplyGroup"/>
     <cancel_cue cue="this"/>
    </actions>
   </cue>

@@ -401,22 +401,30 @@ class ExperimentalTCPControl:
         except BaseException as error:
             self._fatal(error)
 
-    def poll(self, timeout=0, *, wake_reader=None):
-        """Pump control once. An external reader may wake select and retains its data."""
+    def poll(self, timeout=0, *, wake_reader=None, motion_wake=None):
+        """Pump control once. External wake readers remain owned by their services."""
         self._owner()
         self._reader_free(motion=True)
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 <= timeout <= 1:
             raise ValueError('invalid poll timeout')
         now = time.monotonic()
+        control_expired = False
         for conn, peer in tuple(self._peers.items()):
             active = peer.get('motion_active')
             if ((peer['deadline'] is not None and now >= peer['deadline']) or
                     (active is not None and now >= active['deadline'])):
+                control_expired = True
                 self._drop(conn, transport_lost=True)
         if not self._peers:
             return
         sockets = tuple(self._peers)
-        readers = sockets if wake_reader is None else (*sockets, wake_reader)
+        control_readers = sockets
+        if wake_reader is not None:
+            control_readers += wake_reader if isinstance(wake_reader, tuple) else (wake_reader,)
+        readers = control_readers
+        if motion_wake is not None:
+            handles = {peer['handle'] for peer in self._peers.values() if peer['stage'] == 'admitted'}
+            readers += motion_wake.readers(handles)
         if self._latest_motion is not None:
             for peer in self._peers.values(): self._latest_motion.prepare(peer)
         deadlines = [p['deadline'] for p in self._peers.values() if p['deadline'] is not None]
@@ -431,6 +439,7 @@ class ExperimentalTCPControl:
             active = peer.get('motion_active')
             if ((peer['deadline'] is not None and now >= peer['deadline']) or
                     (active is not None and now >= active['deadline'])):
+                control_expired = True
                 self._drop(conn, transport_lost=True)
         for conn in exceptional:
             if conn in self._peers: self._drop(conn, transport_lost=True)
@@ -478,6 +487,9 @@ class ExperimentalTCPControl:
                 peer['out'] = peer['out'][sent:]
                 if not peer['out'] and peer['stage'] == 'admitted':
                     peer['deadline'] = None
+        if motion_wake is not None:
+            motion_wake.selected(readable, control_ready=control_expired or bool(
+                writable or exceptional or any(conn in control_readers for conn in readable)))
 
     def ready_for_resume(self):
         """Point-in-time output-drain and peer check; caller must honor it.

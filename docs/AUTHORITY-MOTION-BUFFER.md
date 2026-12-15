@@ -1,6 +1,6 @@
 # Read-only authority motion buffer
 
-`src/authority/lua/motion_buffer.lua` is an isolated reconstruction experiment. It is adapted from the previous LAN experiment's original `extension/x4_lan_lab/ui/motion.lua`: source-clock mapping, bounded sample buffers, wrapped Euler interpolation, constant-rate extrapolation, discontinuity detection and the clock-offset leak retain that design. It makes no X4 calls and is not wired into the diagnostic fleet, a game object, a native velocity setter, or an Internet protocol. The previous LAN native results do not validate this adaptation in X4.
+The receiving cockpit uses `src/authority/lua/motion_buffer.lua` to reconstruct a ship's position from timestamped samples. The buffer runs entirely in Lua. The cockpit adapter applies its output to the bound ship in X4. Clock mapping, the bounded sample history and constant-rate extrapolation originated in the LAN motion experiment.
 
 ## Input and output
 
@@ -46,6 +46,13 @@ interpolation knot, or a nonfinite/out-of-bounds derivative. Frame/gap/teleport
 resets discard the incoming rate, so their held result does not invent a zero.
 Invalid clocks still return `nil, 'invalid-clock'`; the second return value is
 reserved for existing errors. No angular velocity or native setter is supplied.
+
+For capture-clock input, a render exactly at a measured sample can also
+return `measured_velocity` and `velocity_sequence`. These identify the
+reported XYZ velocity at that instant, including a sample recovered from a
+flight trail. On extrapolated or frozen predictions, `prediction_seconds`
+gives the duration used to calculate the pose. The receiving cockpit uses
+this duration to limit prediction to the time since local receipt.
 
 Defaults mirror the earlier normal-flight LAN buffer: 0.15 s delay, 0.35 s prediction horizon, 0.75 s stale gap, 10,000 m discontinuity base, 0.002 s/s clock-offset leak and 0.1 s/s render-clock slew. They are adjustable test parameters, not production tuning or evidence of smooth gameplay. For large offset jumps the render clock can snap, as in the source experiment. This adaptation does **not** include the LAN experiment's adaptive delay, per-mode high-speed thresholds, velocity fences, native lifecycle logic or NPC prioritization.
 

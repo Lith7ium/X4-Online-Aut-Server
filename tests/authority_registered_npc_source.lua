@@ -5,7 +5,7 @@ local resolve = dofile('tools/dev/authority_registry_resolve_string.lua')
 local actor, captain = resolve.parse_hex('0x201'), resolve.parse_hex('0x202')
 local sector, zero = resolve.parse_hex('0x302'), ffi.new('UniverseID', 0)
 local epoch, code, owner = ('a'):rep(32), 'ABC-401', 'argon'
-local handler, request, requests, messages, logs
+local handler, request, requests, messages, logs, ffi_logs
 local live_code, live_owner, now, host_time, paused = code, owner, 0, 999.95, false
 local x, inline_sample, after_sample = 100, false, nil
 
@@ -47,7 +47,13 @@ AddUITriggeredEvent = function(screen, action, args)
         assert(args.registered_npc_velocity_sequence == nil and args.registered_npc_velocity_actor == nil)
     end
 end
-DebugError = function(row) logs[#logs + 1] = row end
+DebugError = function(row)
+    if row:find('AUTH_REGISTERED_NPC_FFI|', 1, true) then
+        ffi_logs[#ffi_logs + 1] = row
+    else
+        logs[#logs + 1] = row
+    end
+end
 
 package.loaded.ffi = {typeof=ffi.typeof, new=ffi.new, cdef=function() end, NULL=ffi.NULL,
     string=function(value) return value end, C={
@@ -71,11 +77,11 @@ dofile('tools/dev/authority_job_descriptor_probe.lua')
 dofile('src/authority/lua/source_motion_sampler.lua')
 local source = dofile('tools/dev/authority_registered_npc_source.lua')
 
-local function boot()
-    messages, logs, request, requests = {}, {}, nil, 0
+local function boot(observe_health)
+    messages, logs, ffi_logs, request, requests = {}, {}, {}, nil, 0
     local tick = source.new_x4({epoch=epoch, index=40, code=code, owner=owner, count=100,
         actor='0x101', save_path='/isolated/45841/save', lease=('d'):rep(32), generation=('e'):rep(32),
-        nonce=('f'):rep(32), lookup_nonce=('b'):rep(32)},
+        nonce=('f'):rep(32), lookup_nonce=('b'):rep(32), observe_health=observe_health},
         {send=function(_, row)
             messages[#messages + 1] = row
             if after_sample and row:find('|SAMPLE3|', 1, true) then after_sample() end
@@ -109,7 +115,11 @@ local function next_sample()
     assert(request)
 end
 host_time = 1000
+local first_request = request
 delayed_reply()
+assert(#ffi_logs == 1 and ffi_logs[1]:find('|seq=1|index=40|request=' .. first_request
+    .. '|actor=0x201|sector=0x302|sector_macro=sector_a|stage=after|result=sampled|game_s=500'
+    .. '|capture_before=1000|capture_after=1000|sector_m=100,200,300', 1, true))
 assert(#messages == 1 and messages[1]:find('|SAMPLE3|%x+|40|1|ABC%-401|argon|0x201|sector_a|500|1000|100|200|300|%-|%-|%-$'))
 assert(logs[2]:find('SENT|seq=1|capture=1000|velocity=absent|updates=2|max_update_gap_ms=50.000'
     .. '|capture_to_dispatch_ms=-|dispatch_tick_ms=1.000|md_reply_wait_ms=49.000|reply_to_capture_ms=0.000'
@@ -127,16 +137,16 @@ next_sample()
 host_time, x = 1000.5, 110
 delayed_reply()
 assert(#messages == 3 and messages[3]:find('|500|1000%.5|110|200|300|20|0|0$'))
-assert(logs[4]:find('SENT|seq=3|capture=1000%.5|velocity=present$'))
+assert(logs[4]:find('SENT|seq=3|capture=1000%.5|velocity=present|send_return=1000%.5$'))
 next_sample()
 host_time, x = 1000.75, 115
 delayed_reply()
-assert(#messages == 4 and #logs == 4)
+assert(#messages == 4 and #logs == 5 and logs[5]:find('SENT|seq=4|', 1, true))
 
 paused = true
 tick(); tick()
 assert(#messages == 5 and messages[5]:find('|END|paused$'))
-assert(#logs == 5)
+assert(#logs == 6)
 
 -- A delayed, accepted MD event starts one new read without waiting for any
 -- onUpdate. A duplicate reply is ignored and each new request needs its own reply.
@@ -201,3 +211,86 @@ for index = 1, 50 do
     reply()
     assert(requests == index + 1 and #messages == index)
 end
+assert(#logs == 7 and logs[7]:find('SENT|seq=6|', 1, true))
+
+-- Only an explicit opt-in may read the validated runtime actor, never the saved one.
+local observer = dofile('src/authority/lua/combat_observer.lua')
+local get_data, reads = GetComponentData, 0
+GetComponentData = function(id, field, ...)
+    if field ~= 'hullpercent' then return get_data(id, field, ...) end
+    reads = reads + 1
+    assert(id == actor)
+    return 90, 50, 900, 1000, 25.5, 51, owner, 'ship_s_macro'
+end
+for _, disabled in ipairs({false, 1}) do
+    boot(disabled)
+    reply()
+    assert(reads == 0 and messages[1]:find('|SAMPLE3|', 1, true))
+end
+boot(true)
+reply('0x999')
+assert(reads == 0 and messages[1]:find('|END|sampler_sample_reader_response_actor_changed$'))
+
+boot(true)
+assert(reads == 0)
+local function sample_health()
+    now, host_time = now + .15, host_time + .15
+    reply()
+    assert(request and requests == #messages + 1)
+    return messages[#messages]
+end
+assert(sample_health():find('|SAMPLE3H|%x+|40|1|ABC%-401|argon|0x201|sector_a|.-|%-|%-|%-|25%.5|51|900|1000$'))
+assert(reads == 1)
+
+-- Missing, failed or incoherent reads must never carry the previous health forward.
+local function motion_only()
+    assert(sample_health():find('|SAMPLE3|%x+|40|%d+|.-|200|300|0|0|0$'))
+end
+X4LAN_COMBAT_OBSERVER = nil
+motion_only()
+X4LAN_COMBAT_OBSERVER = {read_lua_health=function() error('unavailable') end}
+motion_only()
+local health
+X4LAN_COMBAT_OBSERVER.read_lua_health = function() return health end
+motion_only()
+health = {ok=true, owner=owner, shield=25, hull=900, hullmax=1000}
+motion_only()
+for _, change in ipairs({
+    {ok=false}, {owner='teladi'}, {shield=-1}, {shield=52}, {shieldmax=1e12 + 1},
+    {shield=0/0}, {hull=0}, {hull=1001}, {hullmax=math.huge}, {hullmax='1000'},
+}) do
+    health = {ok=true, owner=owner, shield=25, shieldmax=51, hull=900, hullmax=1000}
+    for key, value in pairs(change) do health[key] = value end
+    motion_only()
+end
+health = {ok=true, owner=owner, shield=0, shieldmax=0, hull=1e12, hullmax=1e12}
+assert(sample_health():find('|SAMPLE3H|.-|0|0|0|0|0|1000000000000|1000000000000$'))
+X4LAN_COMBAT_OBSERVER = observer
+
+-- A paused join interrupts an outstanding descriptor. Re-resolve the actor
+-- and ignore delayed replies from both old readers, even at sequence one.
+local resume_tick = boot(true)
+paused = true
+local old_sample = reply()
+resume_tick()
+assert(#messages == 0 and not request)
+paused = false
+resume_tick()
+assert(request and request:sub(1, 1) == 'b')
+local old_lookup = request
+paused = true
+resume_tick()
+local old_lookup_reply = reply()
+paused = false
+resume_tick()
+assert(request and request ~= old_lookup)
+handler(nil, old_lookup_reply)
+reply()
+now, host_time = now + .15, host_time + .15
+resume_tick()
+assert(request and request:sub(1, 1) == 'f')
+handler(nil, old_sample)
+assert(#messages == 0)
+reply()
+assert(#messages == 1 and messages[1]:find('|SAMPLE3H|%x+|40|1|'))
+GetComponentData = get_data

@@ -146,6 +146,7 @@ class ObservedClientSession:
             self._hook = self._wait_hook
             self._peer = None
             self._snapshot = b''
+            self._poll_log_rechecks = 0
             self._records = BoundReceiptStream(bound, slot=slot,
                 registry_status=registry_status, registry_nonce=registry_nonce,
                 require_full_inspection=require_full_inspection, seat_index=seat_index, on_stage=on_stage)
@@ -302,7 +303,22 @@ class ObservedClientSession:
         self._feed_log(snapshot)
         return self._complete
 
-    def poll(self, timeout=0):
+    @property
+    def poll_log_rechecks(self):
+        return self._poll_log_rechecks
+
+    def _finish_poll_log(self):
+        if self._check():
+            return
+        # X4 can append the newline in a separate write. Yield once, then
+        # verify the entire prefix and our ownership again. The participant
+        # may already have sent a receipt, so never repeat its poll here.
+        self._poll_log_rechecks += 1
+        time.sleep(.001)
+        if not self._check():
+            raise RuntimeError('client log became incomplete during poll')
+
+    def poll(self, timeout=0, *, wake_reader=None):
         """Poll the existing participant after checking the evolving log."""
         with self._operation(('active',)):
             if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 <= timeout <= .25:
@@ -311,9 +327,11 @@ class ObservedClientSession:
                 return False
             if self._deadline is not None:
                 timeout = min(timeout, max(0, self._deadline - time.monotonic()))
-            result = self.owner.poll(timeout)
-            if not self._check():
-                raise RuntimeError('client log became incomplete during poll')
+            if wake_reader is None:
+                result = self.owner.poll(timeout)
+            else:
+                result = self.owner.poll(timeout, wake_reader=wake_reader)
+            self._finish_poll_log()
             return result
 
     def close(self):

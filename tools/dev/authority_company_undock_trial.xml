@@ -12,6 +12,11 @@
      <actions>
       <set_value name="$Input" exact="event.param3"/>
       <set_value name="$Nonce" exact="@$Input.$nonce"/>
+      <!-- Each native probe has its own nonce. All probes and the actual
+           order share the provider's request ID. The standalone trial has
+           no request ID and retains its original single-use behaviour. -->
+      <set_value name="$RequestID" exact="@$Input.$request_id"/>
+      <set_value name="$HasRequestID" exact="typeof $RequestID == datatype.string and $RequestID != ''"/>
       <set_value name="$Index" exact="@$Input.$index"/>
       <set_value name="$Status" exact="'invalid_request'"/>
       <set_value name="$Witness" exact="false"/>
@@ -27,7 +32,11 @@
        <do_if value="not $SameIdentity">
         <set_value name="$Status" exact="'identity_mismatch'"/>
        </do_if>
-       <do_elseif value="State.$AttemptedNonce != ''">
+       <!-- A previous attempt blocks all work until its exact nonce has a
+            witnessed completion. Earlier saves without that proof stay held. -->
+       <do_elseif value="State.$AttemptedNonce != '' and
+                         (not $HasRequestID or @State.$CompletedNonce != State.$AttemptedNonce
+                          or not State.$CompletedIDs? or State.$CompletedIDs.indexof.{$RequestID} gt 0)">
         <set_value name="$Status" exact="'duplicate_or_attempted'"/>
        </do_elseif>
        <do_else>
@@ -54,7 +63,7 @@
          <set_value name="$Status" exact="'idle'"/>
         </do_elseif>
         <do_else>
-         <!-- Set the one-shot fence even if X4 does not return an order. -->
+         <!-- Set the fence before dispatch even if X4 does not return an order. -->
          <set_value name="State.$AttemptedNonce" exact="$Nonce"/>
          <set_value name="$Deadline" exact="player.age + 45s"/>
          <create_order name="$Order" id="'Undock'" object="$Ship" immediate="true"/>
@@ -107,7 +116,21 @@
                       and $Ship.parent.isclass.zone and not $Ship.orders.count
                       and @$Bay.assignedship != $Ship and @$Bay.docked.indexof.{$Ship} == 0
                       and $Bay.dockstate == dockstate.default">
-         <set_value name="$Status" exact="'undocked'"/>
+         <do_if value="not $HasRequestID">
+          <set_value name="$Status" exact="'undocked'"/>
+         </do_if>
+         <do_elseif value="State.$AttemptedNonce == $Nonce">
+          <!-- Raw request IDs are values, not MD table keys. Read the
+               appended ID back before releasing the dispatch fence. -->
+          <do_if value="not State.$CompletedIDs?">
+           <set_value name="State.$CompletedIDs" exact="[]"/>
+          </do_if>
+          <append_to_list name="State.$CompletedIDs" exact="$RequestID"/>
+          <do_if value="@State.$CompletedIDs.indexof.{$RequestID} gt 0">
+           <set_value name="State.$CompletedNonce" exact="$Nonce"/>
+           <set_value name="$Status" exact="'undocked'"/>
+          </do_if>
+         </do_elseif>
         </do_if>
         <set_value name="$TracePhase" exact="'final'"/>
         <include_actions ref="TraceDetachment"/>

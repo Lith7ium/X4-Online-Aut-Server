@@ -6,7 +6,9 @@ The caller owns source provenance, the game process and save lifecycle.
 from pathlib import Path
 import secrets
 
+from authority.company_ships import CompanyShipScan
 from authority.registry_availability_evidence import verify_join_snapshot
+from authority_control_cycle_evidence import SaveIdentity
 import authority_registry_checkpoint_install as bridge_gate
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,13 +97,16 @@ def _install_source_registry(case, read_source):
 class RegistrySnapshotState:
     """Track one recovered source and the latest fully verified saved run."""
 
-    def __init__(self, source_checkpoint, source_evidence):
+    def __init__(self, source_checkpoint, source_evidence, *, include_captains=True, include_berths=False):
         self.latest_evidence = source_evidence
         self.latest_receipt = receipt(source_checkpoint, source_evidence)
         self.source_receipt = dict(self.latest_receipt)
         self.nonce = None
         self.initial_inspect_verified = False
         self.save_count = 0
+        self._admission_scan = None
+        self._include_captains = include_captains
+        self._include_berths = include_berths
 
     def install(self, case, *, reserved_tokens, read_source, timeout=110):
         if self.nonce is not None:
@@ -119,18 +124,58 @@ class RegistrySnapshotState:
         bridge_gate.verify_bridge_observation(log_path, self.nonce, self.latest_evidence)
         self.initial_inspect_verified = True
 
-    def verify_save(self, checkpoint, log_path, *, appended_indices=(), observe_registry=None):
+    def verify_save(self, checkpoint, log_path, *, appended_indices=(), observe_registry=None,
+                    collect_company=False):
+        self._verify_save(checkpoint, log_path, identity=None, appended_indices=appended_indices,
+                          observe_registry=observe_registry, collect_company=collect_company)
+        return dict(self.latest_receipt)
+
+    def verify_publication(self, checkpoint, log_path, expected_name, *, appended_indices=(),
+                           observe_registry=None, collect_company=False):
+        """Check the newly written save and its registry before advancing either receipt."""
+        # A malformed name can fail before the registry scan even starts.
+        self._admission_scan = None
+        return self._verify_save(checkpoint, log_path, identity=SaveIdentity(expected_name),
+                                 appended_indices=appended_indices, observe_registry=observe_registry,
+                                 collect_company=collect_company)
+
+    def _verify_save(self, checkpoint, log_path, *, identity, appended_indices, observe_registry, collect_company):
+        self._admission_scan = None
         if not self.initial_inspect_verified:
             raise ValueError('initial registry inspection not verified')
-        observe = {'observe_universe': observe_registry} if observe_registry is not None else {}
-        current = verify_join_snapshot(checkpoint, **observe)
+        scan = None
+        if collect_company:
+            scan = CompanyShipScan(include_captains=self._include_captains, include_berths=self._include_berths)
+        observer = observe_registry
+        if scan is not None:
+            observer = scan.observe
+            if observe_registry is not None:
+                def observe_both(element, depth, attrs, index):
+                    scan.observe(element, depth, attrs, index)
+                    observe_registry(element, depth, attrs, index)
+
+                observer = observe_both
+
+        current = verify_join_snapshot(checkpoint, observe_universe=observer,
+                                       observe_info=identity.observe if identity is not None else None)
+        evidence = identity.verified_evidence(checkpoint) if identity is not None else None
         verify_transition(self.latest_evidence, current, appended_indices=appended_indices)
         bridge_gate.verify_bridge_observation(log_path, self.nonce, current,
                                               previous_run_id=self.latest_evidence['run_id'])
-        self.latest_evidence = current
         self.latest_receipt = receipt(checkpoint, current)
+        self.latest_evidence = current
+        if scan is not None:
+            self._admission_scan = checkpoint, scan
         self.save_count += 1
-        return dict(self.latest_receipt)
+        return evidence
+
+    def admission_catalogue(self, checkpoint, *, store):
+        """Only offer the verified scan after confirmation and a fresh digest check."""
+        if self._admission_scan is None or self._admission_scan[0] != checkpoint:
+            raise ValueError('no verified company scan for this checkpoint')
+        if store.latest_marked_confirmed() != checkpoint:
+            raise ValueError('company scan is not for the confirmed checkpoint')
+        return self._admission_scan[1].catalogue(self.latest_receipt['epoch'])
 
     def metadata(self):
         return {'required': True, 'source_receipt': dict(self.source_receipt),

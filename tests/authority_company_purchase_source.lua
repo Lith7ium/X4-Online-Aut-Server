@@ -170,10 +170,11 @@ assert(#displayed == 3 and outgoing[6] == ack and outgoing[7] == prefix .. 'NOTI
 -- A complete Company view may span pages, arrive out of order and contain
 -- distinct station offers for the same ware. Nothing renders until assembled.
 local market_in, market_out = {}, {}
+local market_time, market_available = 0, true
 local market_source = module.new({net = {
     send = function(_, value) market_out[#market_out + 1] = value end,
     receive = function() return table.remove(market_in, 1) end,
-}, lease = lease, clock = function() return 0 end, available = function() return true end,
+}, lease = lease, clock = function() return market_time end, available = function() return market_available end,
     trade_view = true})
 market_source:set_running(true)
 local station = {sector = 'cluster_01_sector001_macro', station_code = 'BIM-169'}
@@ -203,6 +204,61 @@ assert(view.status == 'unavailable' and reopened.id ~= view.id and reopened.stat
 market_message('MARKET_PAGE', reopened.id, 0, 'refused|dock_mismatch')
 market_source:tick()
 assert(reopened.status == 'unavailable' and reopened.rows == nil)
+
+-- A pilot can queue behind a read for another ship at the same station.
+-- Repeated requests keep the original ID and cannot extend the sale window.
+local function open_market()
+    local current = assert(market_source.market:open(station))
+    market_source:tick()
+    return current
+end
+local queued = open_market()
+local initial_request = market_out[#market_out]
+market_time = 22
+market_source:tick()
+assert(queued.status == 'pending' and market_out[#market_out] == initial_request)
+market_time = 38
+market_message('MARKET_PAGE', queued.id, 0, 'observed|5200|0|0')
+market_source:tick()
+assert(queued.status == 'observed' and queued.balance == 5200 and queued.deadline == 90)
+
+local function begin_second_page(delay)
+    local current = open_market()
+    market_time = market_time + delay
+    market_message('MARKET_PAGE', current.id, 0, 'observed|5200|9|8')
+    for index = 1, 8 do
+        market_message('MARKET_ROW', current.id, 0, index .. '|buy|water|5300|25|1|2|6|1')
+    end
+    market_source:tick()
+    market_source:tick()
+    assert(current.status == 'pending' and current.offset == 8)
+    return current
+end
+
+-- Incoming replies are drained before the periodic timeout check. A complete
+-- last page arriving on the deadline must not revive an expired observation.
+local function finish_too_late(first_delay, second_delay)
+    local current = begin_second_page(first_delay)
+    market_time = market_time + second_delay
+    market_message('MARKET_PAGE', current.id, 8, 'observed|5200|9|1')
+    market_message('MARKET_ROW', current.id, 8, '1|sell|water|4510|25|1|2|6|0')
+    market_source:tick()
+    assert(current.status == 'unavailable' and current.rows == nil)
+end
+finish_too_late(30, 8)
+finish_too_late(89, 1)
+
+local expired = open_market()
+market_time = market_time + 90
+market_message('MARKET_PAGE', expired.id, 0, 'observed|5200|0|0')
+market_source:tick()
+assert(expired.status == 'unavailable' and expired.rows == nil)
+local abandoned = open_market()
+market_available = false
+market_message('MARKET_PAGE', abandoned.id, 0, 'observed|5200|0|0')
+market_source:tick()
+assert(abandoned.status == 'unavailable' and abandoned.rows == nil)
+market_available = true
 
 -- Only the admitted, selected trade window can consume its minted sale ID.
 local sale_in, sale_out, sale_receipts = {}, {}, {}

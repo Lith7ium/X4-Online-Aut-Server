@@ -1,6 +1,9 @@
 -- Establish the occupied cockpit or a reserved passenger during paused load.
 local M = {}
 local SCREEN = 'X4AuthorityClientSeat'
+-- On the first running frame after a load, X4 can accept Get Up but leave
+-- the captain in the chair indefinitely. Only a passenger needs this wait.
+local CAPTAIN_SETTLE_GAME_SECONDS = 3
 local REFUSALS = {
     REGISTRY_INVALID = true, REGISTRY_CHANGED = true, INDEX_INVALID = true,
     BINDING_INVALID = true, OWNER_INVALID = true, SHIP_INOPERABLE = true,
@@ -10,16 +13,18 @@ local REFUSALS = {
 }
 
 local function berth_identity(row)
-    local sector, station, seed, bay, area = row:match(
-        '^([A-Za-z0-9_]+)|([A-Z0-9][A-Z0-9][A-Z0-9]%-[A-Z0-9][A-Z0-9][A-Z0-9])|(-?[1-9]%d*)|([a-z][a-z0-9_]*)|([a-z][a-z0-9_]*)$')
+    local sector, station, seed, bay, area, local_bay = row:match(
+        '^([A-Za-z0-9_]+)|([A-Z0-9][A-Z0-9][A-Z0-9]%-[A-Z0-9][A-Z0-9][A-Z0-9])|(-?%d+)|([a-z][a-z0-9_]*)|([a-z][a-z0-9_]*)|(0[xX]%x+)$')
     if not sector or #sector > 128 or #bay > 128 or #area > 128 then return nil end
+    if #local_bay > 18 or local_bay:match('^0[xX]0+$') then return nil end
     -- A seed is a native largeint. Keep it exact across Lua/JSON boundaries.
     local negative = seed:sub(1, 1) == '-'
     local magnitude = negative and seed:sub(2) or seed
+    if seed ~= '0' and magnitude:sub(1, 1) == '0' then return nil end
     local limit = negative and '9223372036854775808' or '18446744073709551615'
     if #magnitude > #limit or (#magnitude == #limit and magnitude > limit) then return nil end
     return {sector = sector, station_code = station, bay_seed = seed, bay_macro = bay,
-        dockarea_macro = area, external = true, occupied_by_ship = true}
+        dockarea_macro = area, local_bay = local_bay, external = true, occupied_by_ship = true}
 end
 
 function M.new(options)
@@ -28,6 +33,7 @@ function M.new(options)
     local state, pending, target = 'inspect', nil, nil
     local deadline, last_time, target_owner, captain
     local admitted, admission, next_poll = false, false, 0
+    local passenger_started, last_passenger_time
     local berth_registered, berth_request, berth_pending = false, 0, nil
     local api = {}
 
@@ -52,7 +58,8 @@ function M.new(options)
     end
 
     local function native_refusal(context)
-        local ok, refusal = pcall(options.inspect, target, target_owner, context == 'helm', context)
+        local controlled = context == 'helm' or context == 'flight'
+        local ok, refusal = pcall(options.inspect, target, target_owner, controlled, context)
         if not ok then return 'SHIP_READ_FAILED' end
         return refusal
     end
@@ -144,11 +151,20 @@ function M.new(options)
             return true
         end
         if state == 'waiting' or state == 'done' then return true end
+        if (admitted and options.running() ~= true) or last_time < next_poll then return true end
         if state == 'passenger' then
             if not admitted then return true end
+            local now = options.game_time()
+            if type(now) ~= 'number' or not (now >= 0 and now < math.huge)
+                    or (last_passenger_time and now < last_passenger_time) then
+                return fail('CLOCK_INVALID')
+            end
+            passenger_started = passenger_started or now
+            last_passenger_time = now
+            if now - passenger_started < CAPTAIN_SETTLE_GAME_SECONDS then return true end
+            if not read_target('aboard') then return false end
             state = 'relief'
         end
-        if (admitted and options.running() ~= true) or last_time < next_poll then return true end
         if state == 'take' and not read_target('empty') then return false end
         if state == 'board' and not read_target('crew') then return false end
         deadline = deadline or (last_time + 10)
@@ -185,6 +201,12 @@ function M.new(options)
 
     function api:controlled_actor()
         if state == 'done' and native_refusal('helm') == nil then return target end
+    end
+
+    -- A pilot can trade at the helm while docked. Only the flight sampler
+    -- needs the additional check before it starts a position measurement.
+    function api:flight_ready()
+        return state == 'done' and native_refusal('flight') == nil
     end
 
     -- Request a local snapshot of this occupied cockpit's physical trade bay.
@@ -233,6 +255,7 @@ function M.new_x4(pinned, index, registry, on_fault)
     if not pcall(ffi.typeof, 'UniverseID') then ffi.cdef('typedef uint64_t UniverseID;') end
     ffi.cdef[[
         bool IsGamePaused(void);
+        double GetCurrentGameTime(void);
         bool IsValidComponent(UniverseID);
         bool IsComponentOperational(UniverseID);
         bool IsComponentClass(UniverseID,const char*);
@@ -243,6 +266,7 @@ function M.new_x4(pinned, index, registry, on_fault)
     local C = ffi.C
     return M.new({
         pinned = pinned, index = index, clock = GetCurRealTime,
+        game_time = function() return tonumber(C.GetCurrentGameTime()) end,
         guard = function() return registry:ready() and C.IsGamePaused() end,
         running = function() return not C.IsGamePaused() end,
         register = function(callback)
@@ -269,16 +293,17 @@ function M.new_x4(pinned, index, registry, on_fault)
                 if occupied ~= id or active ~= id or container ~= id then
                     return 'LOCAL_CONTROL_MISSING'
                 end
+                if context ~= 'flight' then return end
             elseif context == 'aboard' then
                 if container ~= id or active ~= 0 then return 'PLAYER_CONTEXT' end
                 if GetComponentData(lua_id, 'isinternallystored') ~= false then return 'SHIP_DOCK_STATE_UNSAFE' end
-            else
-                if occupied == id or active == id or container == id then return 'PLAYER_CONTEXT' end
-                local docked, docking, stored =
-                    GetComponentData(lua_id, 'isdocked', 'isdocking', 'isinternallystored')
-                if stored ~= false or (context ~= 'crew' and (docked ~= false or docking ~= false)) then
-                    return 'SHIP_DOCK_STATE_UNSAFE'
-                end
+                return
+            elseif occupied == id or active == id or container == id then
+                return 'PLAYER_CONTEXT'
+            end
+            local docked, docking, stored = GetComponentData(lua_id, 'isdocked', 'isdocking', 'isinternallystored')
+            if stored ~= false or (context ~= 'crew' and (docked ~= false or docking ~= false)) then
+                return 'SHIP_DOCK_STATE_UNSAFE'
             end
         end,
         log = function(row) DebugError('[X4LAN] AUTH_CLIENT_SEAT ' .. row) end,

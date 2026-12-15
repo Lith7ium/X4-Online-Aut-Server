@@ -4,6 +4,7 @@ import hashlib
 import json
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 import ssl
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from authority.experimental_local_host import ExperimentalLocalHost
 from authority.experimental_remote_load_client import ExperimentalRemoteLoadClient, SessionFull
 from authority.experimental_tcp_control import ExperimentalTCPControl, offer_request
 from authority.experimental_tls_tunnel import create_server_context, start_client, start_server
+from authority.menu_motion import attach_menu_motion
 from authority.save_transfer import SaveOffer, SaveOffers, receive
 from authority.trusted_load_messages import decode_bound_offer, encode_load_claim
 from authority.trusted_marker_load_session import TrustedMarkerLoadSession
@@ -59,8 +61,12 @@ class SelectedCockpit:
 
 
 class CompanyMotionTLSHarness(unittest.IsolatedAsyncioTestCase):
+    snapshot_credit_trial = False
+    coalesced_return_trial = False
+
     async def asyncSetUp(self):
-        self.service = CompanyMotionService()
+        self.service = CompanyMotionService(snapshot_credit_trial=self.snapshot_credit_trial,
+                                           coalesced_return_trial=self.coalesced_return_trial)
         self.addCleanup(self.service.close)
         self.clients = []
         temp = tempfile.TemporaryDirectory()
@@ -113,8 +119,10 @@ class CompanyMotionTLSHarness(unittest.IsolatedAsyncioTestCase):
     def grant(self, handle, index, sector):
         return self.service.admit(handle, f'{handle:032x}', index, sector, SESSION_EPOCH, REGISTRY_EPOCH)
 
-    def attach(self, port, grant):
+    def attach(self, port, grant, *, observed_npc=None, health_sink=None):
         source = SelectedCockpit(grant['index'])
+        source.observed_npc = observed_npc
+        source.npc_health_sink = health_sink
         snapshots, ends = [], []
         client = CompanyMotionClient(port, grant, source,
             lambda address: address == ('127.0.0.1', 21000 + grant['index']),
@@ -141,7 +149,368 @@ class CompanyMotionTLSHarness(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 await writer.wait_closed()
 
+class CoalescedReturnTLSTests(CompanyMotionTLSHarness):
+    coalesced_return_trial = True
+
+    async def test_return_in_one_local_drain(self):
+        await self.exercise_return(single_drain=True)
+
+    async def test_return_while_a_source_receipt_is_in_flight(self):
+        await self.exercise_return(single_drain=False)
+
+    async def test_menu_pilot_reports_a_return_after_reconnecting_the_motion_link(self):
+        await self.exercise_return(single_drain=True, reconnect=True)
+
+    async def test_return_when_the_other_sector_and_first_return_udp_packets_are_lost(self):
+        await self.exercise_return(single_drain=True, local_loss=True)
+
+    async def test_lost_sector_packets_while_a_previous_receipt_is_in_flight(self):
+        await self.exercise_return(single_drain=False, local_loss=True)
+
+    async def exercise_return(self, *, single_drain, reconnect=False, local_loss=False):
+        await self.start_gateway(self.listener().getsockname()[1])
+        self.service.set_running(True)
+        _, publisher_port = await self.link()
+        _, observer_port = await self.link()
+        local = CompanyMotionSource(cockpit_radar_playback=reconnect, sector_visit_trial=local_loss)
+        self.addCleanup(local.close)
+        destination = ('127.0.0.1', local.configure(REGISTRY_EPOCH, 2, operational_bits='11')['port'])
+        game = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(game.close)
+        game.bind(('127.0.0.1', 0))
+        grant = self.grant(2, 2, 'sector_a')
+        def owns_publisher(address):
+            return address == game.getsockname()
+
+        if reconnect:
+            owner = SimpleNamespace(motion_port=publisher_port, ship_motion_credential=grant)
+            publisher = attach_menu_motion(owner, local, world_epoch=SESSION_EPOCH, ship_index=2,
+                                           validate_peer=owns_publisher, route_reset_trial=True,
+                                           coalesced_return_trial=True)
+        else:
+            publisher = CompanyMotionClient(publisher_port, grant, local, owns_publisher, coalesced_return_trial=True)
+        self.addCleanup(publisher.close)
+        if reconnect:
+            self.clients = [publisher]
+            await self.drive(lambda: publisher._client is not None and publisher._client._running)
+            first_link = publisher._client
+            peer, = self.service._peers.values()
+            self.assertTrue(peer.coalesced_return)
+            self.service._drop(peer)
+            await self.drive(lambda: publisher._client is None)
+            await self.drive(lambda: publisher._client is not None and publisher._client._running)
+            self.assertIsNot(first_link, publisher._client)
+            replacement, = self.service._peers.values()
+            self.assertTrue(replacement.coalesced_return)
+        packets = []
+        cockpit = CompanyMotionSource(cockpit_radar_playback=True)
+        self.addCleanup(cockpit.close)
+        cockpit.configure(REGISTRY_EPOCH, 1, operational_bits='11')
+        owner = SimpleNamespace(motion_port=observer_port, ship_motion_credential=self.grant(1, 1, 'sector_a'))
+        viewer = attach_menu_motion(owner, cockpit, world_epoch=SESSION_EPOCH, ship_index=1,
+                                    validate_peer=lambda _: True, route_reset_trial=True)
+        self.addCleanup(viewer.close)
+        self.clients = [publisher, viewer]
+        observer = cockpit._observer
+        observer._send = lambda msg: packets.append(msg.split('|')) or True
+
+        def watch(serial):
+            observer.receive(['VIEW', 'cockpit', str(serial), REGISTRY_EPOCH, 'sector_a', '2', '0x20', 'TST-002'])
+
+        watch(1)
+        link = publisher._client if reconnect else publisher
+        await self.drive(lambda: link._running and viewer._client is not None and viewer._client._running)
+
+        def send(sequence, sector='sector_a'):
+            packet = f'SAMPLE4|{REGISTRY_EPOCH}|2|{sequence}|{sector}|{sequence}|{time.monotonic()}'
+            suffix = ''
+            if local_loss:
+                # Only A1, A2 and A5+ reach Python. Lua measured B3 and A4.
+                suffix = '1|' if sequence < 3 else '4|'
+            game.sendto(local._prefix() + f'{packet}|{sequence}|0|0|1|0|0|0|0|0|{suffix}'.encode(), destination)
+
+        send(1)
+        await self.drive(lambda: observer.resume_routes() and publisher.stats()['samples_acknowledged'] == 1)
+        original, = self.service.take_application_batch()
+        if not single_drain:
+            send(2)
+            publisher.poll()
+            self.assertIsNotNone(publisher._awaiting_sample)
+        if not local_loss:
+            send(3, 'sector_b')
+            if not single_drain:
+                # Do not let the provider acknowledge sample 2 yet.
+                publisher.poll()
+                self.assertEqual(publisher._latest['sector_macro'], 'sector_b')
+            send(4)
+        send(5)
+        publisher.poll()
+        await self.drive(lambda: any(p[0] == 'RESET_VIEW' for p in packets))
+        await self.drive(lambda: publisher.stats()['last_acknowledged_sample']['sequence'] == 5)
+        self.assertIsNone(publisher.stats()['last_acknowledged_sample']['real_velocity'])
+        self.assertFalse(self.service.is_application_current(original))
+        self.assertFalse(observer.resume_routes())
+        self.assertEqual(self.service.accepted_samples, 2 if single_drain else 3)
+        current = self.service._grants[2]
+        self.assertEqual((current.sector_revision, current.visit_start_sequence), (2, 4))
+        self.assertEqual(current.last_sample['sector_macro'], 'sector_a')
+        self.assertFalse(any('sector_b' in p or p[0] == 'END' for p in packets))
+        watch(3)
+        send(6)
+        await self.drive(lambda: any(p[0] == 'REMOTE4' and p[6] == '6' for p in packets))
+        self.assertIsNotNone(current.last_sample['real_velocity'])
+        poses = [p for p in packets if p[0] == 'REMOTE4']
+        self.assertTrue(all(int(p[6]) < 4 or p[2] == '3' for p in poses))
+        self.assertEqual({p[5] for p in poses}, {grant['generation']})
+        self.assertEqual(sum(p[0] == 'RESET_VIEW' for p in packets), 1)
+        self.assertEqual(current.sector_revision, 2)
+
+
+class SnapshotCreditTLSTests(CompanyMotionTLSHarness):
+    snapshot_credit_trial = True
+
+    async def test_three_in_flight_ships_preserve_cockpit_when_map_closes(self):
+        await self.start_gateway(self.listener().getsockname()[1], max_motion_connections=4)
+        self.service.set_running(True)
+        sources = {}
+        for index, sector in ((1, 'sector_a'), (2, 'sector_a'), (3, 'sector_b')):
+            _, port = await self.link()
+            client, sources[index], _, _ = self.attach(port, self.grant(index, index, sector))
+            self.clients.append(client)
+        _, port = await self.link()
+        seen = []
+        viewer = ReconnectingCompanyMotionClient(
+            port, self.grant(4, 4, 'sector_a'), SelectedCockpit(4), lambda _: True,
+            on_snapshot=seen.append, on_end=lambda *_: None, snapshot_credit_trial=True)
+        self.addCleanup(viewer.close)
+        self.clients.append(viewer)
+        cockpit = dict(sector_macro='sector_a', indices=[1, 2])
+        map_view = dict(sector_macro='sector_b', indices=[3])
+        viewer.set_views([cockpit, map_view])
+
+        def observer_peer():
+            return next((peer for peer in self.service._peers.values() if peer.grant and peer.grant.index == 4), None)
+
+        await self.drive(lambda: observer_peer() and len(observer_peer().views) == 2)
+        self.assertEqual(viewer.stats()['last_bound_snapshot_credit'], 3)
+        self.clients.remove(viewer)  # Hold its reads while all three snapshots enter the TLS tunnel.
+        for index, source in sources.items():
+            source.stage(1, 'sector_b' if index == 3 else 'sector_a', index * 100)
+        await self.drive(lambda: len(observer_peer().awaiting_ack) == 3)
+        viewer.set_views([cockpit])
+        self.clients.append(viewer)
+        await self.drive(lambda: not observer_peer().awaiting_ack and len(observer_peer().views) == 1)
+        self.assertEqual({(sample['index'], sample['sequence']) for sample in seen}, {(1, 1), (2, 1)})
+        for index, source in sources.items():
+            source.stage(2, 'sector_b' if index == 3 else 'sector_a', index * 100 + 10)
+        await self.drive(lambda: len(seen) == 4)
+        self.assertEqual({(sample['index'], sample['sequence']) for sample in seen[2:]}, {(1, 2), (2, 2)})
+        self.assertIsNone(viewer.failure)
+        self.service.revoke(4)
+        closed = self.service.participant_traffic()['recently_closed'][-1]
+        self.assertEqual((closed['ship_index'], closed['peak_snapshots_awaiting_receipt']), (4, 3))
+
+
+class NpcHealthTLSTests(CompanyMotionTLSHarness):
+    async def test_refresh_requires_capture_after_the_server_accepts_the_new_view(self):
+        await self.start_gateway(self.listener().getsockname()[1])
+        self.service.set_running(True)
+        _, port = await self.link()
+        sector = 'sector_a'
+        npc = self.service.register_npc_source(REGISTRY_EPOCH, 40, 'NPC-040', reservation_guard=lambda: True)
+        source = SelectedCockpit(1)
+        source.observed_npc = (40, 'NPC-040')
+        source.sync_npc_shield = True
+        received, readings, withdrawals = [], [], []
+        source.npc_health_sink = lambda sample, hp: readings.append((sample['sequence'], hp['shield']))
+        client = ReconnectingCompanyMotionClient(
+            port, self.grant(1, 1, sector), source, lambda _: False,
+            on_snapshot=received.append, on_end=lambda *_: None,
+            on_window_change=lambda: withdrawals.append('cleared'))
+        self.addCleanup(client.close)
+        self.clients = [client]
+        self.assertFalse(client.request_fresh_npc_health())
+        client.set_view(sector, [40])
+        await self.drive(lambda: any(peer.view_id for peer in self.service._peers.values()))
+        peer, = self.service._peers.values()
+
+        def publish(sequence, capture, shield):
+            sample = dict(version=3, epoch=npc.epoch, index=npc.index, generation=npc.generation,
+                          sequence=sequence, sector_macro=sector, source_time=sequence / 2,
+                          capture_time=capture, x=0., y=0., z=0., real_velocity=None)
+            health = dict(shield=shield, shieldmax=5750, hull=6400, hullmax=6400)
+            self.assertTrue(self.service.publish_npc_sample(npc, sample, health=health))
+
+        publish(1, time.monotonic(), 5750)
+        await self.drive(lambda: len(readings) == 1)
+        queued_capture = time.monotonic()
+        self.assertTrue(client.request_fresh_npc_health())
+        self.assertEqual(withdrawals, ['cleared'])
+        await self.drive(lambda: peer.view_id == 2)
+        self.assertGreater(peer.npc_view_started_at, queued_capture)
+        # Both poses can still move the ship. Neither one can restore its old shield.
+        publish(2, queued_capture, 5750)
+        await self.drive(lambda: len(received) == 2)
+        publish(3, peer.npc_view_started_at, 5750)
+        await self.drive(lambda: len(received) == 3)
+        self.assertEqual(readings, [(1, 5750)])
+        publish(4, time.monotonic(), 5724)
+        await self.drive(lambda: len(readings) == 2)
+        self.assertEqual(readings[-1], (4, 5724))
+
+    async def test_server_reading_is_correlated_after_the_local_pose_receipt(self):
+        await self.start_gateway(self.listener().getsockname()[1])
+        self.service.set_running(True)
+        _, port = await self.link()
+        grant = self.grant(1, 1073, 'sector_a')
+        source = CompanyMotionSource(observed_npc=(943, 'MFQ-419'), observe_npc_health=True)
+        self.addCleanup(source.close)
+        config = source.configure(REGISTRY_EPOCH, grant['index'], operational_bits='1' * 1073)
+        overlay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(overlay.close)
+        overlay.bind(('127.0.0.1', 0))
+        overlay.setblocking(False)
+        destination = ('127.0.0.1', config['port'])
+        prefix = f'C|{config["lease"]}|{config["generation"]}|'.encode('ascii')
+        client = ReconnectingCompanyMotionClient.observing(
+            port, grant, source, lambda address: address == overlay.getsockname())
+        self.clients = [client]
+        self.addCleanup(client.close)
+        overlay.sendto(prefix + f'VIEW|cockpit|1|{REGISTRY_EPOCH}|sector_a|943|0x301|MFQ-419'.encode(), destination)
+        await self.drive(lambda: any(peer.view_id for peer in self.service._peers.values()))
+        npc = self.service.register_npc_source(REGISTRY_EPOCH, 943, 'MFQ-419', reservation_guard=lambda: True)
+        sample = dict(version=3, epoch=npc.epoch, index=npc.index, generation=npc.generation,
+                      sequence=1, sector_macro='sector_a', source_time=1., capture_time=time.monotonic(),
+                      x=5., y=6., z=7., real_velocity=None)
+        health = dict(shield=5698, shieldmax=5750, hull=6400, hullmax=6400)
+        self.assertTrue(self.service.publish_npc_sample(npc, sample, health=health))
+        await self.drive(lambda: source.observer_stats()['npc_health_samples'] == 1)
+        self.assertEqual(source.observer_stats()['samples_confirmed'], 0)
+        packet, sender = overlay.recvfrom(MAX_OBSERVER_DATAGRAM + 1)
+        self.assertEqual(sender, destination)
+        self.assertTrue(packet.startswith(prefix))
+        row = packet[len(prefix):].decode('ascii').split('|')
+        self.assertEqual((row[0], row[5], len(row)), ('REMOTE', npc.generation, 16))
+        seen = '|'.join(('SEENHP', *row[1:8], '0x301', 'MFQ-419', *row[8:16]))
+        for invalid in ('nan', '5751', '-1', '1e500'):
+            overlay.sendto(prefix + f'{seen}|{invalid}|5750|6400|6400'.encode(), destination)
+        overlay.sendto(prefix + f'{seen}|5750|5750|6400|6400'.encode(), destination)
+        await self.drive(lambda: source.observer_stats()['samples_confirmed'] == 1)
+        report = source.observer_stats()['last_confirmed']
+        self.assertEqual((report['sequence'], report['code'], report['server_npc_health']), (1, 'MFQ-419', health))
+        self.assertEqual(report['local_npc_health'], dict(health, shield=5750))
+        self.assertEqual(source.observer_stats()['npc_comparisons'], 1)
+        self.assertEqual(source.observer_stats()['largest_npc_shield_gap']['difference'], 52)
+
+    async def test_two_pilots_read_only_the_selected_visible_npcs_current_health(self):
+        await self.start_gateway(self.listener().getsockname()[1], max_motion_connections=4)
+        self.service.set_running(True)
+        sector = 'sector_a'
+        npc = self.service.register_npc_source(REGISTRY_EPOCH, 40, 'NPC-040', reservation_guard=lambda: True)
+        readings = [[], [], []]
+        snapshots = []
+        for index, code in enumerate(('NPC-040', 'NPC-040', 'NPC-999', None), start=1):
+            _, port = await self.link()
+            options = {}
+            if code:
+                options = dict(observed_npc=(40, code),
+                               health_sink=lambda sample, hp, log=readings[index - 1]: log.append((sample, hp)))
+            client, _, seen, _ = self.attach(port, self.grant(index, index, sector), **options)
+            self.clients.append(client)
+            snapshots.append(seen)
+        await self.drive(lambda: all(client._running for client in self.clients))
+        for client in self.clients:
+            client.set_view(sector, [40])
+
+        def publish(sequence, shield):
+            sample = dict(version=3, epoch=npc.epoch, index=npc.index, generation=npc.generation,
+                          sequence=sequence, sector_macro=sector, source_time=sequence / 2,
+                          capture_time=time.monotonic(), x=0., y=0., z=0., real_velocity=None)
+            health = None if shield is None else dict(shield=shield, shieldmax=5750, hull=6400, hullmax=6400)
+            self.assertTrue(self.service.publish_npc_sample(npc, sample, health=health))
+            return sample, health
+
+        first = publish(1, 5750)
+        await self.drive(lambda: all(seen for seen in snapshots))
+        self.assertEqual(readings, [[first], [first], []])
+        publish(2, 5724)
+        both_hits = publish(3, 5698)
+        await self.drive(lambda: all(len(seen) == 2 for seen in snapshots))
+        self.assertEqual(readings, [[first, both_hits], [first, both_hits], []])
+        publish(4, None)
+        await self.drive(lambda: all(len(seen) == 3 for seen in snapshots))
+        self.assertEqual(readings, [[first, both_hits], [first, both_hits], []])
+        self.clients[1].set_view('sector_b', [40])
+        await self.drive(lambda: 40 not in self.clients[1]._visible)
+        recharged = publish(5, 5750)
+        await self.drive(lambda: len(snapshots[-1]) == 4)
+        self.assertEqual(readings, [[first, both_hits, recharged], [first, both_hits], []])
+        self.assertEqual(self.service.freeze_application(), ())
+
+
 class CompanyMotionTLSTests(CompanyMotionTLSHarness):
+    async def test_legacy_provider_retries_without_return_evidence_but_keeps_route_reset(self):
+        self.service.set_running(True)
+        _, port = await self.link()
+        source = CompanyMotionSource(cockpit_radar_playback=True)
+        self.addCleanup(source.close)
+        source.configure(REGISTRY_EPOCH, 1, operational_bits='11')
+        owner = SimpleNamespace(motion_port=port, ship_motion_credential=self.grant(1, 1, 'sector_a'))
+        for invalid in (dict(route_reset_trial=False, coalesced_return_trial=True),
+                        dict(route_reset_trial=True, coalesced_return_trial=1)):
+            with self.assertRaises(ValueError):
+                attach_menu_motion(owner, source, world_epoch=SESSION_EPOCH, ship_index=1,
+                                   validate_peer=lambda _: True, **invalid)
+        client = attach_menu_motion(owner, source, world_epoch=SESSION_EPOCH, ship_index=1,
+                                    validate_peer=lambda _: True, route_reset_trial=True, coalesced_return_trial=True)
+        self.addCleanup(client.close)
+        self.clients = [client]
+        await self.drive(lambda: client._client is not None and client._client._running)
+        peer, = self.service._peers.values()
+        self.assertFalse(peer.coalesced_return)
+        self.assertTrue(peer.route_reset)
+        self.assertIsNone(client.failure)
+
+    async def test_server_npcs_in_two_sectors_follow_independent_pilot_views(self):
+        self.service.set_running(True)
+        sector_a, sector_b = 'cluster_06_sector002_macro', 'cluster_14_sector001_macro'
+        _, port_a = await self.link()
+        _, port_b = await self.link()
+        pilot_a, _, seen_a, ended_a = self.attach(port_a, self.grant(1, 1, sector_a))
+        pilot_b, _, seen_b, ended_b = self.attach(port_b, self.grant(2, 2, sector_b))
+        self.clients = [pilot_a, pilot_b]
+        await self.drive(lambda: pilot_a._running and pilot_b._running)
+
+        def publish(binding, sector, sequence):
+            sample = dict(version=3, epoch=binding.epoch, index=binding.index, generation=binding.generation,
+                          sequence=sequence, sector_macro=sector, source_time=sequence / 2,
+                          capture_time=time.monotonic(), x=sequence * 4.0, y=0., z=0., real_velocity=VELOCITY)
+            self.assertTrue(self.service.publish_npc_sample(binding, sample))
+            return sample
+
+        npc_a = self.service.register_npc_source(REGISTRY_EPOCH, 3, 'NPC-003', reservation_guard=lambda: True)
+        npc_b = self.service.register_npc_source(REGISTRY_EPOCH, 4, 'NPC-004', reservation_guard=lambda: True)
+        first_a = publish(npc_a, sector_a, 1)
+        first_b = publish(npc_b, sector_b, 1)
+        pilot_a.set_view(sector_a, [3, 4])
+        pilot_b.set_view(sector_b, [3, 4])
+        await self.drive(lambda: seen_a and seen_b)
+        self.assertEqual(seen_a, [first_a])
+        self.assertEqual(seen_b, [first_b])
+
+        pilot_a.set_views([dict(sector_macro=sector_a, indices=[3]), dict(sector_macro=sector_b, indices=[4])])
+        await self.drive(lambda: len(seen_a) == 2)
+        self.assertEqual(seen_a[-1], first_b)
+        self.assertTrue(self.service.withdraw_npc_source(npc_a))
+        second_b = publish(npc_b, sector_b, 2)
+        await self.drive(lambda: ended_a and len(seen_a) == 3 and len(seen_b) == 2)
+        self.assertEqual(ended_a, [(npc_a.index, npc_a.generation)])
+        self.assertEqual(ended_b, [])
+        self.assertEqual(seen_a[-1], second_b)
+        self.assertEqual(seen_b[-1], second_b)
+        self.assertFalse(self.service.publish_npc_sample(npc_a, first_a))
+        self.assertEqual(self.service.freeze_application(), ())
+
     async def test_verified_npc_uses_existing_visible_snapshots_without_pilot_authority(self):
         self.service.set_running(True)
         _, port = await self.link()
@@ -280,6 +649,155 @@ class CompanyMotionTLSTests(CompanyMotionTLSHarness):
         stats = viewer_source.observer_stats()
         self.assertEqual(stats['samples_confirmed'], 3)
         self.assertEqual(stats['last_confirmed']['sequence'], 2)
+
+    async def test_stationary_turn_reaches_the_other_pilots_lua_cockpit(self):
+        await self.exercise_lua_cockpit(menu=False)
+
+    async def test_menu_publisher_motion_reaches_the_other_pilots_lua_cockpit(self):
+        await self.exercise_lua_cockpit(menu=True)
+
+    async def test_cancelled_join_renews_local_cockpit_without_revoking_either_pilot(self):
+        await self.exercise_lua_cockpit(menu=True, pause=True)
+
+    async def exercise_lua_cockpit(self, *, menu, pause=False):
+        from lupa.luajit21 import LuaRuntime
+
+        def local_overlay(source, ship_index):
+            self.addCleanup(source.close)
+            settings = source.configure(REGISTRY_EPOCH, ship_index, operational_bits='11')
+            overlay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(overlay.close)
+            overlay.connect(('127.0.0.1', settings['port']))
+            overlay.setblocking(False)
+            prefix = f'C|{settings["lease"]}|{settings["generation"]}|'
+            return overlay, prefix
+
+        _, publisher_port = await self.link()
+        _, observer_port = await self.link()
+        publisher_source = CompanyMotionSource()
+        publisher_socket, publisher_prefix = local_overlay(publisher_source, 1)
+        publisher_grant = self.grant(1, 1, 'sector_a')
+        observer_grant = self.grant(2, 2, 'sector_a')
+        publisher_peer = lambda address: address == publisher_socket.getsockname()
+        observer_source = CompanyMotionSource(playback_index=None if menu else 1, cockpit_radar_playback=True)
+        observer_socket, observer_prefix = local_overlay(observer_source, 2)
+        observer_peer = lambda address: address == observer_socket.getsockname()
+
+        if menu:
+            def attach(port, grant, source, validate_peer):
+                owner = SimpleNamespace(motion_port=port, ship_motion_credential=grant)
+                return attach_menu_motion(owner, source, world_epoch=SESSION_EPOCH,
+                                          ship_index=grant['index'], validate_peer=validate_peer)
+
+            publisher = attach(publisher_port, publisher_grant, publisher_source, publisher_peer)
+            observer = attach(observer_port, observer_grant, observer_source, observer_peer)
+        else:
+            publisher = CompanyMotionClient(publisher_port, publisher_grant, publisher_source, publisher_peer)
+            observer = ReconnectingCompanyMotionClient.observing(
+                observer_port, observer_grant, observer_source, observer_peer)
+        self.addCleanup(publisher.close)
+        self.addCleanup(observer.close)
+        self.clients = [publisher, observer]
+
+        # The Lua overlay consumes the actual observer datagram and sends its
+        # own SEEN4. Only the game objects, radar read and playback sink are simulated.
+        lua = LuaRuntime()
+        stream_file = Path(__file__).resolve().parents[1] / 'src/authority/lua/company_observer_stream.lua'
+        stream = lua.execute(stream_file.read_text(encoding='utf-8'))
+        actor, code = '0xaf', 'TST-001'
+        binding = lua.table(epoch=REGISTRY_EPOCH, sector_macro='sector_a', index=1, actor=actor, code=code)
+
+        def receive(_):
+            try:
+                return observer_socket.recv(1024).decode('ascii')
+            except BlockingIOError:
+                return None
+
+        def send(_, packet):
+            encoded = packet.encode('ascii')
+            return observer_socket.send(encoded) == len(encoded)
+
+        cockpit = lua.table(tick=lambda _: binding,
+                            matches=lambda _, *identity: identity == (REGISTRY_EPOCH, 'sector_a', 1, actor, code))
+        played, serials, ended = [], [], []
+
+        def play(_, bound, serial, sample, arrival, slot):
+            serials.append(serial)
+            played.append(sample)
+
+        playback = lua.table(view=lambda *_: None, tick=lambda *_: None,
+                             sample=play, end_track=lambda *args: ended.append(args))
+        clock = time.perf_counter if sys.platform == 'win32' else time.monotonic
+        reader = stream.new(lua.table(cockpit=cockpit, map=lua.table(tick=lambda _: None)),
+                            REGISTRY_EPOCH, lua.table(send=send, receive=receive), observer_prefix,
+                            clock, playback)
+        reader.tick(reader, True)
+        self.service.set_running(True)
+        def publisher_running():
+            link = publisher._client if menu else publisher
+            return link is not None and link._running
+
+        def viewing_ship():
+            return any(peer.views and (not menu or peer.last_pilot_roster == (1,))
+                       for peer in self.service._peers.values())
+
+        await self.drive(lambda: publisher_running() and viewing_ship())
+
+        # The menu case moves the publisher. The original case holds the pose
+        # and game time still to exercise a change in attitude alone.
+        samples = [
+            (8, 10, None, (3.12, .2, -.4)),
+            (8, 10, (0, 0, 0), (-3.12, .4, -.1)),
+        ]
+        if menu:
+            samples[1:] = [
+                (8.5, 26, (16, 3, -2), (-3.12, .4, -.1)),
+                (9, 18, (-8, 1, 4), (-2.5, .5, 0)),
+            ]
+        if pause:
+            samples.insert(2, (8.75, 26, None, (-3.12, .4, -.1)))
+        for sequence, (source_time, x, speed, angles) in enumerate(samples, start=1):
+            if pause and sequence == 3:
+                # The same two grants survive a third pilot cancelling ship selection.
+                self.service.set_running(False)
+                await self.drive(lambda: not publisher_running() and not observer._client._running)
+                self.service.set_running(True)
+                await self.drive(lambda: publisher_running() and observer._client._running)
+            rates = '-|-|-' if speed is None else '|'.join(map(str, speed))
+            yaw, pitch, roll = angles
+            packet = (f'SAMPLE4|{REGISTRY_EPOCH}|1|{sequence}|sector_a|{source_time}|{clock():.9f}|{x}|20|30|'
+                      f'{rates}|{yaw}|{pitch}|{roll}|')
+            publisher_socket.send((publisher_prefix + packet).encode('ascii'))
+
+            def confirmed():
+                reader.tick(reader, True)
+                return (observer_source.observer_stats()['samples_confirmed'] == sequence
+                        and publisher.stats()['samples_acknowledged'] == sequence)
+
+            await self.drive(confirmed)
+            self.assertEqual(len(played), sequence)
+            sample = played[-1]
+            self.assertEqual((sample.version, sample.index, sample.sequence), (4, 1, sequence))
+            self.assertEqual((sample.x, sample.y, sample.z), (x, 20, 30))
+            self.assertEqual((sample.attitude.yaw, sample.attitude.pitch, sample.attitude.roll), angles)
+            if speed is not None:
+                rate = sample.real_velocity
+                self.assertEqual((rate.x, rate.y, rate.z), speed)
+        velocity_count = sum(speed is not None for _, _, speed, _ in samples)
+        self.assertEqual(publisher.stats()['velocity_samples_acknowledged'], velocity_count)
+        self.assertEqual(observer_source.observer_stats()['velocity_samples_confirmed'], velocity_count)
+        if pause:
+            self.assertEqual(ended, [])
+            self.assertEqual(serials, [1, 1, 3, 3])
+            self.assertEqual({sample.generation for sample in played}, {publisher_grant['generation']})
+            self.service.revoke(1)
+
+            def revoked():
+                reader.tick(reader, True)
+                return bool(ended)
+
+            await self.drive(revoked)
+            self.assertEqual(ended[0][2:], (3, publisher_grant['generation'], 'cockpit'))
 
     async def test_two_grantees_exchange_visible_motion_and_control_survives_pause_and_revoke(self):
         control_port, motion_a = await self.link()
@@ -907,6 +1425,91 @@ class CompanyMotionTLSTests(CompanyMotionTLSHarness):
             viewer.poll()
             self.service.poll()
             self.assertEqual(len(attempts), admitted_attempts)
+
+    async def test_radar_pilot_leaves_and_returns_on_the_same_grant(self):
+        await self.exercise_radar_return(disconnected=False)
+
+    async def test_sector_departure_while_the_radar_observer_is_disconnected(self):
+        await self.exercise_radar_return(disconnected=True)
+
+    async def exercise_radar_return(self, *, disconnected):
+        _, observer_port = await self.link()
+        _, publisher_port = await self.link()
+        viewer_grant = self.grant(1, 1, 'sector_a')
+        source_grant = self.grant(2, 2, 'sector_a')
+        publisher, pilot, _, _ = self.attach(publisher_port, source_grant)
+        source = CompanyMotionSource(cockpit_radar_playback=True)
+        self.addCleanup(source.close)
+        source.configure(REGISTRY_EPOCH, 1, operational_bits='11')
+        owner = SimpleNamespace(motion_port=observer_port, ship_motion_credential=viewer_grant)
+        viewer = attach_menu_motion(owner, source, world_epoch=SESSION_EPOCH, ship_index=1,
+                                    validate_peer=lambda _: True, route_reset_trial=True)
+        self.addCleanup(viewer.close)
+        self.clients = [publisher, viewer]
+        packets = []
+        observer = source._observer
+        observer._send = lambda msg: packets.append(msg.split('|')) or True
+
+        def watch(serial):
+            observer.receive(['VIEW', 'cockpit', str(serial), REGISTRY_EPOCH, 'sector_a', '2', '0x20', 'TST-002'])
+
+        def publish(sequence, sector):
+            pilot.stage(sequence, sector, sequence * 10)
+            pilot.sample['real_velocity'] = None
+
+        self.service.set_running(True)
+        watch(1)
+        await self.drive(lambda: publisher._running and viewer._client is not None and viewer._client._running)
+        publish(1, 'sector_a')
+        await self.drive(lambda: observer.resume_routes() != [])
+        if disconnected:
+            peer = next(p for p in self.service._peers.values() if p.grant and p.grant.handle == 1)
+            self.service._drop(peer)
+            await self.drive(lambda: viewer._client is None)
+            self.clients = [publisher]
+        publish(2, 'sector_b')
+        await self.drive(lambda: publisher.stats()['samples_acknowledged'] == 2)
+        self.clients = [publisher, viewer]
+        await self.drive(lambda: not observer.resume_routes())
+        self.assertEqual([p[0] for p in packets if p[0] != 'ROSTER'], ['REMOTE', 'RESET_VIEW'])
+        self.assertIsNone(observer.cockpit_binding())
+        watch(3)
+        publish(3, 'sector_a')
+        await self.drive(lambda: observer.resume_routes() != [])
+        poses = [p for p in packets if p[0] == 'REMOTE']
+        self.assertEqual([(p[2], p[6]) for p in poses], [('1', '1'), ('3', '3')])
+        self.assertEqual({p[5] for p in poses}, {source_grant['generation']})
+        self.service.revoke(2)
+        self.clients = [viewer]  # The revoked publisher's stream is closed.
+        await self.drive(lambda: any(p[0] == 'END' for p in packets))
+        self.assertEqual([p[0] for p in packets if p[0] != 'ROSTER'], ['REMOTE', 'RESET_VIEW', 'REMOTE', 'END'])
+
+    async def test_legacy_provider_can_keep_radar_when_it_lacks_route_resets(self):
+        _, port = await self.link()
+        grant = self.grant(1, 1, 'sector_a')
+        source = CompanyMotionSource(cockpit_radar_playback=True)
+        self.addCleanup(source.close)
+        source.configure(REGISTRY_EPOCH, 1, operational_bits='11')
+        viewer = ReconnectingCompanyMotionClient.observing(
+            port, grant, source, lambda _: True, route_reset_trial=True)
+        self.addCleanup(viewer.close)
+        self.clients = [viewer]
+        attempts = []
+        bind = self.service._bind
+
+        def legacy_bind(peer, message):
+            attempts.append(message)
+            if 'route_reset' in message:
+                raise ValueError('unknown bind field')
+            bind(peer, message)
+
+        self.service.set_running(True)
+        with patch.object(self.service, '_bind', legacy_bind):
+            await self.drive(lambda: viewer._client is not None and viewer._client._running)
+        self.assertEqual(len(attempts), 2)
+        self.assertIs(attempts[0]['route_reset'], True)
+        self.assertIs(attempts[1]['pilot_roster'], True)
+        self.assertEqual(attempts[0], dict(attempts[1], route_reset=True))
 
     async def test_automatic_radar_retries_legacy_bind_and_negotiates_roster_after_reconnect(self):
         _, port = await self.link()

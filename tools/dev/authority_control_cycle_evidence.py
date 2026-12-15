@@ -75,33 +75,57 @@ class _DigestReader:
         return block
 
 
+class SaveIdentity:
+    """Collect the direct savegame/info fields during one digest-verified XML scan."""
+
+    def __init__(self, expected_save_name, *, previous_game_time=None):
+        if not isinstance(expected_save_name, str) or not expected_save_name or len(expected_save_name) > MAX_VALUE:
+            raise EvidenceError('invalid expected save name')
+        self.expected_name = expected_save_name
+        self.previous_time = None if previous_game_time is None else _time(previous_game_time)
+        self._fields = {}
+
+    def observe(self, path, attrs):
+        if len(path) == 2 and path[1] == 'info':
+            field, value = 'info', True
+        elif len(path) == 3 and path[1] == 'info' and path[2] in ('save', 'game'):
+            field = path[2]
+            value = attrs.get('name' if field == 'save' else 'time')
+        else:
+            return
+        if field in self._fields:
+            raise EvidenceError('duplicate save identity metadata')
+        self._fields[field] = value
+
+    def verified_evidence(self, checkpoint):
+        """Call only after the reader has checked the whole stream against this checkpoint."""
+        if self._fields.keys() != {'info', 'save', 'game'}:
+            raise EvidenceError('missing save identity metadata')
+        name = self._fields['save']
+        if name != self.expected_name:
+            raise EvidenceError('save name does not match expected name')
+        game_time = _time(self._fields['game'])
+        if self.previous_time is not None and game_time <= self.previous_time:
+            raise EvidenceError('game time did not advance')
+        return CycleEvidence(checkpoint.checkpoint_id, checkpoint.sha256, checkpoint.size, name, game_time)
+
+
 def read_cycle_evidence(store, checkpoint_id, expected_save_name, *, previous_game_time=None):
-    if not isinstance(expected_save_name, str) or not expected_save_name or len(expected_save_name) > MAX_VALUE:
-        raise EvidenceError('invalid expected save name')
-    previous = None if previous_game_time is None else _time(previous_game_time)
+    identity = SaveIdentity(expected_save_name, previous_game_time=previous_game_time)
     try:
         checkpoint = store.get(checkpoint_id)
         parser = expat.ParserCreate()
         path = []
-        counts = {'info': 0, 'save': 0, 'game': 0}
-        result = {}
 
         def start(name, attrs):
             path.append(name)
-            if len(path) > MAX_DEPTH:
+            depth = len(path)
+            if depth > MAX_DEPTH:
                 raise EvidenceError('XML nesting exceeds limit')
-            if len(path) == 1 and name != 'savegame':
+            if depth == 1 and name != 'savegame':
                 raise EvidenceError('unexpected save XML root')
-            if path == ['savegame', 'info']:
-                counts['info'] += 1
-            elif path == ['savegame', 'info', 'save']:
-                counts['save'] += 1
-                result['name'] = attrs.get('name')
-            elif path == ['savegame', 'info', 'game']:
-                counts['game'] += 1
-                result['time'] = attrs.get('time')
-            if any(count > 1 for count in counts.values()):
-                raise EvidenceError('duplicate save identity metadata')
+            if depth <= 3:
+                identity.observe(path, attrs)
 
         def end(_name):
             path.pop()
@@ -111,7 +135,6 @@ def read_cycle_evidence(store, checkpoint_id, expected_save_name, *, previous_ga
 
         parser.StartElementHandler = start
         parser.EndElementHandler = end
-        parser.CharacterDataHandler = lambda _text: None
         parser.StartDoctypeDeclHandler = reject
         parser.ExternalEntityRefHandler = reject
         fd = os.open(checkpoint.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
@@ -139,15 +162,7 @@ def read_cycle_evidence(store, checkpoint_id, expected_save_name, *, previous_ga
                 raise EvidenceError('checkpoint changed while reading')
             if (reader.digest.hexdigest(), reader.size) != (checkpoint.sha256, checkpoint.size):
                 raise EvidenceError('checkpoint content changed after store verification')
-        if counts != {'info': 1, 'save': 1, 'game': 1}:
-            raise EvidenceError('missing save identity metadata')
-        name = result.get('name')
-        if name != expected_save_name:
-            raise EvidenceError('save name does not match expected name')
-        game_time = _time(result.get('time'))
-        if previous is not None and game_time <= previous:
-            raise EvidenceError('game time did not advance')
-        return CycleEvidence(checkpoint.checkpoint_id, checkpoint.sha256, checkpoint.size, name, game_time)
+        return identity.verified_evidence(checkpoint)
     except EvidenceError:
         raise
     except (CheckpointError, OSError, EOFError, expat.ExpatError, zlib.error) as exc:

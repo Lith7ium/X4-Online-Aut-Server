@@ -6,6 +6,7 @@ import threading
 import time
 
 from .company_purchase_statements import CompanyPurchaseStatements
+from .company_undock_messages import undock_request
 
 
 _MAX_FRAME = 512
@@ -22,14 +23,6 @@ _MARKET_KEYS = ('view_id', 'sector', 'station_code', 'offset')
 _MARKET_PAGE_SIZE = 8
 _MARKET_MAX_OFFERS = 4096
 _UNDOCK_KEYS = ('request_id', 'sector', 'station_code', 'bay_seed', 'bay_macro', 'dockarea_macro')
-
-
-def _valid_undock_berth(sector, station, seed, bay, area):
-    if (not _SECTOR.fullmatch(sector) or not _CODE.fullmatch(station)
-            or not re.fullmatch(r'-?[1-9][0-9]{0,19}', seed)
-            or not _WARE.fullmatch(bay) or not _WARE.fullmatch(area)):
-        return False
-    return -(2**63) <= int(seed) <= 2**64 - 1
 
 
 def _amount(value, low, high):
@@ -156,11 +149,14 @@ class CompanyPurchaseSource:
                 pass
 
     def _receive_undock(self, fields, peer):
-        if (not self.undock or len(fields) != len(_UNDOCK_KEYS)
-                or fields[0] != self._undock_request or not _valid_undock_berth(*fields[1:])
-                or self._validator(peer) is not True):
+        if not self.undock or len(fields) != len(_UNDOCK_KEYS) or fields[0] != self._undock_request:
             return
-        value = dict(zip(_UNDOCK_KEYS, fields))
+        try:
+            value = undock_request(dict(zip(_UNDOCK_KEYS, fields)))
+        except ValueError:
+            return
+        if self._validator(peer) is not True:
+            return
         if self._undock_intent is None:
             self._undock_intent, self._peer = value, peer
         if self._undock_intent == value:

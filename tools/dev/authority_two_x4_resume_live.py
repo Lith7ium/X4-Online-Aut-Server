@@ -77,15 +77,27 @@ class Participant(LocalParticipantControl):
             if text.count(original) != 1: raise ValueError('client lease missing or repeated')
             text = text.replace(original, 'authority_participant_lease="redacted"')
             if ',authority_company_motion=' in text:
+                # Match the serializer's ordered options. Native velocity may
+                # follow either radar mode. The private 5,000 cap is appended only to
+                # automatic continuous native velocity settings.
                 text, count = re.subn(
                     r',authority_company_motion=\{port=[0-9]+,lease="[0-9a-f]{32}",'
                     r'generation="[0-9a-f]{32}",nonce="[0-9a-f]{32}",index=[0-9]+'
                     r'(?:,cockpit_health=true)?'
                     r'(?:,observed_npc_index=[0-9]+,observed_npc_code="[A-Z0-9]{3}-[A-Z0-9]{3}"'
+                    r'(?:,observe_npc_health=true(?:,sync_npc_shield=true(?:,sync_npc_shooter=true)?)?)?'
                     r'(?:,registered_npc_hold_trial=true(?:,registered_npc_alignment_trial=true)?'
                     r'|,registered_npc_local_measurement=true)?'
-                    r'|(?:,playback_index=[0-9]+)?'
-                    r'(?:,cockpit_radar_playback=true,cockpit_max_pilots=[1-3])?)'
+                    r'|(?:,private_map_marker=true)?'
+                    r'(?:,playback_index=[0-9]+(?:,cockpit_radar_playback=true,cockpit_max_pilots=1'
+                    r'(?:,cockpit_native_velocity=true)?)?'
+                    r'|,cockpit_radar_playback=true,cockpit_max_pilots=[1-3]'
+                    r'(?P<continuous>,cockpit_continuous_playback=true)?'
+                    r'(?P<native_velocity>,cockpit_native_velocity=true)?'
+                    r'(?:,private_radar_contact=true(?:,private_radar_placement=true)?)?'
+                    r'(?(continuous)(?:,flight_trail_trial=true)?'
+                    r'(?(native_velocity)(?:,trial_cockpit_native_velocity_5000=true)?))'
+                    r')?)'
                     r'\}(?=[,}])', '', text)
                 if count != 1 or ',authority_company_motion=' in text:
                     raise ValueError('unexpected Company motion lease configuration')

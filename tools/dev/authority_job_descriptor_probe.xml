@@ -14,7 +14,7 @@
       <set_value name="$velocity" exact="$ship.velocity"/>
       <set_value name="$rotation" exact="$ship.relativerotation.{$ship.sector}"/>
       <set_value name="$position" exact="$ship.relativeposition.{$ship.sector}"/>
-      <debug_text text="'[X4LAN] AUTH_REGISTERED_NPC_VELOCITY|seq=%s|index=%s|age_s=%s|local_mps=%s,%s,%s|right=%s,%s,%s|up=%s,%s,%s|forward=%s,%s,%s|sector_m=%s,%s,%s'.[$v.$registered_npc_velocity_sequence,$index,player.age / 1s,$velocity.x / 1m,$velocity.y / 1m,$velocity.z / 1m,$rotation.right.x / 1m,$rotation.right.y / 1m,$rotation.right.z / 1m,$rotation.up.x / 1m,$rotation.up.y / 1m,$rotation.up.z / 1m,$rotation.forward.x / 1m,$rotation.forward.y / 1m,$rotation.forward.z / 1m,$position.x / 1m,$position.y / 1m,$position.z / 1m]"/>
+      <debug_text text="'[X4LAN] AUTH_REGISTERED_NPC_VELOCITY|seq=%s|index=%s|age_s=%s|local_mps=%s,%s,%s|right=%s,%s,%s|up=%s,%s,%s|forward=%s,%s,%s|sector_m=%s,%s,%s|actor=%s|sector=%s|sector_macro=%s'.[$v.$registered_npc_velocity_sequence,$index,player.age / 1s,$velocity.x / 1m,$velocity.y / 1m,$velocity.z / 1m,$rotation.right.x / 1m,$rotation.right.y / 1m,$rotation.right.z / 1m,$rotation.up.x / 1m,$rotation.up.y / 1m,$rotation.up.z / 1m,$rotation.forward.x / 1m,$rotation.forward.y / 1m,$rotation.forward.z / 1m,$position.x / 1m,$position.y / 1m,$position.z / 1m,$ship,$ship.sector,$ship.sector.macro.id]"/>
      </do_if>
      <raise_lua_event name="'X4AuthorityJobDescriptorProbe.Result'" param="'%s|%s|%s|ok|%s|%s|%s|%s|%s'.[$v.$request_id,$v.$epoch,$index,$ship,$ship.macro.id,$ship.owner.id,$ship.sector,$ship.sector.macro.id]"/>
     </do_if>

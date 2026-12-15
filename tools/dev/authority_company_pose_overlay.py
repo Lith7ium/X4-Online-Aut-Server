@@ -39,9 +39,29 @@ def _read_only_cue(data):
     return ET.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
-def install(case, profile, *, port, lease, epoch, writable):
+def _pilot_attitude_cue(data):
+    """Keep the original position-only cue intact outside the isolated trial."""
+    root = ET.fromstring(data)
+    dispatch, = root.findall("./cues/library[@name='ApplyPose']/actions/do_if")
+    warp, = root.iter('warp')
+    if dispatch.find('warp') is not warp or [child.tag for child in warp] != ['position']:
+        raise ValueError('unexpected company pose warp')
+    axes = ('yaw', 'pitch', 'roll')
+    angles = ' and '.join(f'$args.${axis}? and $args.${axis} ge -360 and $args.${axis} le 360' for axis in axes)
+    dispatch.set('value', f"({dispatch.attrib['value']}) and {angles}")
+    ET.SubElement(warp, 'rotation', {axis: f'($args.${axis})deg' for axis in axes})
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
+def install(case, profile, *, port, lease, epoch, writable, inspect_timing=False,
+            trial_company_attitude=False, map_nonce=None):
     """Return the protected overlay paths for one recovered, verified registry."""
     case, profile = Path(case), Path(profile)
+    if type(trial_company_attitude) is not bool:
+        raise ValueError('invalid native attitude option')
+    if map_nonce is not None and (not writable or type(map_nonce) is not str
+                                  or not _TOKEN.fullmatch(map_nonce) or map_nonce in (lease, epoch)):
+        raise ValueError('invalid Company map configuration')
     save = profile / 'save'
     lab = case / 'extensions/x4_lan_lab'
     if (not case.is_absolute() or profile != case / 'home/.config/EgoSoft/X4/45841'
@@ -49,6 +69,7 @@ def install(case, profile, *, port, lease, epoch, writable):
             or not lab.is_dir() or lab.resolve(strict=True) != lab):
         raise ValueError('company pose requires the exact disposable profile and extension')
     if (type(port) is not int or not 1 <= port <= 65535 or type(writable) is not bool
+            or type(inspect_timing) is not bool
             or not all(type(value) is str and _TOKEN.fullmatch(value) for value in (lease, epoch))
             or lease == epoch):
         raise ValueError('invalid company pose configuration')
@@ -72,12 +93,24 @@ def install(case, profile, *, port, lease, epoch, writable):
         raise ValueError('company pose requires the installed full registry gate for this epoch')
     probe = _replace_once(probe, _DECLARATION, _DECLARATION + 'local company_pose, company_pose_udp\n')
     probe = _replace_once(probe, _UDP, _UDP + '  company_pose_udp=lib\n')
+    timing = ',inspect_timing=true' if inspect_timing else ''
+    attitude = ',trial_company_attitude=true' if trial_company_attitude else ''
     hook = f''' if not company_pose and registry_checkpoint:ready() then
   company_pose=assert(X4LAN_AUTHORITY_COMPANY_SHIP_POSE.new_x4(
-   {{port={port},lease=cfg.authority_company_pose_lease,epoch="{epoch}",allow_apply={str(writable).lower()}}},
+   {{port={port},lease=cfg.authority_company_pose_lease,epoch="{epoch}",allow_apply={str(writable).lower()}{timing}{attitude}}},
    function() return registry_checkpoint:ready() end, {save_literal}, company_pose_udp))
  end
  if company_pose then company_pose:tick() end
+'''
+    if map_nonce is not None:
+        probe = _replace_once(probe, _DECLARATION, _DECLARATION + 'local company_map_reader\n')
+        hook += f''' if not company_map_reader then
+  company_map_reader=X4LAN_AUTHORITY_COMPANY_MAP_READER.new_x4(
+   {{epoch="{epoch}",nonce="{map_nonce}"}}, function()
+    return activated and registry_checkpoint:ready() and C.IsPlayerValid() and not C.IsGamePaused()
+   end)
+ end
+ company_map_reader:tick()
 '''
     probe = _replace_once(probe, _TICK, _TICK + hook)
 
@@ -87,6 +120,12 @@ def install(case, profile, *, port, lease, epoch, writable):
         ui / _UI: ROOT / 'src/authority/lua' / _UI,
     }
     contents = {}
+    if map_nonce is not None:
+        sources[ui / 'company_map_reader.lua'] = ROOT / 'src/authority/lua/company_map_reader.lua'
+        map_cue = lab / 'md/company_map_reader.xml'
+        if map_cue.exists() or map_cue.is_symlink():
+            raise ValueError('company map cue already present')
+        contents[map_cue] = (ROOT / 'src/authority/md/company_map_reader.xml').read_bytes()
     manifest_entries = []
     for path, source in sources.items():
         data = source.read_bytes()
@@ -106,6 +145,8 @@ def install(case, profile, *, port, lease, epoch, writable):
     if cue.exists() or cue.is_symlink():
         raise ValueError('company pose cue already present')
     data = (ROOT / 'src/authority/md' / _CUE).read_bytes()
+    if trial_company_attitude and writable:
+        data = _pilot_attitude_cue(data)
     contents[cue] = data if writable else _read_only_cue(data)
 
     for path, body in contents.items():
@@ -116,18 +157,24 @@ def install(case, profile, *, port, lease, epoch, writable):
     config = _replace_once(config, profile_field,
                            profile_field + f'authority_company_pose_lease="{lease}",')
     config_path.write_text(config, encoding='ascii')
-    return [*sources, cue, probe_path, manifest_path, config_path]
+    return list(dict.fromkeys([*sources, *contents, probe_path, manifest_path, config_path]))
 
 
-def archive_cue(case, out):
+def archive_cue(case, out, *, company_map=False):
     """After owned X4 stops, preserve the diagnostic cue outside the extension."""
     case, out = Path(case), Path(out)
     if case != out / 'case':
         raise ValueError('company pose archive must belong to the stopped run')
-    source = case / 'extensions/x4_lan_lab/md' / _CUE
+    if company_map:
+        _archive(case, out, 'company_map_reader.xml')
+    return _archive(case, out, _CUE)
+
+
+def _archive(case, out, filename):
+    source = case / 'extensions/x4_lan_lab/md' / filename
     if not source.is_file() or source.is_symlink() or source.resolve(strict=True) != source:
         raise ValueError('missing ordinary company pose cue')
-    destination = out / _CUE
+    destination = out / filename
     os.link(source, destination, follow_symlinks=False)
     source.unlink()
     return destination

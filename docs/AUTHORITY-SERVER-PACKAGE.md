@@ -3,21 +3,108 @@
 This is the source package for an isolated recovered X4 internal test. The
 package contains the server, Linux player and pinned TLS gateway, plus the Lua
 and MD files they install into disposable profiles. The package also contains
-the C source for the small UDP module, which each launcher compiles on its host. The archive contains no X4
+the UDP module source. The provider can use a module compiled when the package is built. The archive contains no X4
 executable, game data, saves, Steam state, credentials or vendored runtime.
 It uses the project's noncommercial terms and notices in the archive root.
 
-## Prepare the host
+## GOG on a headless container host
 
-Use an unprivileged Linux x86-64 account with Python 3.11+, Bubblewrap with
-user namespaces, `cc` and libc development headers. Install `Xvfb`, `xauth`,
+The managed server runs the Linux GOG game in an unprivileged x86-64 container.
+The operator supplies the matching game installation and a writable volume
+for the world, checkpoints and TLS identity. Xvfb and software Vulkan run
+inside the container. Players open **X4 Multiplayer**, choose **Multiplayer**
+in the X4 main menu and enter the server address, TCP port and optional
+password. The first connection asks them to confirm the server fingerprint.
+
+A Linux Steam pilot used that menu to take the helm on a Fedora GOG server
+running under rootless Podman. The same client process ran throughout the
+join. When the last pilot left, the server paused and saved the world.
+The hosted Docker service and native Windows pilot still need field tests.
+[Container setup and environment variables](../tools/hosting_trial/CONTAINER-INTERNAL.md)
+
+**CPU sizing for a trial.** On the Fedora laptop, one stationary test pilot
+and four llvmpipe workers advanced the world by 0.67 game seconds per real
+second. With twelve workers the same scenario reached 0.99 and the server
+averaged 10.28 logical CPUs over 30 s, with median cgroup memory of 6.18 GiB.
+When two native pilots were connected, twelve llvmpipe threads accounted
+for 9.73 of the 10.40 logical CPUs used by X4 in one 16 s sample. Measure
+game time against real time on the operator's CPU allocation before sizing
+a four-player instance. Reducing the virtual screen and configured game
+size to 10×10 left the actual X4 window at 1280×720 and produced the
+same CPU demand. [Fedora measurements](../reports/AUTHORITY-GOG-PROVIDER-20261203.md#rendering-workers-simulation-speed-and-cpu-demand) · [10×10 comparison](../reports/AUTHORITY-GOG-PROVIDER-20261203.md#server-display-size-on-fedora)
+
+**Optional GOG software rendering setting.** Set
+`X4_AUTHORITY_GOG_FSR1_PERFORMANCE=1` in the environment of
+`tools/run_authority_server.sh`, or in the managed container's environment
+file. This requests stock FSR 1 Performance in the disposable CPU-only
+GOG provider profile. Omit the variable to keep the default. The provider
+result records `provider_upscaling_requested`. That field describes the
+profile request. Active mode and support depend on the running X4 build
+and Vulkan device. On the Fedora laptop, this option with the native
+launcher's `--trial-llvmpipe-four-workers` flag used 3.58 logical CPUs
+and 6.14 GiB median cgroup memory at 0.999 game seconds per real second
+with one stationary test pilot. With two connected native pilots, a
+180 s interval including an approach and a short Bolt salvo averaged
+3.70 logical CPUs and used 7.21 GiB median cgroup memory. The native
+simulation ran at 0.999 game seconds per real second. [Measured FSR configurations](../reports/AUTHORITY-GOG-PROVIDER-20261203.md#stock-fsr-1-in-the-software-rendered-game) · [Two-pilot sample](../reports/AUTHORITY-GOG-PROVIDER-20261203.md#a-stock-salvo-delivered-over-the-victims-combat-connection)
+
+For a recorded Bolt salvo on the same laptop, X4 confirmed the batch of
+20 follow-up hits in 1.11 s with four workers and 0.82 s with twelve.
+These are individual server receipt times from two scripted pilots.
+[Combat timing comparison](../reports/AUTHORITY-MOVING-PVP-20261204.md#rendering-workers-and-damage-receipts)
+
+For private measurements, the native server launcher accepts
+`--trial-llvmpipe-workers 4` or `--trial-llvmpipe-workers 8`. The original
+`--trial-llvmpipe-four-workers` remains an alias for four. Omit both
+switches for Mesa's default. The server X4 process and its children
+inherit the setting. The rendering preflight and pilot profiles stay unchanged.
+
+On a disposable world only, `--trial-llvmpipe-no-raster` requests Mesa's
+[`LP_NO_RAST`](https://docs.mesa3d.org/envvars.html#envvar-LP_NO_RAST)
+for server X4 after the ordinary CPU Vulkan check. This leaves X4's
+graphics command submission in place. Rendering results and queries may
+change. The field `provider_no_raster_requested` records the request.
+It cannot establish driver behavior or simulation equivalence. The
+option is off by default and independent of the worker count.
+With two moving Linux pilots this mode averaged 2.98 logical CPUs
+over 310 s and peaked at 7.19 GiB of sampled group memory.
+This covers one scene on one Fedora laptop.
+[Two-pilot measurements](../reports/AUTHORITY-MOVING-PVP-20261204.md#two-moving-cockpits-with-the-mesa-trial-15-december-2026)
+
+## Supported distribution
+
+The native provider accepts two Linux x86-64 installations. It identifies
+the executable before launching X4.
+
+| Provider | Distribution build | Runtime |
+| --- | --- | --- |
+| GOG X4 9.00 (611726) | `59740224715189014` | Runs without a Steam client |
+| Steam X4 9.00 | `23660954` | Requires the hosting user's authenticated native Steam client |
+
+Two native Bazzite Steam clients on build `27093066` joined one Fedora GOG
+server over the LAN through the multiplayer menu. They flew simultaneously
+in Black Hole Sun V and Argon Prime. Both final positions were present in
+the server save. Across the second join the first pilot went about four
+minutes without a flight acknowledgement. Windows, four-player capacity
+and commercial hosting require separate acceptance.
+[Native GOG test results](../reports/AUTHORITY-GOG-PROVIDER-20261203.md#two-native-joins-through-the-multiplayer-menu)
+
+Previously distributed Steam-only archives still enforce their original
+pins. See the [earlier stock build checks](../reports/AUTHORITY-HOSTING-TRIAL-20261202.md#public-steam-update-and-the-frozen-cpu-trial).
+
+## Prepare the native host
+
+Use an unprivileged Linux x86-64 account with Python 3.11+ and Bubblewrap
+with user namespaces. A source-only archive also needs `cc` and libc
+development headers on the provider. Install `Xvfb`, `xauth`,
 `xdpyinfo`, `vulkaninfo`, `/usr/bin/find`, Mesa lavapipe and the Linux runtime
-libraries required by X4. Keep the native Steam client running and authenticated
+libraries required by X4. For the Steam provider, keep the native Steam client running and authenticated
 under the same account. The supervisor checks that `~/.steam/steam.pid` names
 that account's live `steam` process. Close existing X4 instances before the test.
 
-Use the licensed Linux X4 9.00 installation from Steam build 23660954. The
-supervisor checks the executable SHA-256
+For GOG, pass the installer’s `game/` directory, containing `X4` with SHA-256
+`29c0d9ba16685ab1bf813fbabc2a4806e73acd60b610e5b8887f13ab7f4fcbf1`.
+For Steam, use build 23660954 with executable SHA-256
 `113f73d74570084f6ce18a659b365009eccf579fb66dbabb5dad2b1718045f20`.
 It mounts the game and compatible installed DLC read-only. Keep the host's
 normal Steam and X4 profile in place. The current two-Pulsar seed uses the
@@ -73,6 +160,15 @@ of the format-3 ZIP, stage its source files with this layout.
       authority_identity_fixture.xml
 ```
 
+For a stopped provider with a format-3 registry snapshot, keep the same
+layout plus `authority_ship_registry.xml` and
+`authority_registry_availability_snapshot.xml` in the MD directory.
+Keep the original `result.json`, `content.xml`, MD files and checkpoint
+from the **same** stopped run. The server verifies the registry receipt
+and content selection on restart. Copying only the checkpoint directory
+and its two pointers is insufficient. Preserve any Company purchase
+ledger attached to that checkpoint as well.
+
 The saved marker, proof, script bytes and installed DLC selection must pass the
 existing recovery checks. Keep source writers stopped. A normal player save or
 a bare save file cannot bootstrap this supervisor. If the test owner supplies
@@ -104,6 +200,39 @@ check the successful run's `result.json` for its `final_checkpoint_id`. If
 present, use that run's `checkpoints` directory as `--store`. An empty run
 that produced no checkpoint uses the previous source again. Always choose a
 fresh `--out` directory.
+
+### Automatic restart on a native Linux host
+
+For a persistent format-3 world, replace `--out` with
+`--world-directory`. Create a dedicated, owner-only directory once
+under the provider's `.local` directory, separate from the seed.
+Keep the original `--store` and the same world directory on every
+launch. For example, to check a local installation before serving:
+
+```sh
+mkdir -m 700 .local/co-op
+tools/run_authority_server.sh --game '/path/to/X4 Foundations' \
+  --store "$PWD/.local/source-run/checkpoints" \
+  --world-directory "$PWD/.local/co-op" --persistent --base-game-only --preflight
+```
+
+For the actual launch remove `--preflight` and include the normal
+gameplay and TLS options. Keep the same certificate, private key and
+access settings for returning pilots. Keep those files outside the
+world directory. The native provider holds an exclusive directory lock
+until shutdown. Preflight checks the source without allocating a run.
+
+The first launch starts from the seed. Each launch reserves a fresh
+`runs/run-NNNNNN/world` output. A clean stop with a confirmed save
+advances the source. A clean run with no new checkpoint and an empty
+checkpoint directory preserves the previous source. Stopping during
+startup can leave an incomplete run. The server refuses to skip it,
+so preserve the directory for inspection before attempting recovery.
+
+Back up the seed, all runs and `latest-run` together while the server
+is stopped. Keep their contents unchanged. Startup time grows with
+the number of saved runs because the server verifies the history.
+The container operator manages its own read-only history separately.
 
 The wrapper starts a private Xvfb display. Before launching X4 it checks the
 device list and Mesa software Vulkan inside the game's Bubblewrap namespace
@@ -213,6 +342,66 @@ and queue capacity eviction. Reasons beginning with `before_inspect_` or
 invalidation at the named check. A disconnect can leave an already accepted
 sample eligible until expiry or reassignment. Routine replacement of a
 pending pose with a newer sample from the same ship is excluded.
+
+### Internal pilot attitude trial
+
+On a disposable copy using the development checkout, add
+`--trial-company-attitude` to `--company-ship-positions`. Use pilots
+that report yaw, pitch and roll in version 4 motion samples. The provider
+skips position updates from older clients in this trial. Existing pilot
+and server packages do not gain this option automatically.
+
+The trial applies the pilot's orientation on movement and sector transfers.
+A turn at the same position also triggers a write when the rotation differs
+by more than 0.1°. Only translations and confirmed sector transfers count
+as evidence of travel. Check `company_pose_trial.turns_verified` separately.
+X4's native UI supplies the angle readback. The server still checks XYZ
+through both Mission Director and the UI.
+
+After at least one confirmed movement write and a final save, keep the
+provider's original result alongside the checkpoint. Run the existing
+`--verify-company-pose` mode on a copy. It automatically checks the recorded
+angles if present. It installs a read-only cue and reports
+`angular_error_deg` for each checked ship. An older position-only result
+cannot establish orientation after reloading.
+[Flight and orientation evidence](../reports/AUTHORITY-COCKPIT-ATTITUDE-20261125.md#orientation-after-rejoining-hvc-420-on-15-december-2026)
+
+### Stationary pilots and saved position checks
+
+For an internal stationary pilot trial, add `--trial-stationary-pose-successor`
+to `--company-ship-positions`. If a same-sector inspection outlasts its
+sample, the writer can use the newest fresh sample from the same connected
+pilot while the world is running. Every accepted update since the inspected
+sample must report the same XYZ and zero velocity. A movement interruption,
+reassignment or sector transition ends eligibility. The provider reports the
+inspected and replacement sequences in `company_pose_trial.last_stationary_successor`.
+An actual write still needs the ordinary independent X4 position readback.
+
+Provider reports from development revision `5a98e84a` also include
+`last_accepted_position` for each entry in `company_motion_participants`.
+It contains the sector, XYZ in metres and the running window of the last
+accepted sample. It is `null` when the pilot sent no accepted sample.
+Compare it with the native paused readback and the position in the final
+checkpoint. A GOG run acknowledged 4,665 samples from a pilot while the
+final save still contained that ship's starting position.
+[Verified save discrepancy](../reports/AUTHORITY-GOG-PROVIDER-20261203.md#receiver-velocity-above-2500-ms-on-the-gog-lan)
+
+Development checkouts from `10285e53` can compare all reported pilot
+endpoints with the final confirmed save offline. After the server exits,
+run the following command using the paths from that run.
+
+```sh
+python3 tools/dev/authority_saved_company_positions.py /path/to/result.json /path/to/checkpoints
+```
+
+Exit code 0 means the observed pilots matched within one metre. Code 1
+identifies at least one difference. Code 2 means the available evidence
+was insufficient. The JSON includes a result for each observed ship.
+The check resolves an undocked ship directly in its sector or in a
+translated zone. Older reports, a reassigned ship and unsupported
+coordinate frames can yield an indeterminate result. A ship that moved
+under a later fleet order can legitimately differ from the last pilot
+position.
 
 ## Starting ships for human flight tests
 
@@ -342,14 +531,21 @@ checkpoint and shut down cleanly, start the next one with
 On the Linux player machine, use the pinned X4 installation and matching DLC.
 Start from a local X11 or Xwayland display with readable Xauthority. The
 launcher creates a disposable profile and keeps the game window on that
-display. Use a different output path for each player:
+display. For a base-game Company session, use the interactive pilot launcher:
 
 ```sh
-tools/run_authority_client.sh --base-game-only --company-motion \
-  --company-cockpit-playback \
-  --connection-file /path/to/connection.json \
-  --game '/path/to/X4 Foundations' --out .local/player-run-01
+python3 tools/run_authority_pilot.py --connection-file /path/to/connection.json \
+  --game '/path/to/X4 Foundations'
 ```
+
+If you are hosting and playing on the same PC, start the provider first and
+wait for its invitation. Then start the pilot from the desktop session.
+The pilot uses a fresh case and a separate in-game lock. The launcher
+prevents an accidental second interactive pilot for the same Linux account.
+For a planned diagnostic with multiple independent cases, use
+`tools/run_authority_client.sh` with an explicit fresh `--out` for each case.
+For the accompanying flight and combat trial, pass `--flight-and-combat`
+to the interactive launcher when the server operator confirms matching options.
 
 On Windows, run the matching player package from PowerShell.
 
@@ -390,6 +586,92 @@ confirmed sample for each view. Each slot also retains
 `last_nonzero_velocity_confirmed` after a later stationary sample arrives.
 For the separate relay-only test, see the
 [two-pilot flight procedure](https://github.com/Lith7ium/X4-Online-Aut-Server/blob/experiment/authoritative-server-20261115/docs/AUTHORITY-WINDOWS-CLIENT-PACKAGE.md#observe-a-short-cross-sector-flight).
+
+### Continuous cockpit playback on the development branch
+
+For an internal flight comparison, pass `--trial-provider-motion-wake`
+to the provider or to `run-operator.py start-network`. This asks the
+server to process incoming pilot movement before its next control tick.
+It is off by default and requires no pilot flag. Check
+`provider_motion_wake_early_polls` in the completed server result to see
+how often it ran. The [two-client comparison](../reports/AUTHORITY-MENU-COMPANY-20261215.md#waking-the-server-on-pilot-input)
+measured faster delivery on a LAN. Playback delay remained visible in
+position measurements. The smoke command does not accept this option.
+
+To compare playback timing in the private multiplayer menu, run the
+provider with `--flight-trail-trial`. Use the same provider wake setting
+in both runs. The [Linux flight comparison](../reports/AUTHORITY-MENU-COMPANY-20261215.md#travel-drive-after-rejoining)
+enabled `--trial-provider-motion-wake` for both. On the observing pilot,
+use one of the following commands for the 125 ms trial.
+
+- On Linux use `tools/run_authority_pilot.py --menu-cockpit-flight --trial-arrival-compensation`.
+- On Windows use `.\Join-Pilot.ps1 -MenuCockpitFlight -TrialArrivalCompensation` (pending a Windows run).
+
+Omit the arrival compensation flag for the 150 ms baseline. The trial
+logs `buffer_ms=125 arrival_limit_ms=50` in X4 cockpit observations.
+It limits the timing adjustment to 50 ms. It does not enable sector
+crossings or change the speed limit. Pilots already using
+`--trial-menu-travel` or `-TrialMenuTravel` can add the same timing
+flag without also specifying the cockpit flight flag.
+
+For the internal four-pilot test, add `--trial-independent-ship-receipts`
+to the provider's Company motion options. Start observing Linux pilots
+with `tools/run_authority_pilot.py --trial-independent-ship-receipts`
+or Windows pilots with `.\Join-Pilot.ps1 -TrialIndependentShipReceipts`.
+Use the in-game multiplayer menu to join. Each observer can then have
+one position awaiting confirmation per visible ship, up to three ships.
+When an older provider declines the request, the pilot reconnects using
+one outstanding position in total.
+
+The pilot's `company_motion.last_bound_snapshot_credit` records the limit
+agreed on its last successful observer connection. The provider's
+`peak_snapshots_awaiting_receipt` for that participant counts how many
+distinct ships actually awaited an acknowledgement simultaneously.
+Compare these with the cockpit readbacks to distinguish delivery from
+movement rendered in X4. [Four-pilot transport measurements](../reports/AUTHORITY-COMPANY-MOTION-20261124.md#four-pilots-publishing-and-watching-each-other)
+
+For the optional movement latency trial, pass `--trial-motion-wake`
+to the Linux pilot or `-TrialMotionWake` to the Windows PowerShell
+launcher with Company motion enabled. A readable movement socket wakes
+the active control wait. The pilot services control first and then drains
+movement through the existing channel. The frozen `1f376d25` clients
+predate this option.
+
+For an internal flight with matching builds, add `--company-cockpit-continuous-playback`
+to the Linux client command above or `-CompanyCockpitContinuousPlayback` to the
+PowerShell command. Both require the ordinary motion and automatic cockpit playback
+options. Each pilot who wants to observe the other this way enables it locally.
+
+Once the cockpit has identified a visible teammate, it uses fresh positions to
+correct the displayed flight path. Between reports it advances the ship using
+the last measured velocity in metres per real second. A ship moving at 1,500 m/s
+can legitimately advance 600 m in a 0.4 s frame gap. The earlier 300 m recovery
+experiment applied to a one-time realignment. A tracked ship in continuous mode
+can cover that 600 m in one update. If samples fall silent, prediction ends five
+real seconds after receipt of the last complete sample. Losing sight of the ship
+or receiving a withdrawal of the pilot's authority ends the corresponding writes
+as soon as the cockpit processes that change.
+
+Version 4 also carries orientation. The observer interpolates between measured
+attitudes and holds the last one during silence. This trial updates the ship's
+pose in X4. In a two-pilot Linux travel run, stock target range and bearing
+changed while the stock target-speed display stayed at zero. [Flight and braking measurements](../reports/AUTHORITY-HUMAN-PLAYTEST-20261126.md#travel-drive-and-braking-with-two-v4-clients)
+
+For the receiving cockpit's native velocity trial, add
+`--company-cockpit-native-velocity` to an automatic Company cockpit launch.
+On Windows use `-CompanyCockpitNativeVelocity` with `-FreshCompanyProfile`.
+The isolated Windows trial used continuous playback with a scripted sender.
+The velocity switch is independent of the optional flight trail and radar
+placement.
+
+An over-cap native velocity STOP dispatch logs one
+`AUTH_COMPANY_COCKPIT_VELOCITY_CAP_STOP` line. Match its `lease` and
+`request` to the native `AUTH_COMPANY_COCKPIT_VELOCITY_STOP` receipt when
+present. The diagnostic includes the selected rate norm and the proposed
+output norm compared with the cap, in m/s. The source-clock norm is available
+for a direct source rate or reconstructed from a known positive clock
+adjustment. Missing source data is marked `unavailable`. For interpolated
+rates, the source sequence identifies the rendered sample's endpoint.
 
 ### Two-pilot cockpit playback
 
@@ -452,6 +734,12 @@ current ship admission. On the server, X4 applies accepted damage to the
 registered target in arrival order and returns its shield and hull values.
 The sender retries the same report IDs after a lost reply.
 
+When two pilots hit each other, each can have both a receipt and an
+independently verified shield update waiting. After sending a complete
+receipt, the server can send the update immediately. A partial write
+keeps its place on the stream. The server checks admission and freshness
+again before starting the update.
+
 For an internal provider run, `--trial-ordered-gun-hits` also enables the
 combat channel. With this option the provider can process multiple hits
 from one pilot's frame in one X4 update. Each hit has its own server order,
@@ -463,6 +751,89 @@ The pilot uses the ordinary combat option. The [native server
 experiment](../reports/AUTHORITY-SHIELD-REPLAY-20261126.md) records which
 parts of this path have been exercised in X4.
 
+With Company combat enabled, the optional provider flag
+`--trial-provider-damage-wake` lets the control loop wake when the local
+X4 impact socket becomes readable. The same loop still processes control
+disconnects before checking the reply. Each native request can wake the
+loop once per control interval. Periodic polling remains available for
+late or unrelated datagrams. This does not change X4's update frequency,
+receipt deadlines, or the pilot protocol.
+
+For a private NPC duel, use one ready pilot and an operational NPC from
+the confirmed base-game checkpoint. For MFQ-419 in the HVC-420 test world,
+add `--base-game-only --company-motion --observe-registered-npc 943 MFQ-419
+--trial-ordered-gun-hits --trial-npc-shield-salvo` to the provider.
+On the Linux menu launcher, add `--base-game-only --company-motion
+--company-cockpit-playback --company-combat --trial-pve-target-index 943`.
+On Windows, use `.\Join-Pilot.ps1 -MenuCombat -TrialPveTargetIndex 943`.
+Select the visible freighter and use the stock Bolt Repeater Mk2.
+
+The pilot sends the directly observed hit immediately. If both builds
+support the longer NPC salvo, the pilot can send up to 63 matching
+shield debits together. Older providers use groups of up to 32. Each
+hit has its own receipt. The shooter result records the selected NPC
+index and negotiated `npc_tail_limit`. The provider's
+`AUTH_COMPANY_GUN_TAIL_TIMING` records elapsed time from native dispatch
+to the first hit callback, terminal callback and local receipt enqueue.
+Those intervals include scheduling in X4. [NPC trial and live evidence](../reports/AUTHORITY-NPC-SHIELD-SALVO-20261204.md)
+
+For the private PvP test, a shooter may keep tracking shield changes when
+X4 reports a hit on a part of the target ship. On Linux use
+`tools/run_authority_pilot.py --menu-combat --trial-pvp-target-component`.
+On Windows use `.\Join-Pilot.ps1 -MenuCombat -TrialPvpTargetComponent`.
+Both require the provider's Company motion and combat services. Enable
+`--company-pvp-shield-burst` on the provider. The pilot option is off by
+default and cannot be combined with a PvE target or a connection file.
+Both X4 ownership checks must identify the same target. A matching part
+does not add another hit. Look for `AUTH_PVP_SHIELD_COMPONENT_CONFIRMED`
+in the shooter's X4 log, then compare the debit count with server receipts.
+
+For a private two-pilot trial, `--trial-paired-shield-salvos` also requires
+`--trial-ordered-gun-hits` and `--company-pvp-shield-burst`. When exactly
+two pilots have loaded the same running world and control ships in the same
+sector, the server can send an entire qualifying frame to X4 at once. The
+first hit must be a directly reported 26-point Bolt hit. Every following
+entry must refer to that hit and the same target. X4 checks that the shield
+covers the entire frame, then verifies each stock hit before applying the
+next. The target receives the final shield reading and the shooter receives
+one receipt per hit. A proven zero-write refusal allows the original direct
+hit to take the ordinary path. Its inferred extras are rejected. An
+uncertain native outcome stops further damage writes for the session.
+
+The separate private `--trial-opposite-directs` uses the same ordered-hit
+and Company PvP opt-ins. It can submit two reciprocal direct reports already
+queued from two current pilots in one X4 update. Both ships must have at least
+26 shield points before the first stock call. The eligible weapon is the stock
+S Bolt Repeater Mk2 (`weapon_gen_s_gatling_01_mk2_macro`), whose contact maps
+to 26 damage in [the Company combat source](../src/authority/company_combat_source.py).
+[Stock primary-gun contact evidence](../reports/AUTHORITY-COMPANY-BURST-REPLAY-20261126.md#direct-contacts-from-two-stock-primary-guns)
+covers the Bolt and the 36-point Pulse profile. X4 checks the attacker and health
+after each call. Independent final readings for both ships must agree with the
+native receipts before either hit is confirmed. An uncertain outcome fences
+further damage writes.
+
+On the four-worker Fedora GOG server, both direct hits were confirmed at
+1.08 s. The separate-operation comparison took 1.26 and 2.46 s.
+[Native reciprocal hit comparison](../reports/AUTHORITY-MOVING-PVP-20261204.md#two-waiting-direct-hits-in-one-x4-update)
+
+For the internal PvP shield trial, add `--trial-damage-readback-time`
+alongside `--company-pvp-shield-burst` to time a cockpit update from
+the server's independent final health read. X4 samples the server's
+monotonic clock immediately before reading each living target. The
+provider checks that the sample falls between dispatch and receipt for
+that operation. If timing is unavailable, the two-second lifetime starts
+at dispatch. The `pushes_with_native_capture_time` counter records how
+many staged updates used a verified timestamp. For diagnosis, the same
+option records the last 32 confirmed operations in
+`company_combat_damage_pushes.recent_confirmed_operations`. Match their
+`native_serial` to `AUTH_COMPANY_GUN_DISPATCH_TIME` in the server engine
+log to separate queue time, native dispatch and final readback. These
+timestamps share the server's monotonic clock. For each operation,
+`pre_write_recipients` counts target ships without a matching combat
+peer and reports which matching peers had an eligible damage subscription
+before the stock write. The counts contain no player identifiers. [Measured two-pilot
+salvos](../reports/AUTHORITY-GOG-PROVIDER-20261203.md#where-server-x4-spent-its-time-during-reciprocal-fire)
+
 The first source supports X4's direct bullet-contact notification for
 the unmodified vanilla S Bolt Repeater Mk2
 (`weapon_gen_s_gatling_01_mk2_macro`). X4 throttles that notification,
@@ -472,14 +843,19 @@ With the combat option enabled, an occupied and controlled Company cockpit
 can request its own living ship's current shield and hull on the combat
 connection. After a confirmed hit or a connection gap, the provider reads
 the ship in X4. The client can correct either value upward or downward and
-reads back the result from the game. Idle polls with an acknowledged revision
-require no native read. A Windows cockpit applied lower and higher
+reads back the result from the game. During idle periods the client requests
+a fresh native read after five seconds to pick up shield recharge and NPC
+damage. Intermediate polls can reuse the acknowledged revision. A Windows cockpit applied lower and higher
 fixture-supplied values in a native test. The full path from the authenticated
 server to human Linux and Windows cockpits still needs a joint test.
 In the pilot launcher's result, `company_cockpit_health.last_confirmed_readback`
 records the server values alongside the local game's shield and hull, the
 motion window and the revision. It appears after the first matching native
 confirmation. The separate `delivered` count records delivery to the game.
+When two confirmed snapshots of the same seat show a decrease in shield or
+hull, `last_confirmed_decrease` keeps that pair even after the shield recharges.
+The paired readings establish the change in health. Identifying the attacker
+requires separate hit evidence.
 Use this option on a disposable combat world.
 
 Add `--combat-capture` to the normal Linux pilot command to record shield
@@ -552,10 +928,18 @@ One cockpit view checks X4's radar. The map view requires the selected ship
 under the pointer in its sector. Only a current local observation can
 acknowledge a server sample. This mode leaves the NPC under X4's local
 control and records reception without changing its position on the pilot.
-It is used separately from Company ship playback. The provider samples one
-running interval and retires the source on loss of its verified binding or
-a pause. Use the provider's `registered_npc_observation` and the pilot's
-`company_observer` results for comparison.
+The provider samples the NPC during one running interval. After two seconds
+without a fresh capture it ends the current movement stream. A fresh, ordered
+capture of the same verified ship can open a new stream in that interval.
+Its first position has no velocity. A pilot can receive subsequent positions
+while its local radar or map still sees the ship. A world pause or loss of the
+verified ship binding ends the observation.
+
+Compare the provider's `registered_npc_observation` with the pilot's
+`company_observer` by generation and sequence. A cockpit receipt confirms
+which server position arrived for a locally visible ship. The separate
+alignment trial below also checks a position change on the pilot.
+[Native radar trial](../reports/AUTHORITY-REGISTERED-NPC-PAIR-LINUX-20261125.md#moving-positions-confirmed-by-the-bazzite-cockpit)
 
 For the isolated HVC-420/MFQ-419 world, the Linux pilot can additionally
 use `--trial-registered-npc-hold` with `--company-ship-index 1073`. After
@@ -698,10 +1082,30 @@ until the server has checked the captain and ship, issued the stock
 departure order, and read back physical disengagement. Closing the
 Docked menu while waiting can invalidate the captured action.
 
-A native Linux session verified the server's clearance, the pilot's stock
-undock events and the saved ship and economy. The pilot's independent
-post-maneuver dock readback and Windows operation remain unverified.
-[Linux purchase and departure evidence](../reports/AUTHORITY-PURCHASE-AND-UNDOCK-LINUX-20261125.md)
+In a [Linux menu test at UPV-940](../reports/AUTHORITY-MENU-COMPANY-20261215.md#confirmed-departure-from-upv-940)
+one pilot waited 24.30 game seconds for clearance. The bay remained
+assigned locally after liftoff. An independent X4 read confirmed full
+release after a short flight. Windows departure remains unverified.
+[Earlier direct-launch evidence](../reports/AUTHORITY-PURCHASE-AND-UNDOCK-LINUX-20261125.md)
+
+To observe the subsequent flight in the private Linux menu trial, also
+enable `--company-motion --trial-motion-wake --trial-native-motion-wake`
+on the pilot and `--company-ship-positions --trial-company-attitude
+--trial-stationary-pose-successor` on the provider. The pilot also used
+`--company-trade-view` and both sides enabled `--company-sales`.
+Taking the helm while docked allows trading. The client starts sending
+positions when X4 reports free flight. In the [combined trial](../reports/AUTHORITY-MENU-COMPANY-20261215.md#flight-after-a-purchase-and-confirmed-undock)
+the ship moved 91 m after the first sample. Fedora saved it within
+0.70 m of the pilot's last acknowledged position.
+
+For a pilot who left while docked after a trade, the internal provider
+can also enable `--trial-saved-berth-undock` alongside
+`--company-undock-test`. Use a separate test copy. Select the same
+ship and click **Undock** once, even if it appears grey. Keep the menu
+open while the provider checks the ship. The trial requires a verified
+station berth, an assigned captain and a previously confirmed trade by
+that ship at that station. The live checks still precede release.
+[Linux rejoin and departure without a new transaction](../reports/AUTHORITY-MENU-COMPANY-20261215.md#leaving-a-saved-berth-without-trading-again)
 
 ## Check the deployment from the host
 
@@ -730,10 +1134,11 @@ python3 tools/dev/authority_connection_check.py \
   --connection-file .local/provider-run-01/connection.json
 ```
 
-The normal launch compiles `src/native/net.c` into the disposable extension
-automatically, using `cc` from the host's `PATH`. To check compiler and libc
-availability independently, build a copy outside the extraction with the
-same arguments:
+With a source-only archive, the provider compiles `src/native/net.c` into
+each disposable extension. Run `--preflight` in the same service
+environment that starts the provider so it checks that service's `PATH`
+for `cc`. To check that the compiler and libc headers can build the module,
+build a copy outside the extraction with the same arguments:
 
 ```sh
 build_dir=$(mktemp -d)
@@ -741,8 +1146,11 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC \
   src/native/net.c -ldl -o "$build_dir/x4lan_net.so"
 ```
 
-The independent output is for compiler verification. The provider still builds
-the module into each fresh run, and the archive contains the source only.
+An archive built with `--prebuild-net` includes `native/x4lan_net.so` and
+`native/x4lan_net.build.json`. The provider checks the module's ELF format and
+the SHA-256 values of the module and its source before copying the verified
+bytes into each disposable extension. The prebuilt module applies to the
+provider. The separate Linux pilot build still needs a compiler.
 
 Use Ctrl+C, SIGTERM or the configured timeout to stop the trial. Give the
 supervisor time to settle participant departures and finish the final save.
@@ -760,6 +1168,10 @@ python3 tools/make_authority_server_package.py --ref HEAD \
   --out /path/to/x4-authority-test-server.tar.gz
 ```
 
+Add `--prebuild-net` when the provider host lacks a C compiler. Run this
+option on a Linux x86-64 build host with `cc` and libc development headers.
+It compiles the selected revision's `net.c`.
+
 The packager reads committed source blobs. It includes Python imports of the
 recovered supervisor and Linux player, including imports inside functions,
 plus the Lua, MD and extension assets used to assemble their private overlays.
@@ -767,3 +1179,25 @@ Some shared development modules are transitively imported by the supervisor. The
 standalone development experiments remain outside the provider workflow.
 The archive uses an ordered Git tar and a fixed gzip timestamp. The printed
 commit ID and SHA-256 identify it.
+
+
+### Receiver apply cadence
+
+The existing pilot flight-trail trial (`--company-flight-trail`, or
+`-CompanyFlightTrail` on Windows) also records a local timing summary.
+Look for `AUTH_COMPANY_COCKPIT_APPLY_CADENCE` in the receiver's native
+engine log. The summary is cumulative per slot and binding segment,
+emitted every five seconds during successful observations and, if there
+is new data, on an observed track stop. A rebind starts a new segment.
+
+`intervals` counts elapsed receiver-monotonic time between the first
+successful native readback for each successive distinct input sequence.
+`median_bucket_ms` and `p95_bucket_ms` are upper bounds from fixed
+histogram buckets. `max_ms` is the measured maximum, rounded to three
+decimal places. `same_source` counts additional verified reads with
+the same input sequence, including continuous playback.
+`same_source_moved` counts those reads whose native position is more
+than 1 mm from the preceding read. These counts do not establish rendered
+frame cadence or visible motion. A period
+without a new apply contributes an interval only if another distinct
+input is later applied and read back within that segment.

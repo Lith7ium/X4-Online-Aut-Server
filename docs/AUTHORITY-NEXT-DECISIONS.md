@@ -239,3 +239,93 @@ changing production guards or deadlines. All 24 selected tests passed in
 32.241 seconds using `python -m unittest discover -s tests -p
 'test_authority_client*worker.py' -v` in the isolated worktree. The complete
 suite has not been rerun and remains unverified.
+
+## Design review for flight and combat, 4 December 2026
+
+The design calls for friends to fly independently, fight, and return to one
+shared world. A decision about what a pilot sees can have a different answer
+from a decision about what the server saves. The changes proposed below need
+the owner's agreement before they affect gameplay.
+
+| Decision to revisit | Reason and proposed player experience |
+| --- | --- |
+| When the victim sees a hit | The shooter decides whether a round hit. The server applies accepted hits once, in order, against its current shield and hull. Our implementation also waits for a native health read before the victim sees its shield change. In one real reciprocal exchange that took 1.33 and 2.50 seconds from first socket write, after impact. The owner approved an internal trial on a well-shielded fighter. Show the victim the hit as soon as the server accepts it, temporarily lower the displayed shield, then reconcile in either direction when server X4 confirms the actual value. Hull, destruction and the saved state remain authoritative. The display must also recover if the victim changes seats or confirmation fails. [Duel timing](../reports/AUTHORITY-MOVING-PVP-20261204.md#projectile-flight-and-damage-latency-with-two-native-cockpits) |
+| Where a pilot first appears after a gate | Verify the ship, sector and radar range, then consider placing it at the newer pilot position that also passed the range checks. The current two-step placement produced a measured 3.42 km change in 103 ms. The newer position already available to the server was 147 m from the next flight sample. The 147 m figure is a comparison on the recorded track. [Gate trace](../reports/AUTHORITY-SUPERHIGHWAY-TRANSIT-20261125.md#combined-native-radar-receipt-and-placement-trace) |
+| Five seconds of flight without a new sample | Preserve a short interruption without making a pilot disappear. Consider shortening the visible prediction when the trajectory becomes uncertain while retaining the pilot's seat. The recorded turn and braking comparison below quantifies the trade-off. A confirmed departure, a missed motion update and losing radar contact are distinct events. The five-second rule has not been shown to cause the measured gate jump. |
+| Ownership of an entire occupied sector | Two friends can be at opposite ends of one sector with different nearby encounters. Opening the map can add an observer without adding a simulator. Keep background NPC simulation on the server and one writer per local encounter as the design target. Whole-sector delegation is an earlier proposal. It would also require evidence that the displaced server work actually stops. [Sector ownership](#sector-ownership-proposal) |
+
+Keep the four-seat limit and the fifth player's session-full response.
+Use two actual pilots for the first flight and firing acceptance. The trial
+with one outstanding position per ship reached all twelve routes at a
+modeled 80 ms RTT. At 120 ms the publisher replaced eleven of sixty samples
+before transmission. This makes ten updates per second a target to evaluate
+in play. It supplies no reason to delay a confirmed hit until the next
+movement update. [Four-pilot measurements](../reports/AUTHORITY-COMPANY-MOTION-20261124.md#four-pilots-publishing-and-watching-each-other)
+
+Keep the shared Company and account, exclusive player seats, pause and
+confirmed save on last exit, and independent play in different sectors.
+Retain the base-game, GPU-free GOG hosting requirement and the in-game join
+menu. These address actual player or host needs. For purchases the existing
+recovery distinguishes the pilot's testimony about the basket from proof
+that money or goods changed hands, and never repeats the purchase. Asking
+again even for a better price is a later UX choice. For NPC creation, an
+acknowledgement from one slow client need not become a permanent barrier
+for every other pilot. Keep the durable identity and reliable creation
+event, and revisit delivery if the sequential trial blocks real play.
+Neither policy explains the measured two-pilot damage delay.
+
+The earlier 50, 250 and 300 m movement limits were experiments under
+specific observation conditions. A ship that remains in reliable radar
+contact should stay trackable at travel speed. The team can tune correction
+sizes, receipt windows and test cadence against that requirement. A change
+that permits a visible jump, temporarily shows an uncertain shield value,
+alters who decides a kill or spends shared credits needs a design decision.
+Keep the confirmed server undock before releasing the player's controls
+unless play shows that the resulting wait warrants another decision.
+
+In the subsequent Fedora GOG encounter two Linux cockpits pursued one
+another and fired at 1.49 km. The opponent's first drop appeared about
+2.10 seconds after the trigger in both cockpits. The shooter's first
+local contact was readable at 0.92–0.94 seconds, and went to its first
+socket write another 21–41 ms later. This run used the confirmed display
+only. Faster delivery of old positions or a higher network tick rate
+alone cannot remove the time spent waiting for X4 to confirm a hit.
+In the four-pilot transport experiment all receivers obtained every
+accepted position, with a median capture-to-callback delay of 84.5 ms
+at 80 ms simulated RTT. That experiment ended before in-game playback.
+[Reciprocal fire](../reports/AUTHORITY-MOVING-PVP-20261204.md#stock-pursuit-and-one-reciprocal-burst-with-twelve-fedora-workers)
+
+The approved preview subsequently reached both target cockpits during one
+real reciprocal Bolt burst. The auxiliary shield display preceded
+matching native confirmation by 0.519 s and 0.857 s. The second report
+spent 0.392 s from parsing to selection on Fedora, while the first
+report was still being settled. A private loopback experiment sent the
+second preview as soon as its place in the queue could be reserved.
+With a deliberately delayed first operation it removed about 0.394 s
+from the second preview. Revoking the queued shooter's grant then
+showed the cost: the victim could see a temporary hit for which the
+server never issued a damage command. Earlier preview of queued hits
+is a separate proposal. The live trial used preview only after selection.
+[Live preview and confirmation](../reports/AUTHORITY-MOVING-PVP-20261204.md)
+
+In the recorded BBS turn and brake, we modeled loss of all subsequent
+position messages at 22 different instants above 1,000 m/s. Holding the last
+reported velocity gave median position errors of **27 m after half a second**,
+**85 m after one second** and **2,496 m after five seconds**. The largest
+five-second error was 5,199 m. These are counterfactuals on one maneuver.
+No clients lost their connection for this comparison. Each estimate uses
+the same 22 sender samples in one sector and helm window. The reference
+interpolates between consecutive sender captures at most 250 ms apart. All
+five comparison times (0.25, 0.5, 1, 2 and 5 s) had to fit within the flight
+and have a valid reference. Source `pilot-1/native-ack.jsonl` in the
+private 125 ms coast trial has SHA-256
+`506d8c71822557c809a1542e5a4006bec6a9a57503af123f671a28c560de22cb`.
+[Recorded travel maneuver](../reports/AUTHORITY-TRAVEL-TURN-20261204.md)
+
+If prompt presentation still leaves the actual combat simulation too far
+behind, a separate architectural option is to let the owner of the local
+encounter resolve *all* its competing hits and report the resulting state
+to the persistent server. This would change the earlier decision that
+server X4 applies each shooter's hit to its current state. Handover during
+a fight, overlapping NPC damage and an owner disconnect would have to be
+resolved before adopting it.

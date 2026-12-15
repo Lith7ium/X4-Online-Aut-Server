@@ -116,9 +116,21 @@ class ParticipantTest(unittest.TestCase):
             dict(observed, registered_npc_hold_trial=True),
             dict(observed, registered_npc_hold_trial=True, registered_npc_alignment_trial=True),
             dict(observed, registered_npc_local_measurement=True),
+            {'private_map_marker': True},
+            {'private_map_marker': True, 'playback_index': 943},
+            {'private_map_marker': True, 'cockpit_radar_playback': True, 'cockpit_continuous_playback': True},
             {'playback_index': 943},
-            {'cockpit_radar_playback': True},
             {'playback_index': 943, 'cockpit_radar_playback': True},
+            {'playback_index': 943, 'cockpit_radar_playback': True, 'cockpit_native_velocity': True},
+            {'cockpit_radar_playback': True, 'cockpit_native_velocity': True, 'private_radar_contact': True},
+            {'cockpit_radar_playback': True, 'cockpit_native_velocity': True, 'private_radar_placement': True,
+             'cockpit_continuous_playback': True},
+            *(
+                {'cockpit_radar_playback': True, 'cockpit_max_pilots': limit,
+                 'cockpit_continuous_playback': continuous, 'cockpit_native_velocity': native_velocity}
+                for limit in (1, 2, 3) for continuous in (False, True)
+                for native_velocity in (False, True)
+            ),
         )
         registry = {'epoch': '26a1a365c66788aa06f0aeb9e18ff62e', 'operational_bits': '1' * 1073}
         with tempfile.TemporaryDirectory() as directory:
@@ -129,21 +141,84 @@ class ParticipantTest(unittest.TestCase):
             finally:
                 sale_source.close()
             for options in variants:
-                with self.subTest(options=options):
-                    source = CompanyMotionSource(**options)
-                    try:
-                        motion = company_motion_config(source, 1073, registry)
-                    finally:
-                        source.close()
-                    self.write_owned_config(path, motion + purchase)
-                    self.participant.redact()
-                    self.assertEqual(path.read_text(), 'return {authority_participant_lease="redacted",keep=1}\n')
+                for cockpit_health in (False, True):
+                    with self.subTest(options=options, cockpit_health=cockpit_health):
+                        source = CompanyMotionSource(**options)
+                        try:
+                            if cockpit_health:
+                                source.enable_cockpit_health()
+                            motion = company_motion_config(source, 1073, registry)
+                        finally:
+                            source.close()
+                        self.write_owned_config(path, motion + purchase)
+                        self.participant.redact()
+                        self.assertEqual(path.read_text(), 'return {authority_participant_lease="redacted",keep=1}\n')
+
+    def test_redacts_flight_trail_after_automatic_continuous_options(self):
+        base = (',authority_company_motion={port=3100,lease="' + 'a' * 32
+                + '",generation="' + 'b' * 32 + '",nonce="' + 'c' * 32 + '",index=1073'
+                  ',cockpit_radar_playback=true,cockpit_max_pilots=3,cockpit_continuous_playback=true')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.lua'
+            for extra in ('', ',cockpit_native_velocity=true,private_radar_contact=true,private_radar_placement=true'):
+                self.write_owned_config(path, base + extra + ',flight_trail_trial=true}')
+                self.participant.redact()
+                self.assertEqual(path.read_text(), 'return {authority_participant_lease="redacted",keep=1}\n')
+
+    def test_redacts_cap_trial_after_the_automatic_native_velocity_options(self):
+        motion = (',authority_company_motion={port=3100,lease="' + 'a' * 32
+                  + '",generation="' + 'b' * 32 + '",nonce="' + 'c' * 32 + '",index=1073'
+                    ',private_map_marker=true,cockpit_radar_playback=true,cockpit_max_pilots=3'
+                    ',cockpit_continuous_playback=true,cockpit_native_velocity=true,private_radar_contact=true'
+                    ',private_radar_placement=true,flight_trail_trial=true,trial_cockpit_native_velocity_5000=true}')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.lua'
+            self.write_owned_config(path, motion)
+            self.participant.close()
+            self.participant.redact()
+            self.assertEqual(path.read_text(), 'return {authority_participant_lease="redacted",keep=1}\n')
 
     def test_malformed_motion_blocks_leave_config_untouched(self):
         base = (',authority_company_motion={port=3100,lease="' + 'a' * 32
                 + '",generation="' + 'b' * 32 + '",nonce="' + 'c' * 32 + '",index=1073')
+        radar = ',cockpit_radar_playback=true'
+        max_pilots = ',cockpit_max_pilots='
+        dynamic = radar + max_pilots + '3'
+        continuous = ',cockpit_continuous_playback=true'
+        native_velocity = ',cockpit_native_velocity=true'
+        cap_trial = ',trial_cockpit_native_velocity_5000=true'
         invalid = {
+            'cap trial without native velocity': base + dynamic + continuous + cap_trial + '}',
+            'cap trial without continuous playback': base + dynamic + native_velocity + cap_trial + '}',
+            'repeated cap trial': base + dynamic + continuous + native_velocity + cap_trial * 2 + '}',
+            'cap trial before trail': base + dynamic + continuous + native_velocity + cap_trial
+                                      + ',flight_trail_trial=true}',
             'unknown field': base + ',unknown=true}',
+            'native velocity without radar': base + native_velocity + '}',
+            'native velocity with non-radar pinned playback': base + ',playback_index=943' + native_velocity + '}',
+            'native velocity before continuous': base + dynamic + native_velocity + continuous + '}',
+            'false native velocity': base + dynamic + ',cockpit_native_velocity=false}',
+            'duplicate native velocity': base + dynamic + native_velocity + native_velocity + '}',
+            'unexpected field after native velocity': base + dynamic + native_velocity + ',unknown=true}',
+            'duplicate map marker': base + ',private_map_marker=true,private_map_marker=true}',
+            'map marker on NPC observer': base + ',private_map_marker=true,observed_npc_index=943,observed_npc_code="MFQ-419"}',
+            'incomplete continuous': base + continuous + '}',
+            'continuous without radar': base + max_pilots + '3' + continuous + '}',
+            'missing limit before continuous': base + radar + continuous + '}',
+            'continuous before limit': base + continuous + dynamic + '}',
+            'continuous with pinned index': base + ',playback_index=943' + radar + max_pilots + '1' + continuous + '}',
+            'pinned index with non-single radar': base + ',playback_index=943' + dynamic + '}',
+            'invalid continuous limit': base + radar + max_pilots + '4' + continuous + '}',
+            'false continuous': base + dynamic + ',cockpit_continuous_playback=false}',
+            'misspelled continuous': base + dynamic + ',cockpit_continuous_playbak=true}',
+            'duplicate continuous': base + dynamic + continuous + continuous + '}',
+            'unexpected field after continuous': base + dynamic + continuous + ',unknown=true}',
+            'junk after continuous table': base + dynamic + continuous + '}junk',
+            'trail without continuous': base + dynamic + ',flight_trail_trial=true}',
+            'false trail': base + dynamic + continuous + ',flight_trail_trial=false}',
+            'duplicate trail': base + dynamic + continuous + ',flight_trail_trial=true,flight_trail_trial=true}',
+            'trail before other playback settings': base + dynamic + continuous + ',flight_trail_trial=true'
+                                                           + native_velocity + '}',
             'unpaired observer': base + ',observed_npc_index=943}',
             'unpaired radar': base + ',cockpit_radar_playback=true}',
             'alignment without hold': base + ',observed_npc_index=943,observed_npc_code="MFQ-419"'

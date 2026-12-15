@@ -45,7 +45,15 @@ local function frame()
   end
  elseif state=='waiting' then
   assert(engine.in_startmenu())
-  if engine.save_available(t.slot) then state='loading';barrier.begin() end
+  local available,refusal=engine.save_available(t.slot)
+  if available then
+   state='loading'
+   refusal=barrier.begin()
+  end
+  if refusal then
+   failed=true
+   DebugError('[X4LAN] AUTH_DOWNLOAD_LOAD refused|'..refusal)
+  end
  elseif state=='observing' then
   if barrier.update() then state='done' end
  end

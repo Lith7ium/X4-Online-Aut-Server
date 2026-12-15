@@ -35,15 +35,24 @@ _MD = {
 
 
 def install(case, profile, bound, target, index, pump, *, company_motion=None, company_purchase=None,
-            company_fleet=None, software_rendered=False, combat_capture=False, company_combat=False):
+            company_fleet=None, software_rendered=False, combat_capture=False, company_combat=False,
+            company_pvp_shield_burst=False):
     """Verify the staged format-3 save and compose the gate before X4 starts."""
+    if company_pvp_shield_burst and not company_combat:
+        raise ValueError('Company PvP shield burst requires Company combat')
     offer = bound.offer
     checkpoint = Checkpoint(offer.checkpoint_id, target, offer.sha256, offer.size, bound.marker)
     saved = verify_join_snapshot(checkpoint, pump=pump)
     status = ('ready', saved['epoch'], saved['issued_count'], saved['mapping_sha256'])
     nonce = secrets.token_hex(16)
     full = validate_full_snapshot(saved, status, nonce, bound.marker)
-    if company_combat:
+    npc_shooter = getattr(company_motion, 'sync_npc_shooter', False) is True
+    if npc_shooter:
+        if not company_combat or combat_capture or company_pvp_shield_burst:
+            raise ValueError('NPC shooting trial requires exclusive Company combat')
+    elif getattr(company_motion, 'sync_npc_shield', False) is True and (company_combat or combat_capture):
+        raise ValueError('NPC shield sync requires an observer without damage reporting')
+    if company_combat and not npc_shooter:
         if company_motion is None:
             raise ValueError('Company combat requires Company motion')
         company_motion.enable_cockpit_health()
@@ -52,13 +61,18 @@ def install(case, profile, bound, target, index, pump, *, company_motion=None, c
         suffix += company_purchase_config(company_purchase, index, full)
     if combat_capture:
         suffix += capture_config(full, index, offer.checkpoint_id, offer.sha256)
-    if company_combat:
-        suffix += company_gun_config(full, index)
+    if npc_shooter:
+        suffix += company_gun_config(full, index, pvp_shield_burst=True, npc_shield_target=company_motion.observed_npc[0])
+    elif company_combat:
+        suffix += company_gun_config(full, index, pvp_shield_burst=company_pvp_shield_burst)
 
     if company_fleet is not None:
         if company_purchase is None:
             raise ValueError('Company fleet orders require purchase control')
         suffix += company_fleet_config(company_fleet, full)
+    radar_action = None
+    if company_motion is not None and company_motion.private_radar_placement:
+        radar_action = company_motion.radar_placement_scene()
     paths = registry.install(case, nonce, status, load_gate='marker')
 
     lab = case / 'extensions/x4_lan_lab'
@@ -82,7 +96,10 @@ def install(case, profile, bound, target, index, pump, *, company_motion=None, c
     if company_fleet is not None:
         ui_sources = ui_sources | COMPANY_FLEET_UI
         md_sources = md_sources | COMPANY_FLEET_MD
-    if company_combat:
+    if npc_shooter:
+        ui_sources = ui_sources | {'company_gun_source.lua': COMPANY_GUN_UI}
+        md_sources = md_sources | {'company_gun_source.xml': COMPANY_GUN_MD}
+    elif company_combat:
         ui_sources = ui_sources | COMPANY_COCKPIT_HEALTH_UI | {'company_gun_source.lua': COMPANY_GUN_UI}
         md_sources = md_sources | {'company_gun_source.xml': COMPANY_GUN_MD,
                                    'company_cockpit_health.xml': COMPANY_COCKPIT_HEALTH_MD}
@@ -105,9 +122,16 @@ def install(case, profile, bound, target, index, pump, *, company_motion=None, c
                 target_file.write_bytes(export_motion_buffer((ROOT / original).read_bytes()))
             elif name == 'company_cockpit_health.xml':
                 target_file.write_bytes(company_motion.cockpit_health_md((ROOT / original).read_bytes()))
+            elif name == 'npc_shield_sync.xml':
+                target_file.write_bytes(company_motion.npc_shield_md((ROOT / original).read_bytes()))
             else:
                 shutil.copyfile(ROOT / original, target_file)
             paths.append(target_file)
+    if radar_action is not None:
+        action = md / 'company_radar_contact_action.xml'
+        with action.open('xb') as output:
+            output.write(radar_action)
+        paths.append(action)
     config = ui / 'config.lua'
     text = config.read_text(encoding='ascii')
     if not text.endswith('}\n'):

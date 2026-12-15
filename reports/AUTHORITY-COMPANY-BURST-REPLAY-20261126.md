@@ -53,8 +53,41 @@ retries. Its private evidence is in
 
 A Linux loopback regression exercised the regular sender over pinned TLS with a simulated X4 damage adapter. The server applied two 26-point hits, then the test closed three successive connections before the sender could receive their receipts. The previous sender stopped. With reconnects spaced out within the original acknowledgement deadline, the fourth connection returned the original orders 1 and 2. The same pilot then fired again and received order 3. The adapter counted exactly three writes, leaving zero shield and 3,552 hull from an initial 30 shield and 3,600 hull. A connection that stays open without delivering a receipt can still reach the original deadline. [TLS regression](../tests/test_authority_company_combat_tls.py)
 
+On 29 November the regression queued 47 synthetic stock contact rows before
+starting the ordinary sender. After processing the first 32 the service
+lost three consecutive replies. The fourth connection returned the same 32
+receipts. The remaining 15 then settled in sequence, and one later contact
+received order 48. Each of the 48 IDs changed the simulated target exactly
+once. X4 still needs to produce the full set of contact rows during a live
+salvo. The sender summary now counts parsed contacts without a receipt at
+shutdown so that an interrupted exchange can be distinguished from a fully
+acknowledged burst. [TLS regression](../tests/test_authority_company_combat_tls.py)
+
 ## Direct contacts from two stock primary guns
 
 The development client accepts direct root-ship hits from an unmodified S Pulse Laser Mk1 as well as the S Bolt Repeater Mk2. The installed vanilla `05.cat` and `05.dat` define the Pulse projectile as `bullet_gen_s_laser_01_mk1_macro`, with one projectile, one possible hit and 36 general damage. The observer checks the mounted gun, the projectile macro and the damage profile in the local game. The Bolt retains its original 26-point contact format.
 
 In a Linux loopback test, one ordinary sender reported a Pulse hit and a Bolt hit on a target with 80 shield and 2,000 hull. A second sender reported another Pulse hit on the same target. The simulated damage adapter received 36, 26 and 36 in that order and returned a final 0 shield and 1,982 hull. A LuaJIT test exercised the cockpit callback with simulated X4 getters. A live Pulse hit from an admitted X4 cockpit and the other pilot's view of the NPC remain to be verified. [Cockpit source checks](../tests/test_authority_company_combat_source.py) · [Two-pilot TLS test](../tests/test_authority_company_combat_tls.py)
+## Cost of receiving a full group on Linux, 2 December
+
+The native adapter receives 32 per-hit readbacks and one terminal UDP
+datagram from the game for a full group. It verifies the local sending
+process and socket on all 33 datagrams. Each ownership sample now opens
+the process's descriptor directory once and reads its links relative to
+that directory. Every link is still checked for the expected socket.
+
+A local comparison queued the same modeled 32-hit readbacks through real
+loopback sockets before each timed poll. It used the regular packet
+parser and socket ownership checks, a Python process as the sender, and
+a stand-in for the X4 supervisor's separate process guard. Across nine
+interleaved measurements per implementation and descriptor count, median
+time to validate the entire group was:
+
+| Extra open files on the test process | Previous lookup | Directory-relative lookup |
+|---|---:|---:|
+| 0 | 12.7 ms | 12.3 ms |
+| 512 | 84.0 ms | 47.5 ms |
+
+These are local receipt-processing times for an already queued group.
+X4 damage, the supervisor's process guard, TLS and continuous fire were
+outside the measured interval.

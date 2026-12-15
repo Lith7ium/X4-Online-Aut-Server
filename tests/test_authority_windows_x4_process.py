@@ -1,4 +1,5 @@
 """Owner behavior with fake Win32 calls; no Windows or X4 process is started."""
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -10,6 +11,9 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 import authority.windows_x4_process as subject
+from authority.windows_fixture_workspace import WindowsExecutableMismatch
+from authority import windows_stock_build
+from lockstep.launcher import game
 NATIVE_JOB = subject._Win32Job
 
 
@@ -52,7 +56,7 @@ class WindowsX4ProcessTests(unittest.TestCase):
         self.job = FakeJob()
         self.patches = [patch.object(subject, '_windows_runtime', return_value=True),
                         patch.object(subject, '_Win32Job', return_value=self.job),
-                        patch.object(subject.game, 'verify_exe'),
+                        patch.object(game, 'verify_exe'),
                         patch.object(subject.steam, 'status', return_value=(True, 'ready')),
                         patch.object(subject.steam, 'client_environment',
                                      return_value={'SteamAppId': '392160', 'SteamGameId': '392160'})]
@@ -75,6 +79,38 @@ class WindowsX4ProcessTests(unittest.TestCase):
         self.assertEqual(self.job.calls[-2:], [('stop', 2), ('close',)])
         with self.assertRaises(ValueError):
             owner.stop()
+
+    def test_changed_game_view_reports_identity_before_native_start(self):
+        image = b'changed during preparation'
+        (self.view / 'X4.exe').write_bytes(image)
+        owner = subject.WindowsX4Process(enabled=True)
+        with patch.object(game, 'verify_exe', side_effect=SystemExit(str(self.view))) as verify:
+            with self.assertRaises(WindowsExecutableMismatch) as rejected:
+                owner.start(self.view, profile_id=45841, guard=lambda: True)
+        verify.assert_called_once_with(self.view)
+        message = str(rejected.exception)
+        self.assertIn(f'{len(image)} bytes', message)
+        self.assertIn(hashlib.sha256(image).hexdigest(), message)
+        self.assertNotIn(str(self.view), message)
+        subject.steam.status.assert_not_called()
+        self.assertEqual(self.job.calls, [])
+
+    def test_stock_build_rechecks_view_bytes_before_launching_the_job(self):
+        original = b'fixture executable'
+        digest = hashlib.sha256(original).hexdigest()
+        executable = self.view / 'X4.exe'
+        with (patch.object(windows_stock_build, 'STOCK_X4_EXE_SIZE', len(original)),
+              patch.object(windows_stock_build, 'STOCK_X4_EXE_SHA256', digest)):
+            executable.write_bytes(original[::-1])
+            rejected = subject.WindowsX4Process(enabled=True)
+            with self.assertRaisesRegex(WindowsExecutableMismatch, 'SHA-256 does not match'):
+                rejected.start(self.view, profile_id=45850, guard=lambda: True, stock_steam_build='27093066')
+            self.assertEqual(self.job.calls, [])
+            executable.write_bytes(original)
+            with subject.WindowsX4Process(enabled=True) as owner:
+                self.assertEqual(owner.start(self.view, profile_id=45850, guard=lambda: True,
+                                             stock_steam_build='27093066'), 123)
+                self.assertEqual(owner.executable_sha256, digest)
 
     def test_exit_code_reads_the_retained_process_handle_after_exit(self):
         for code in (0, 0xC0000005):

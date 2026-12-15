@@ -17,6 +17,11 @@ import shutil
 EXTENSION_ID = 'x4_lan_lab'
 BASE = Path(__file__).resolve().parents[1] / 'base'  # sha256.lua, player faction data, x4lan_net DLL
 BASE_UI = ['ui/sha256.lua']
+FACTION_ASSETS = (
+    'libraries/factions.xml',
+    'libraries/icons.xml',
+    *(f'assets/textures/ui/x4lan/x4lan_player{index}.dds' for index in range(1, 17)),
+)
 PLACEHOLDERS = ('@X4LANE_PORT@', '@X4LANE_TOKEN@', '@X4LANE_SLOT@', '@X4LANE_CLIENTS@')
 CONTENT_HEAD = ('<?xml version="1.0" encoding="utf-8"?>\n'
                 '<content id="x4_lan_lab" name="X4 lockstep client" description="Disposable lockstep test client" '

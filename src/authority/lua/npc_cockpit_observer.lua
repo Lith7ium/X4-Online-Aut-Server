@@ -311,6 +311,23 @@ function M.new(pinned, own_index, engine)
             and row.index == index and row.actor == actor_text and row.code == code
     end
 
+    if engine.read_health then
+        -- Only called immediately after matches() rechecked the live local actor.
+        function api:health_values()
+            if not observed then return end
+            local ok, shield, shieldmax, hull, hullmax = pcall(engine.read_health, observed.hull)
+            if ok and bounded_number(shield, 1e12) and bounded_number(shieldmax, 1e12)
+                    and bounded_number(hull, 1e12) and bounded_number(hullmax, 1e12)
+                    and shield >= 0 and shield <= shieldmax and hull > 0 and hull <= hullmax then
+                return shield, shieldmax, hull, hullmax
+            end
+        end
+        function api:read_health()
+            local shield, shieldmax, hull, hullmax = self:health_values()
+            if shield then return ('%.17g|%.17g|%.17g|%.17g'):format(shield, shieldmax, hull, hullmax) end
+        end
+    end
+
     function api:mode()
         return observed and observed.row.mode or mode
     end
@@ -479,6 +496,9 @@ function M.new_x4(pinned, own_index, registry_ready, options)
         mode = mode,
         initial_interest = options.initial_interest,
         measure = measure,
+        read_health = options.observe_health == true and function(hull)
+            return GetComponentData(hull.ref, 'shield', 'shieldmax', 'hull', 'hullmax')
+        end or nil,
         measurement_end = measure and options.send_measurement and function(index, code)
             return options.send_measurement(('NPC_END|%d|%s'):format(index, code))
         end or nil,

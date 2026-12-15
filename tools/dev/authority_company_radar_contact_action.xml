@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Template for a private, scene-local relay. Install only through the lease renderer. -->
+<mdscript name="X4AuthorityCompanyRadarContactAction" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+ <cues>
+  <cue name="State" namespace="this">
+   <actions><create_group groupname="State.$exiting"/></actions>
+   <cues>
+    <!-- A zero rate inside the tube does not survive the warp. Brake
+         only this pending arrival, at its own native zone transition. -->
+    <cue name="BrakeOnExit" instantiate="true" namespace="this">
+     <conditions><event_object_changed_zone group="State.$exiting"/></conditions>
+     <actions>
+      <set_value name="$offer" exact="@State.$offer"/>
+      <do_if value="@$offer.$transit and @$offer.$used and not @$offer.$finished and not @$offer.$braked
+           and $offer.$dispatch_age? and player.age ge $offer.$dispatch_age and player.age le $offer.$expires
+           and event.object == $offer.$ship and event.param2 == $offer.$source and @event.param2.issuperhighway
+           and event.param == $offer.$ship.zone and $offer.$ship.sector == $offer.$destination">
+       <clear_group group="State.$exiting"/>
+       <set_value name="$request" exact="$offer.$request"/>
+       <set_value name="$verifying" exact="true"/>
+       <set_value name="$transit" exact="null"/>
+       <include_actions ref="CheckBoundContact"/>
+       <do_if value="$eligible">
+        <include_actions ref="CheckDestination"/>
+        <do_if value="$at_destination">
+         <set_value name="State.$offer.$braked" exact="player.age"/>
+         <set_object_velocity object="$ship" constantvel="false"><linear x="0" y="0" z="0"/></set_object_velocity>
+        </do_if>
+       </do_if>
+      </do_if>
+     </actions>
+    </cue>
+   </cues>
+  </cue>
+  <cue name="Read" instantiate="true">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyRadarContactAction'" control="'Read'"/></conditions>
+   <actions>
+    <set_value name="$operation" exact="'Read'"/>
+    <include_actions ref="Handle"/>
+   </actions>
+  </cue>
+  <cue name="Dispatch" instantiate="true">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyRadarContactAction'" control="'Dispatch'"/></conditions>
+   <actions>
+    <set_value name="$operation" exact="'Dispatch'"/>
+    <include_actions ref="Handle"/>
+   </actions>
+  </cue>
+  <cue name="Verify" instantiate="true">
+   <conditions><event_ui_triggered screen="'X4AuthorityCompanyRadarContactAction'" control="'Verify'"/></conditions>
+   <actions>
+    <set_value name="$operation" exact="'Verify'"/>
+    <include_actions ref="Handle"/>
+   </actions>
+  </cue>
+
+  <library name="Handle" purpose="include_actions">
+   <actions>
+    <set_value name="$request" exact="event.param3"/>
+    <!-- The Lua owner authenticates the transport and checks the live roster and scope
+         before each dispatch. This lease identifies the installed local owner. -->
+    <do_if value="typeof $request == datatype.table and @$request.$lease == '__RADAR_CONTACT_ACTION_LEASE__'
+          and (not State.$lease? or $request.$lease == State.$lease)
+          and $request.$request_id? and $request.$request_id ge 1 and $request.$request_id le 2147483647
+          and $request.$request_id == ($request.$request_id)i
+          and typeof @$request.$generation == datatype.string and $request.$generation
+          and $request.$sector_revision? and $request.$sector_revision ge 0
+          and $request.$sector_revision le 9007199254740991L and $request.$sector_revision == ($request.$sector_revision)L">
+     <set_value name="$status" exact="'REFUSED'"/>
+     <set_value name="$include_pose" exact="false"/>
+     <set_value name="$verifying" exact="$operation == 'Verify'"/>
+     <set_value name="$offer" exact="@State.$offer"/>
+     <set_value name="$transit" exact="null"/>
+     <do_if value="not $verifying and $request.$retired_lease?">
+      <include_actions ref="ResolveTransit"/>
+     </do_if>
+     <do_if value="not $verifying and $request.$retired_lease? and not $transit">
+      <set_value name="$status" exact="'REFUSED'"/>
+     </do_if>
+     <do_elseif value="$operation == 'Read'">
+      <include_actions ref="Prepare"/>
+     </do_elseif>
+     <do_elseif value="@$offer.$id == $request.$request_id and @$offer.$epoch == @$request.$epoch
+           and $offer.$generation == $request.$generation and $offer.$visit == $request.$sector_revision
+           and $offer.$own == @$request.$own and $offer.$target == @$request.$target and $offer.$code == @$request.$target_code
+           and $offer.$count == @$request.$count and @$offer.$requested_source == @$request.$source
+           and $offer.$frame == @$request.$destination
+           and ($verifying or (@$offer.$transit.$lease == @$transit.$lease
+                and @$offer.$transit.$slot == @$transit.$slot))
+           and $offer.$x == @$request.$x and $offer.$y == @$request.$y and $offer.$z == @$request.$z">
+      <do_if value="$operation == 'Dispatch'">
+       <include_actions ref="MoveOnce"/>
+      </do_if>
+      <do_else>
+       <include_actions ref="ReadBack"/>
+      </do_else>
+     </do_elseif>
+     <set_value name="$receipt" exact="'%s|%s|%s|%s|%s'.[($request.$request_id)i,$operation,$status,$request.$generation,($request.$sector_revision)L]"/>
+     <do_if value="$status == 'TRANSIT_CANDIDATE'">
+      <!-- Deliberately omit the nonexistent source-sector coordinates. -->
+      <set_value name="$receipt" exact="$receipt + '|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s'.[
+         $request.$epoch,$request.$own,$seat,$destination,$destination.macro.id,
+         $observer_pose.x / 1m,$observer_pose.y / 1m,$observer_pose.z / 1m,$radar,
+         $request.$target,$ship,$ship.idcode,$ship.zone,$transit.$lease,player.age / 1s]"/>
+     </do_if>
+     <do_if value="$include_pose"><include_actions ref="AppendContact"/></do_if>
+     <raise_lua_event name="'X4AuthorityCompanyRadarContactAction.Result'" param="$receipt"/>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="ResolveTransit" purpose="include_actions">
+   <actions>
+    <set_value name="$candidate" exact="@md.X4AuthorityShipRegistry.State.$ships.{$request.$target}"/>
+    <set_value name="$retired" exact="@md.X4AuthorityCompanyCockpitVelocity.State.$transits.{$candidate}"/>
+    <do_if value="@$candidate.isclass.ship and $retired and $retired.$epoch == $request.$epoch
+         and $retired.$index == $request.$target and $retired.$seat == player.controlled
+         and $retired.$slot == @$request.$retired_slot and $retired.$lease == $request.$retired_lease
+         and $retired.$generation == $request.$generation and $retired.$zone == $candidate.zone
+         and '%s'.[$candidate] == @$request.$retired_actor and '%s'.[$candidate.zone] == @$request.$retired_zone
+         and $request.$sector_revision gt 0 and @$request.$retired_sequence gt 0
+         and @$request.$visit_start gt $request.$retired_sequence and @$request.$sequence ge $request.$visit_start">
+     <set_value name="$transit" exact="$retired"/>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="Prepare" purpose="include_actions">
+   <actions>
+    <!-- The high-water marks survive later requests within this scene. A changed
+         observer radar scope alone never grants another attempt for the remote visit. -->
+    <do_if value="not State.$last_id?">
+     <!-- An unexpectedly saved scene cannot be silently rearmed with a new lease. -->
+     <set_value name="State.$lease" exact="$request.$lease"/>
+     <set_value name="State.$last_id" exact="0"/>
+     <set_value name="State.$reserved_visits" exact="[]"/>
+    </do_if>
+    <do_if value="$request.$request_id gt State.$last_id">
+     <set_value name="State.$last_id" exact="$request.$request_id"/>
+     <do_if value="(not $offer or @$offer.$finished or player.age gt $offer.$expires)
+           and State.$reserved_visits? and State.$reserved_visits.count lt 128">
+      <include_actions ref="CheckContact"/>
+      <do_if value="$eligible">
+       <do_for_each name="$visit" in="State.$reserved_visits">
+        <do_if value="$visit.$epoch == $request.$epoch and $visit.$own == $request.$own
+              and $visit.$target == $request.$target and $visit.$generation == $request.$generation
+              and $request.$sector_revision le $visit.$revision">
+         <set_value name="$status" exact="'DUPLICATE'"/>
+         <break/>
+        </do_if>
+       </do_for_each>
+       <do_if value="$status != 'DUPLICATE'">
+        <set_value name="$next_slot" exact="State.$reserved_visits.count + 1"/>
+        <append_to_list name="State.$reserved_visits" exact="table[$epoch=$request.$epoch,$own=$request.$own,
+              $target=$request.$target,$generation=$request.$generation,$revision=$request.$sector_revision]"/>
+        <!-- A lost Read response must not make the same visit eligible a second time. -->
+        <set_value name="$stored" exact="@State.$reserved_visits.{$next_slot}"/>
+        <do_if value="State.$reserved_visits.count == $next_slot and @$stored.$revision == $request.$sector_revision
+              and @$stored.$generation == $request.$generation and @$stored.$epoch == $request.$epoch
+              and @$stored.$own == $request.$own and @$stored.$target == $request.$target">
+         <set_value name="State.$offer" exact="table[$id=$request.$request_id,$epoch=$request.$epoch,$generation=$request.$generation,
+                 $visit=$request.$sector_revision,$count=$request.$count,$own=$request.$own,$target=$request.$target,
+                 $code=$request.$target_code,$requested_source=@$request.$source,$frame=$request.$destination,
+                 $x=$request.$x,$y=$request.$y,$z=$request.$z,$seat=$seat,$ship=$ship,$source=$source,$destination=$destination,
+                 $old_parent=$ship.parent,$old_pose=$target_pose,$radar=$radar,$opened=player.age,$expires=player.age + 1s,
+                 $transit=$transit,$request=$request]"/>
+         <set_value name="$status" exact="if $transit then 'TRANSIT_CANDIDATE' else 'CANDIDATE'"/>
+         <set_value name="$include_pose" exact="not $transit"/>
+        </do_if>
+       </do_if>
+      </do_if>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="MoveOnce" purpose="include_actions">
+   <actions>
+    <do_if value="$offer.$used?">
+     <set_value name="$status" exact="'DUPLICATE'"/>
+    </do_if>
+    <do_else>
+     <!-- Consume before any native call. Failure, expiry and uncertain dispatch do
+          not make this reservation writable again. -->
+     <set_value name="State.$offer.$used" exact="true"/>
+     <do_if value="player.age gt $offer.$opened and player.age le $offer.$expires">
+      <include_actions ref="CheckBoundContact"/>
+      <do_if value="$eligible and $source == $offer.$source and $ship.parent == $offer.$old_parent">
+       <set_value name="$source_confirmed" exact="false"/>
+       <do_if value="$transit">
+        <clear_group group="State.$exiting"/>
+        <add_to_group groupname="State.$exiting" object="$ship"/>
+        <remove_value name="md.X4AuthorityCompanyCockpitVelocity.State.$transits.{$ship}"/>
+        <set_value name="$source_confirmed" exact="true"/>
+       </do_if>
+       <do_else>
+        <set_value name="$ox" exact="($target_pose.x - $offer.$old_pose.x) / 1m"/>
+        <set_value name="$oy" exact="($target_pose.y - $offer.$old_pose.y) / 1m"/>
+        <set_value name="$oz" exact="($target_pose.z - $offer.$old_pose.z) / 1m"/>
+        <set_value name="$source_confirmed" exact="$ox * $ox + $oy * $oy + $oz * $oz le 1"/>
+       </do_else>
+       <do_if value="$source_confirmed">
+        <set_value name="State.$offer.$dispatch_age" exact="player.age"/>
+        <set_value name="State.$offer.$expires" exact="player.age + 5s"/>
+        <warp object="$ship" sector="$destination">
+         <position x="$offer.$x * 1m" y="$offer.$y * 1m" z="$offer.$z * 1m"/>
+        </warp>
+        <set_value name="$status" exact="'DISPATCHED'"/>
+       </do_if>
+      </do_if>
+     </do_if>
+     <do_if value="$status != 'DISPATCHED'">
+      <set_value name="State.$offer.$finished" exact="true"/>
+     </do_if>
+    </do_else>
+   </actions>
+  </library>
+
+  <library name="ReadBack" purpose="include_actions">
+   <actions>
+    <set_value name="$status" exact="'UNCONFIRMED'"/>
+    <do_if value="$offer.$dispatch_age? and player.age gt $offer.$dispatch_age and player.age le $offer.$expires">
+     <include_actions ref="CheckBoundContact"/>
+     <do_if value="$eligible">
+      <include_actions ref="CheckDestination"/>
+      <do_if value="$at_destination and (not @$offer.$transit or
+                  ($offer.$braked? and player.age gt $offer.$braked and $ship.isphysicsready
+                  and $ship.velocity.x == 0m and $ship.velocity.y == 0m and $ship.velocity.z == 0m))">
+       <set_value name="State.$offer.$finished" exact="true"/>
+       <set_value name="$status" exact="'VERIFIED'"/>
+       <set_value name="$include_pose" exact="true"/>
+      </do_if>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="CheckDestination" purpose="include_actions">
+   <actions>
+    <set_value name="$ex" exact="$target_pose.x / 1m - $offer.$x"/>
+    <set_value name="$ey" exact="$target_pose.y / 1m - $offer.$y"/>
+    <set_value name="$ez" exact="$target_pose.z / 1m - $offer.$z"/>
+    <set_value name="$at_destination" exact="$ex * $ex + $ey * $ey + $ez * $ez le 9"/>
+   </actions>
+  </library>
+
+  <library name="CheckBoundContact" purpose="include_actions">
+   <actions>
+    <include_actions ref="CheckContact"/>
+    <set_value name="$eligible" exact="$eligible and $seat == $offer.$seat and $ship == $offer.$ship
+          and $destination == $offer.$destination and $radar == $offer.$radar"/>
+   </actions>
+  </library>
+ </cues>
+</mdscript>

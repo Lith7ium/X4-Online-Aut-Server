@@ -109,9 +109,21 @@ _GRAPHICS_FIELDS = frozenset('''
     globallightscale stardustintensity hudscale cockpitcamerascale
 '''.split())
 
+# X4 stores active bindings and axis parameters in inputmap.xml, but uses
+# config.xml for these input preferences. Request no automatic stop in menus
+# independently of the single-player setting.
+_CONTROL_FIELDS = frozenset('''
+    autoroll toggleboost2 togglemouselook rumbleintensity aimassist collisionassist
+    controlmodemessages forceshootatcursor fpusecameraforward inputfeedback
+    confinemouse gamepadmode persistentmousesteering mousesteeringline
+    tobiimode tobiianglefactor tobiigazeanglefactor tobiipositionfactor
+    tobiideadzoneangle tobiideadzoneposition tobiigazedeadzone
+    tobiifilterstrength tobiigazefilterstrength
+'''.split())
+
 
 class GraphicsConfigError(ValueError):
-    """An actionable, credential-free reason the player's display settings could not be read."""
+    """An actionable, credential-free reason the player's preferences could not be read."""
 
 
 def _normal_graphics_source(root, source, account_id):
@@ -136,9 +148,45 @@ def _normal_graphics_source(root, source, account_id):
     return next(iter(candidates), None)
 
 
-def human_graphics_xml(profile_root, *, source=None, account_id=None):
-    """Read the pilot's saved display preferences into a new isolated configuration."""
+class _InputMapTree(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise GraphicsConfigError('DOCTYPE is not supported in X4 inputmap.xml.')
+
+
+def _pilot_inputmap(path):
+    """Read only the active mapping next to the selected config, never saved presets."""
+    try:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not _ordinary_file(info) or info.st_size > (1 << 20):
+            raise GraphicsConfigError('Expected a regular X4 inputmap.xml of at most 1 MiB.')
+        with path.open('rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if not same_path_and_descriptor(info, opened):
+                raise GraphicsConfigError('The selected X4 inputmap.xml changed before reading.')
+            data = stream.read((1 << 20) + 1)
+            if (len(data) != info.st_size or fingerprint(opened) != fingerprint(os.fstat(stream.fileno()))
+                    or fingerprint(info) != fingerprint(path.lstat())):
+                raise GraphicsConfigError('The selected X4 inputmap.xml changed while reading.')
+        mapping = ET.fromstring(data, parser=ET.XMLParser(target=_InputMapTree()))
+        if mapping.tag != 'inputmap' or any(
+                item.tag not in ('action', 'state', 'range', 'config', 'param')
+                for item in mapping.iter() if item is not mapping):
+            raise GraphicsConfigError('Expected an X4 inputmap.xml with control bindings.')
+        return data
+    except (OSError, ET.ParseError, LookupError, UnicodeError) as error:
+        raise GraphicsConfigError('Could not read the selected X4 inputmap.xml.') from error
+
+
+def _human_settings(profile_root, source, account_id, *, controls):
     result = ET.fromstring('<root><autosave>false</autosave><uisafemode>false</uisafemode></root>')
+    fields = _GRAPHICS_FIELDS
+    options = {}
+    if controls:
+        fields |= _CONTROL_FIELDS
+        ET.SubElement(result, 'stopshipinmenu').text = 'false'
     try:
         config = _normal_graphics_source(Path(profile_root), source, account_id)
         if config is not None:
@@ -152,11 +200,36 @@ def human_graphics_xml(profile_root, *, source=None, account_id=None):
             if user_config.tag != 'root':
                 raise GraphicsConfigError('Expected an X4 config.xml with a root element named root.')
             for setting in user_config:
-                if setting.tag in _GRAPHICS_FIELDS and setting.text is not None and not len(setting):
+                if setting.tag in fields and setting.text is not None and not len(setting):
                     ET.SubElement(result, setting.tag).text = setting.text
-    except (OSError, ET.ParseError) as error:
+            if controls:
+                mapping = _pilot_inputmap(config.with_name('inputmap.xml'))
+                if mapping is not None:
+                    options['inputmap_xml'] = mapping
+    except (OSError, ET.ParseError, LookupError, UnicodeError) as error:
         raise GraphicsConfigError('Could not read the selected X4 config.xml. Check the graphics config path.') from error
-    return ET.tostring(result, encoding='unicode') + '\n'
+    if controls:
+        # Exclusive fullscreen can suspend X4's UI updates on minimize. The
+        # participant needs those callbacks even during a server-wide pause.
+        # Preserve an explicitly windowed profile and its choice of borders.
+        fullscreen = result.findtext('fullscreen', '').strip().lower()
+        if fullscreen not in ('false', '0'):
+            for key, value in (('fullscreen', 'false'), ('borderless', 'true')):
+                for existing in result.findall(key):
+                    result.remove(existing)
+                ET.SubElement(result, key).text = value
+    options['graphics_xml'] = ET.tostring(result, encoding='unicode') + '\n'
+    return options
+
+
+def human_graphics_xml(profile_root, *, source=None, account_id=None):
+    """Read just the saved display preferences into a new isolated configuration."""
+    return _human_settings(profile_root, source, account_id, controls=False)['graphics_xml']
+
+
+def human_pilot_options(profile_root, *, source=None, account_id=None):
+    """Use one normal profile for both display and controls in an interactive private pilot."""
+    return _human_settings(profile_root, source, account_id, controls=True)
 
 
 def config_xml(width, height, fast=False, borderless=False, *, disable_chromatic_aberration=False):
@@ -297,7 +370,7 @@ def owned_save_dir(profile, root=None):
 
 
 def prepare_fresh(profile, extension_ids, *, root, width=1280, height=720,
-                  fast=False, borderless=False, graphics_xml=None):
+                  fast=False, borderless=False, graphics_xml=None, inputmap_xml=None):
     """Create an absent disposable profile without removing existing files.
 
     This is for experiments whose supervisor exclusively controls ``root``,
@@ -314,6 +387,7 @@ def prepare_fresh(profile, extension_ids, *, root, width=1280, height=720,
             type(width) is not int or not 320 <= width <= 16384 or
             type(height) is not int or not 200 <= height <= 16384 or
             type(fast) is not bool or type(borderless) is not bool or
+            (inputmap_xml is not None and type(inputmap_xml) is not bytes) or
             (graphics_xml is not None and not isinstance(graphics_xml, str))):
         raise ValueError('invalid disposable profile configuration')
     root = Path(root)
@@ -330,6 +404,9 @@ def prepare_fresh(profile, extension_ids, *, root, width=1280, height=720,
     (path / 'save').mkdir()
     with (path / 'config.xml').open('x', encoding='utf-8', newline='\n') as output:
         output.write(config_xml(width, height, fast, borderless) if graphics_xml is None else graphics_xml)
+    if inputmap_xml is not None:
+        with (path / 'inputmap.xml').open('xb') as output:
+            output.write(inputmap_xml)
     with (path / 'content.xml').open('x', encoding='utf-8', newline='\n') as output:
         output.write(content_xml(extension_ids))
     return path

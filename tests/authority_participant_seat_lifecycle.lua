@@ -4,9 +4,12 @@ local cfg = {
     authority_ticket = {world_epoch = string.rep('b', 32)},
     authority_company_motion = {},
     authority_company_purchase = {},
+    authority_company_gun = {},
 }
 X4LAN_CONFIG = cfg
-package.loaded.ffi = {cdef=function() end, C={IsPlayerValid=function() return true end}}
+package.loaded.ffi = {cdef=function() end, C={
+    IsPlayerValid=function() return true end, IsGamePaused=function() return false end,
+}}
 
 local function participant(control_engine)
     local update, incoming, fault, refuse_resume_receipt
@@ -29,9 +32,19 @@ local function participant(control_engine)
         mock.motion_path, mock.motion_profile = save_path, profile_id
         return {
             set_running=function(_, value) mock.motion = value end,
-            tick=function() end,
+            tick=function() mock.observed_roster = mock.next_roster end,
+            active_pilot_revision=function(_, index)
+                if mock.motion and index == 12 then return mock.observed_roster end
+            end,
         }
     end}
+    X4LAN_COMPANY_GUN_SOURCE = {
+        tick=function(seat, active_pilot_revision)
+            mock.gun_seat, mock.gun_roster = seat, active_pilot_revision
+            mock.gun_revision = active_pilot_revision(12)
+        end,
+        stop=function() end,
+    }
     X4LAN_COMPANY_PURCHASE_SOURCE = {new_x4=function() return {
         set_running=function(_, value) mock.purchase = value end,
         prepare_seat=function() assert(mock.helm); mock.prepares = mock.prepares + 1 end,
@@ -78,14 +91,20 @@ assert(passenger.admits == 0 and passenger.ticks == 0 and not passenger.motion a
 assert(passenger:command('resume'))
 assert(passenger.admits == 1 and passenger.ticks == 1 and not passenger.motion and not passenger.purchase)
 passenger.helm = true
+passenger.next_roster = 41
 passenger:update()
-assert(passenger.motion and passenger.purchase and passenger.prepares == 1)
+assert(passenger.gun_seat and passenger.gun_revision == 41 and not passenger.gun_roster(11))
+passenger.next_roster = 42
+passenger:update()
+assert(passenger.gun_revision == 42)
+assert(passenger.motion and passenger.purchase and passenger.prepares == 2)
 passenger.helm = false
 passenger:update()
-assert(not passenger.motion and not passenger.purchase and passenger.prepares == 1)
+assert(not passenger.motion and not passenger.purchase and passenger.prepares == 2)
+assert(not passenger.gun_seat and not passenger.gun_roster(12))
 passenger.helm = true
 assert(passenger:command('pause'))
-assert(not passenger.motion and not passenger.purchase)
+assert(not passenger.motion and not passenger.purchase and not passenger.gun_roster(12))
 assert(passenger:command('resume'))
 assert(passenger.admits == 1 and passenger.motion and passenger.purchase)
 
@@ -115,6 +134,13 @@ end
 local alternate = start_in('C:\\Users\\Player\\45850\\save\\', true)
 assert(alternate.hellos == 1 and alternate.motion_path == cfg.authority_load_save_path
        and alternate.motion_profile == '45850')
+alternate.helm, alternate.next_roster = true, 51
+assert(alternate:command('resume'))
+assert(alternate.gun_revision == 51)
+X4LAN_AUTHORITY_SELECTED_SEAT = {}
+assert(not alternate.gun_roster(12))
+alternate:update()
+assert(not alternate.gun_seat and not alternate.gun_roster(12))
 assert(start_in('C:/Users/Other/45850/save', true).hellos == 0)
 assert(start_in('C:/Users/Player/45850/save', false).hellos == 0)
 cfg.test_profile = '45859'

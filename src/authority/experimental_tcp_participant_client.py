@@ -368,8 +368,11 @@ class ExperimentalTCPParticipantClient:
         reply.update(kind='authority_motion_result', sample=sample, sample_sha256=digest)
         self._out = json.dumps(reply, sort_keys=True, separators=(',', ':'), allow_nan=False).encode() + b'\n'
 
-    def poll(self, timeout=0):
-        """Pump bounded I/O once; True means a receipt was sent to the socket."""
+    def poll(self, timeout=0, *, wake_reader=None):
+        """Pump control I/O, optionally waking on one socket or a tuple of sockets.
+
+        True still means a control receipt was sent. The caller pumps movement.
+        """
         self._owner()
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 <= timeout <= 1:
             raise ValueError('invalid poll timeout')
@@ -377,10 +380,16 @@ class ExperimentalTCPParticipantClient:
         try:
             self._within()
             wait = timeout if self._deadline is None else min(timeout, max(0, self._deadline-time.monotonic()))
-            readable, writable, exceptional = select.select([self._conn], [self._conn] if self._out else [], [self._conn], wait)
+            readers = [self._conn]
+            if isinstance(wake_reader, tuple):
+                readers.extend(wake_reader)
+            elif wake_reader is not None:
+                readers.append(wake_reader)
+            readable, writable, exceptional = select.select(
+                readers, [self._conn] if self._out else [], [self._conn], wait)
             self._within()
             if exceptional: raise RuntimeError('participant socket exception')
-            if readable:
+            if self._conn in readable:
                 if self._out: raise RuntimeError('pipelined participant command')
                 try: chunk = self._conn.recv(MAX_MESSAGE+1-len(self._in))
                 except BlockingIOError: chunk = None

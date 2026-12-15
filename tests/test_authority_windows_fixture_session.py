@@ -1,5 +1,6 @@
 """Lifecycle composition with test doubles; no Windows, X4 or network run."""
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -11,9 +12,10 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
+from authority import experimental_windows_fixture_overlay as overlay
 from authority import windows_fixture_session as subject
 from authority.load_messages import Offer
-from authority.load_observations import BoundReceiptStream
+from authority.load_observations import BoundReceiptStream, CheckpointLoadRefused
 from authority.trusted_marker_load_session import MarkerBoundOffer
 
 
@@ -172,7 +174,7 @@ class FixtureSessionTests(unittest.TestCase):
              patch.object(subject, 'WindowsX4Process', self.process), \
              patch.object(subject, 'ObservedClientSession', self.session), \
              patch.object(subject, 'saved_status', self.inspect_registry), \
-             patch.object(subject.secrets, 'token_hex', return_value=self.registry_nonce), \
+             patch.object(subject, 'secrets', SimpleNamespace(token_hex=lambda _: self.registry_nonce)), \
              patch.object(subject, 'install_fixture_overlay', self.install):
             return subject.run_fixture_session(**options)
 
@@ -232,6 +234,77 @@ class FixtureSessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Company seat join'):
             self.run_session()
         self.assertNotIn('workspace_prepare', self.calls)
+
+    def test_radar_placement_cannot_bypass_fresh_automatic_cockpit_prerequisites(self):
+        for fresh, automatic, index in ((False, True, None), (True, False, None), (True, True, 7)):
+            self.workspace.fresh_company_profile = fresh
+            with self.subTest(fresh=fresh, automatic=automatic, index=index):
+                with self.assertRaisesRegex(ValueError, 'radar placement'):
+                    self.run_session(require_registry_snapshot=True, select_ship=lambda *_: 2,
+                                     private_radar_placement=True, company_motion=True,
+                                     cockpit_radar_playback=automatic, company_hull_playback_index=index)
+        self.assertNotIn('workspace_prepare', self.calls)
+
+    def test_private_cockpit_native_velocity_requires_fresh_automatic_cockpit(self):
+        for fresh, automatic, index, velocity in (
+            (False, True, None, True), (True, False, None, True),
+            (True, True, 7, True), (True, True, None, 1),
+        ):
+            self.workspace.fresh_company_profile = fresh
+            with self.subTest(fresh=fresh, automatic=automatic, index=index, velocity=velocity), \
+                    self.assertRaisesRegex(ValueError, 'cockpit native velocity'):
+                self.run_session(require_registry_snapshot=True, select_ship=lambda *_: 2,
+                                 company_motion=True, cockpit_radar_playback=automatic,
+                                 company_hull_playback_index=index, cockpit_native_velocity=velocity)
+        self.assertNotIn('workspace_prepare', self.calls)
+
+    def test_private_cockpit_native_velocity_and_radar_placement_reach_installed_overlay(self):
+        snapshot = self.prepare_company_seat()
+        snapshot.update(format=3, source_registry_checked=True, run_id=self.bound.marker,
+                        evidence_scope='saved checkpoint bytes only', availability_bits='11',
+                        available_count=2, unavailable_count=0, operational_count=2)
+        self.workspace.fresh_company_profile = True
+        self.owner.request_ship_motion = Mock()
+        self.owner.motion_port = 4567
+        self.owner.ship_motion_credential = {}
+
+        motion_link = Mock(failure=None, stats=Mock(return_value={}),
+                           close=Mock(side_effect=lambda: self.calls.append('motion_close')))
+
+        def observe(_port, _credential, source, validate_peer):
+            source.observe(validate_peer)
+            return motion_link
+
+        with tempfile.TemporaryDirectory() as temporary:
+            self.workspace.view = Path(temporary)
+            (self.workspace.view / 'extensions').mkdir()
+            (self.workspace.view / '.x4ls-view').touch()
+            dll = self.workspace.view / 'synthetic.dll'
+            dll.write_bytes(b'MZ synthetic')
+            fake_install = self.install
+            def install(view, **options):
+                fake_install(view, **options)
+                return overlay.install_fixture_overlay(view, **options)
+
+            self.install = install
+            with patch.object(subject, 'verify_join_snapshot', return_value=snapshot), \
+                 patch.object(overlay, '_windows_save_path', return_value=r'C:\private\45841\save'), \
+                 patch.object(subject, 'WindowsMotionPeer'), \
+                 patch('authority.company_motion_reconnect.ReconnectingCompanyMotionClient.observing',
+                       side_effect=observe):
+                result = self.run_session(require_registry_snapshot=True, select_ship=lambda *_: 2,
+                    company_motion=True, cockpit_radar_playback=True, cockpit_native_velocity=True,
+                    private_radar_placement=True, windows_dll=dll, dll_sha256=hashlib.sha256(dll.read_bytes()).hexdigest())
+            self.assertTrue(result['owned_cleanup_confirmed'])
+            target = self.workspace.view / 'extensions/x4_lan_lab'
+            config = (target / 'ui/config.lua').read_text()
+            self.assertIn('cockpit_native_velocity=true', config)
+            self.assertIn('private_radar_placement=true', config)
+            self.assertNotIn('trial_cockpit_speed_limit', config)
+            self.assertNotIn('flight_trail_trial', config)
+            motion_link.close.assert_called_once()
+            self.assertLess(self.calls.index('motion_close'), self.calls.index('process_close'))
+            self.assertLess(self.calls.index('process_close'), self.calls.index('tls_exit'))
 
     def test_open_ended_pilot_stays_after_join_deadline_until_clean_x4_exit(self):
         snapshot = self.prepare_company_seat()
@@ -411,15 +484,18 @@ class FixtureSessionTests(unittest.TestCase):
              patch('authority.company_motion_source.CompanyMotionSource', return_value=source) as source_factory, \
              patch.dict(sys.modules, {'authority.company_motion_reconnect': motion_module}):
             result = self.run_session(require_registry_snapshot=True,
-                                      select_ship=lambda ships, pump: 2, company_motion=True,
+                                      select_ship=lambda ships, pump: 2, company_motion=True, private_map_marker=True,
                                       stop_requested=lambda: self.calls.count('motion_poll') == 4,
                                       on_stage=note_stage)
         self.assertEqual(progress, [
             (0, ('company_ship_reserved', 2)), (2, ('first_own_sample_acknowledged',)),
             (3, ('first_remote_pose_received',)),
         ])
-        source_factory.assert_called_once_with(playback_index=None, observed_npc=None, registered_npc_local_measurement=False,
-                                               cockpit_radar_playback=False,
+        source_factory.assert_called_once_with(playback_index=None, observed_npc=None, observe_npc_health=False,
+                                               registered_npc_local_measurement=False,
+                                               cockpit_radar_playback=False, cockpit_continuous_playback=False,
+                                               private_map_marker=True, private_radar_placement=False,
+                                               cockpit_native_velocity=False, flight_trail_trial=False,
                                                on_stage=note_stage)
         self.assertTrue(self.connection_options['motion_enabled'])
         self.assertIs(self.installed_company_source, source)
@@ -432,6 +508,73 @@ class FixtureSessionTests(unittest.TestCase):
         order = (['session_start', 'motion_start'] + [('session_poll', .1), 'motion_poll'] * 4 +
                  ['motion_close', 'source_close', 'process_close', 'tls_exit'])
         self.assertEqual([call for call in self.calls if call in order], order)
+
+    def prepare_company_reports(self):
+        snapshot = self.prepare_company_seat()
+        self.owner.request_ship_motion = Mock()
+        self.owner.motion_port, self.owner.combat_port = 4567, 4568
+        self.owner.ship_motion_credential = {'ticket': 'private credential'}
+        self.workspace.log_path, self.workspace.log_identity = Path('/private/log'), object()
+        self.enterContext(patch.object(subject, 'verify_join_snapshot', return_value=snapshot))
+        self.enterContext(patch.object(subject, 'WindowsMotionPeer'))
+        self.enterContext(patch.object(self.session, 'continue_until_exit', create=True))
+        self.source = self.enterContext(patch('authority.company_motion_source.CompanyMotionSource')).return_value
+        self.motion = self.enterContext(patch(
+            'authority.company_motion_reconnect.ReconnectingCompanyMotionClient.observing')).return_value
+        self.combat = self.enterContext(patch('authority.company_combat_source.CompanyCombatSender')).return_value
+        self.health = self.source.bind_cockpit_health.return_value
+        self.motion.failure = 'private failure detail'
+        self.reports = dict(company_motion={'snapshots_received': 7}, company_observer={'samples_confirmed': 5},
+                            company_combat={'confirmed': 3}, company_cockpit_health={'updates': 2})
+        self.motion.stats.return_value = self.reports['company_motion']
+        self.source.observer_stats.return_value = self.reports['company_observer']
+        self.combat.close.return_value = self.reports['company_combat']
+        self.health.stats.return_value = self.reports['company_cockpit_health']
+        for resource in (self.source, self.motion, self.combat):
+            self.addCleanup(resource.close.assert_called_once_with)
+        self.failure_stats = {}
+        return dict(require_registry_snapshot=True, select_ship=lambda *_: 2, company_motion=True,
+                    company_combat=True, play_until_exit=True, failure_stats=self.failure_stats)
+
+    def test_interruption_retains_only_company_reports_and_the_original_exception(self):
+        options = self.prepare_company_reports()
+        self.poll_error = KeyboardInterrupt('private interruption detail')
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_session(**options)
+        self.assertIs(caught.exception, self.poll_error)
+        self.assertEqual(self.failure_stats, self.reports)
+        self.assertIn('redact', self.calls)
+
+    def test_nonzero_exit_survives_broken_stats_and_unconfirmed_process_cleanup(self):
+        options = self.prepare_company_reports()
+        self.health.stats.side_effect = ValueError('private health details')
+        self.motion.stats.side_effect = RuntimeError('private motion details')
+        self.stop_confirmed = False
+        with (patch.object(self.process, 'is_running', return_value=True) as running,
+              patch.object(self.process, 'exit_code', return_value=7),
+              self.assertRaisesRegex(RuntimeError, 'fixture process or workspace changed') as caught):
+            def stop():
+                running.return_value = False
+                return False
+            self.run_session(**options, stop_requested=stop)
+        self.assertIsInstance(caught.exception.fixture_cleanup, subject.FixtureCleanupError)
+        self.assertNotIn('redact', self.calls)
+        self.assertEqual(self.failure_stats, {'company_combat': {'confirmed': 3},
+                                              'company_observer': {'samples_confirmed': 5}})
+
+    def test_workspace_cleanup_failure_keeps_completed_reports(self):
+        options = self.prepare_company_reports()
+        self.workspace_close_error = OSError('private workspace detail')
+        with self.assertRaisesRegex(subject.FixtureCleanupError, 'fixture workspace cleanup failed'):
+            self.run_session(**options, stop_requested=lambda: True)
+        self.assertEqual(self.failure_stats, self.reports)
+
+    def test_success_reports_stay_in_the_regular_result(self):
+        options = self.prepare_company_reports()
+        result = self.run_session(**options, stop_requested=lambda: True)
+        self.assertEqual(self.failure_stats, {})
+        self.assertEqual({key: result[key] for key in self.reports}, self.reports)
+        self.assertEqual(result['company_motion_failure'], self.motion.failure)
 
     def test_race_refreshes_available_company_ships_without_choosing_for_the_player(self):
         first = {'ship_index': 1}
@@ -522,6 +665,16 @@ class FixtureSessionTests(unittest.TestCase):
         self.assertNotIn('redact', self.calls)
         self.assertIn('controller_close', self.calls)
 
+    def test_checkpoint_refusal_remains_the_primary_error_through_cleanup(self):
+        refusal = CheckpointLoadRefused('checkpoint_game_incompatible')
+        self.workspace_close_error = OSError('private cleanup detail')
+        with patch.object(self.session, 'start', side_effect=refusal):
+            with self.assertRaises(CheckpointLoadRefused) as caught:
+                self.run_session()
+        self.assertIs(refusal, caught.exception)
+        self.assertIn('process_close', self.calls)
+        self.assertIn('workspace_close', self.calls)
+
     def test_failed_registration_leaves_unregistered_files_untouched(self):
         self.registration_error = ValueError('register failed')
         with self.assertRaisesRegex(ValueError, 'register failed'):
@@ -610,9 +763,16 @@ class FixtureSessionTests(unittest.TestCase):
         self.assertIn('process_close', self.calls)
         self.assertIn('redact', self.calls)
 
+    def test_versioned_invitation_reaches_common_tls_owner(self):
+        result = self.run_session(file_token=None, file_slot=None)
+        self.assertTrue(result['client_admitted'])
+        self.assertIsNone(self.connection_options['file_token'])
+        self.assertIsNone(self.connection_options['file_slot'])
+
     def test_invalid_credentials_do_not_prepare(self):
         cases = ({'shared_key':'2'*32}, {'shared_key':b'short'},
-                 {'server_fingerprint':'A'*64}, {'file_token':'3'*31})
+                 {'server_fingerprint':'A'*64}, {'file_token':'3'*31},
+                 {'file_token':None}, {'file_slot':None})
         for changes in cases:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.run_session(**changes)

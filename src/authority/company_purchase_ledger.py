@@ -228,6 +228,27 @@ class CompanyPurchaseLedger:
                               body, purchase_id))
         return receipt
 
+    def has_confirmed_trade_at(self, ship_index, ship_code, sector, station_code):
+        """Check native history only. This does not establish current occupancy."""
+        _binding(ship_index, ship_code)
+        purchases = self._db.execute(
+            "SELECT purchase,receipt FROM purchases WHERE ship_index=? AND ship_code=? AND status='confirmed'",
+            (ship_index, ship_code))
+        sales = self._db.execute(
+            "SELECT request,native_receipt FROM sales WHERE ship_index=? AND ship_code=? AND native_receipt IS NOT NULL",
+            (ship_index, ship_code))
+        for records, parse_request, parse_receipt in (
+                (purchases, purchase_value, purchase_receipt), (sales, sale_value, sale_receipt)):
+            for encoded_request, encoded_receipt in records:
+                request = parse_request(json.loads(encoded_request))
+                if (request['sector'], request['station_code']) != (sector, station_code):
+                    continue
+                receipt = parse_receipt(json.loads(encoded_receipt))
+                if (receipt['outcome'] == 'confirmed' and receipt['ship_code'] == ship_code
+                        and all(receipt[key] == value for key, value in request.items())):
+                    return True
+        return False
+
     def _next(self, ship_index, ship_code, status, after_id):
         after = '' if after_id is None else _id(after_id)
         if ship_index is None and ship_code is None:

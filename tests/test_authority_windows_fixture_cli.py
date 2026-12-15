@@ -32,6 +32,234 @@ class FixtureCliTests(unittest.TestCase):
                              file_token='c' * 32, file_slot=1)
         self.connection.write_text(json.dumps(self.settings))
 
+    def test_versioned_invitation_reaches_windows_session_without_download_fields(self):
+        stable = {key: value for key, value in self.settings.items()
+                  if key not in ('file_token', 'file_slot')}
+        self.connection.write_text(json.dumps(dict(stable, version=2)))
+        argv = ['--isolated-fixture-test', '--connection-file', str(self.connection),
+                '--game', str(self.root / 'game'), '--view-container', str(self.root / 'view'),
+                '--out', str(self.root / 'out'), '--network-dll', str(self.root / 'net.dll'),
+                '--network-dll-sha256', 'a' * 64, '--choose-company-ship']
+        with (patch.object(cli, 'os') as platform,
+              patch('authority.windows_fixture_session.run_fixture_session', return_value={}) as session,
+              patch('authority.windows_fixture_workspace.WindowsFixtureWorkspace')):
+            platform.name = 'nt'
+            cli.run(cli.parser().parse_args(argv))
+        settings = session.call_args.kwargs
+        self.assertEqual(settings['server_fingerprint'], stable['server_fingerprint'])
+        self.assertEqual(settings['shared_key'], bytes.fromhex(stable['shared_key']))
+        self.assertIsNone(settings['file_token'])
+        self.assertIsNone(settings['file_slot'])
+
+        for value in (stable, dict(stable, version=1), dict(stable, version=2, file_slot=1),
+                      dict(self.settings, version=2)):
+            with self.subTest(fields=sorted(value)):
+                self.connection.write_text(json.dumps(value))
+                with self.assertRaises(ValueError):
+                    cli.read_connection_settings(self.connection)
+
+    def test_menu_combat_enables_cockpit_health_at_cli_dispatch(self):
+        argv = ['--isolated-fixture-test', '--menu', '--base-game-only', '--company-cockpit-playback',
+                '--game', str(self.root / 'game'), '--view-container', str(self.root / 'view'),
+                '--out', str(self.root / 'out'), '--network-dll', str(self.root / 'net.dll'),
+                '--network-dll-sha256', 'a' * 64]
+        for enabled in (False, True):
+            with (self.subTest(enabled=enabled),
+                  patch.object(cli, 'os') as platform,
+                  patch('authority_windows_menu_client.run_windows_menu',
+                        return_value={'mode': 'windows_main_menu'}) as menu,
+                  contextlib.redirect_stdout(io.StringIO())):
+                platform.name = 'nt'
+                self.assertEqual(cli.main(argv + (['--company-combat'] if enabled else [])), 0)
+                menu.assert_called_once()
+                self.assertIs(menu.call_args.args[0].company_combat, enabled)
+                self.assertIs(menu.call_args.kwargs['trial_cockpit_health'], enabled)
+
+    def test_native_motion_wake_requires_menu_and_can_run_without_incoming_wake(self):
+        base = ['--isolated-fixture-test', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        flag = '--trial-native-motion-wake'
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu') as menu):
+            platform.name = 'nt'
+            with self.assertRaisesRegex(ValueError, f'{flag} requires --menu'):
+                cli.run(parse([*base, '--connection-file', str(self.connection), flag]))
+            menu.assert_not_called()
+            for remote, local in ((True, False), (False, True), (True, True)):
+                options = (['--trial-motion-wake'] if remote else []) + ([flag] if local else [])
+                cli.run(parse([*base, '--menu', *options]))
+                self.assertIs(menu.call_args.args[0].trial_native_motion_wake, local)
+                self.assertIs(menu.call_args.args[0].trial_motion_wake, remote)
+
+    def test_menu_travel_uses_the_same_automatic_flight_and_radar_options_as_linux(self):
+        base = ['--isolated-fixture-test', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64,
+                '--base-game-only', '--company-cockpit-playback']
+        travel = [*base, '--trial-menu-travel']
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu') as menu):
+            platform.name = 'nt'
+            for missing in ('--base-game-only', '--company-cockpit-playback'):
+                with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, 'trial-menu-travel'):
+                    cli.run(parse(['--menu', *[flag for flag in travel if flag != missing]]))
+            with self.assertRaisesRegex(ValueError, 'trial-menu-travel'):
+                cli.run(parse([*travel, '--connection-file', str(self.connection)]))
+            with self.assertRaisesRegex(ValueError, 'trial-menu-travel'):
+                cli.run(parse([*base, '--menu', '--trial-coalesced-return']))
+            menu.assert_not_called()
+            cli.run(parse([*travel, '--menu', '--trial-coalesced-return']))
+            self.assertTrue(menu.call_args.args[0].trial_coalesced_return)
+            self.assertFalse(menu.call_args.args[0].trial_arrival_compensation)
+            with self.assertRaisesRegex(ValueError, 'trial-arrival-compensation'):
+                cli.run(parse([*base, '--menu', '--trial-arrival-compensation']))
+            cli.run(parse([*travel, '--menu', '--trial-arrival-compensation']))
+            self.assertTrue(menu.call_args.args[0].trial_arrival_compensation)
+            for requested, flags in ((True, travel), (False, base)):
+                original = parse([*flags, '--menu'])
+                cli.run(original)
+                self.assertFalse(menu.call_args.args[0].trial_coalesced_return)
+                self.assertFalse(original.trial_cockpit_crossing)
+                args = menu.call_args.args[0]
+                for name in ('company_cockpit_continuous_playback', 'company_cockpit_native_velocity',
+                             'company_flight_trail', 'company_radar_placement', 'trial_motion_wake',
+                             'trial_native_motion_wake', 'trial_cockpit_crossing'):
+                    self.assertIs(getattr(args, name), requested, name)
+                self.assertIs(menu.call_args.kwargs.get('trial_native_velocity_5000', False), requested)
+                self.assertIs(menu.call_args.kwargs.get('route_reset_trial', False), requested)
+
+    def test_cockpit_crossing_requires_complete_menu_flight(self):
+        base = ['--isolated-fixture-test', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        flight = ['--company-cockpit-playback', '--company-cockpit-continuous-playback',
+                  '--company-cockpit-native-velocity', '--company-flight-trail']
+        crossing = '--trial-cockpit-crossing'
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu') as menu):
+            platform.name = 'nt'
+            direct = ['--connection-file', str(self.connection), '--company-motion', '--fresh-company-profile']
+            with self.assertRaisesRegex(ValueError, f'{crossing} requires --menu'):
+                cli.run(parse([*base, *direct, *flight, crossing]))
+            for missing in flight:
+                options = [flag for flag in flight if flag != missing]
+                with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f'{crossing} requires'):
+                    cli.run(parse([*base, '--menu', *options, crossing]))
+            menu.assert_not_called()
+            for enabled in (False, True):
+                options = [crossing] if enabled else []
+                cli.run(parse([*base, '--menu', *flight, *options]))
+                self.assertIs(menu.call_args.args[0].trial_cockpit_crossing, enabled)
+
+    def test_independent_ship_receipts_require_menu_observation(self):
+        base = ['--isolated-fixture-test', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        flag = '--trial-independent-ship-receipts'
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu') as menu):
+            platform.name = 'nt'
+            for mode in (['--menu'], ['--connection-file', str(self.connection), '--company-cockpit-playback']):
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, f'{flag} requires --menu'):
+                    cli.run(parse([*base, *mode, flag]))
+            menu.assert_not_called()
+            for enabled in (False, True):
+                selected = [flag] if enabled else []
+                cli.run(parse([*base, '--menu', '--company-cockpit-playback', *selected]))
+                self.assertIs(menu.call_args.args[0].trial_independent_ship_receipts, enabled)
+
+    def test_pvp_trials_are_explicit_menu_options(self):
+        base = ['--isolated-fixture-test', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64,
+                '--company-cockpit-playback']
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu') as menu):
+            platform.name = 'nt'
+            for mode in (['--menu'],
+                         ['--connection-file', str(self.connection), '--company-combat'],
+                         ['--menu', '--company-combat', '--trial-pve-target-index', '943']):
+                for flag in ('--trial-shield-preview', '--trial-pvp-target-component'):
+                    with self.subTest(mode=mode, flag=flag), self.assertRaisesRegex(ValueError, flag + ' requires'):
+                        cli.run(parse([*base, *mode, flag]))
+            menu.assert_not_called()
+            for selected in ([], ['--trial-shield-preview'], ['--trial-pvp-target-component'],
+                             ['--trial-shield-preview', '--trial-pvp-target-component']):
+                cli.run(parse([*base, '--menu', '--company-combat', *selected]))
+                args = menu.call_args.args[0]
+                self.assertIs(args.trial_shield_preview, '--trial-shield-preview' in selected)
+                self.assertIs(args.trial_pvp_target_component, '--trial-pvp-target-component' in selected)
+                self.assertIs(menu.call_args.kwargs['trial_cockpit_health'], True)
+
+    def test_menu_pve_trial_requires_base_game_automatic_playback_and_explicit_combat(self):
+        argv = ['--isolated-fixture-test', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        required = ['--base-game-only', '--company-cockpit-playback', '--company-combat']
+        option = '--trial-pve-target-index'
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu') as menu):
+            platform.name = 'nt'
+            for missing in required:
+                modes = ['--menu', *(flag for flag in required if flag != missing)]
+                with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f'{option} requires'):
+                    cli.run(parse([*argv, *modes, option, '943']))
+            with self.assertRaisesRegex(ValueError, f'{option} requires --menu'):
+                cli.run(parse([*argv, '--connection-file', str(self.connection), *required, option, '943']))
+            normal = [*argv, '--menu', *required]
+            for invalid in ('0', '200001'):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'between 1 and 200000'):
+                    cli.run(parse([*normal, option, invalid]))
+            menu.assert_not_called()
+            cli.run(parse(normal))
+            self.assertIsNone(menu.call_args.args[0].trial_pve_target_index)
+            cli.run(parse([*normal, option, '943']))
+            self.assertEqual(menu.call_args.args[0].trial_pve_target_index, 943)
+
+    def test_stock_build_opt_in_is_menu_only_and_rejects_unknown_builds(self):
+        base = ['--isolated-fixture-test', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        selector = ['--stock-steam-build', '27093066']
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch.object(cli, 'read_connection_settings') as read_invitation,
+              patch('authority_windows_menu_client.run_windows_menu') as menu,
+              contextlib.redirect_stderr(io.StringIO())):
+            platform.name = 'nt'
+            with self.assertRaisesRegex(ValueError, '--stock-steam-build requires --menu'):
+                cli.run(parse([*base, '--connection-file', str(self.connection), *selector]))
+            with self.assertRaises(SystemExit) as invalid:
+                parse([*base, '--menu', '--stock-steam-build', '27093067'])
+            self.assertEqual(invalid.exception.code, 2)
+            read_invitation.assert_not_called()
+            menu.assert_not_called()
+            cli.run(parse([*base, '--menu']))
+            self.assertIsNone(menu.call_args.args[0].stock_steam_build)
+            cli.run(parse([*base, '--menu', *selector]))
+            self.assertEqual(menu.call_args.args[0].stock_steam_build, '27093066')
+
+    def test_menu_radar_placement_requires_automatic_cockpit_playback(self):
+        base = ['--isolated-fixture-test', '--menu', '--base-game-only', '--game', str(self.root / 'game'),
+                '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        parse = cli.parser().parse_args
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu') as menu):
+            platform.name = 'nt'
+            with self.assertRaisesRegex(ValueError, 'requires automatic --company-cockpit-playback'):
+                cli.run(parse([*base, '--company-radar-placement']))
+            menu.assert_not_called()
+            cli.run(parse([*base, '--company-cockpit-playback', '--company-radar-placement']))
+            self.assertTrue(menu.call_args.args[0].company_radar_placement)
+
     def test_find_game_uses_packaged_steam_libraries_with_spaces(self):
         from lockstep.launcher import game
 
@@ -67,6 +295,125 @@ class FixtureCliTests(unittest.TestCase):
             self.assertEqual(cli.main(arguments), 0)
         discover.assert_not_called()
         self.assertEqual(run.call_args.args[0].game, installed)
+
+    def test_executable_mismatch_is_printed_without_paths_or_invitation(self):
+        from authority.windows_fixture_workspace import WindowsExecutableMismatch, verify_windows_executable
+        from lockstep.launcher import game
+
+        image = self.root / 'X4.exe'
+        image.write_bytes(b'changed test image')
+        with patch.object(game, 'verify_exe', side_effect=SystemExit(str(image))):
+            with self.assertRaises(WindowsExecutableMismatch) as rejected:
+                verify_windows_executable(self.root)
+        arguments = ['--connection-file', str(self.connection), '--game', str(self.root),
+                     '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                     '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        output, errors = io.StringIO(), io.StringIO()
+        with (patch.object(cli, 'run', side_effect=rejected.exception),
+              contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
+            self.assertEqual(cli.main(arguments), 1)
+        self.assertEqual(output.getvalue(), '')
+        self.assertIn('pinned Windows X4.exe', errors.getvalue())
+        self.assertIn('with SHA-256', errors.getvalue())
+        self.assertNotIn(str(self.root), errors.getvalue())
+        self.assertNotIn(self.settings['shared_key'], errors.getvalue())
+
+    def test_pilot_summary_matches_console_even_if_persistence_fails(self):
+        arguments = ['--isolated-fixture-test', '--play-until-exit', '--company-ship-index', '18',
+                     '--connection-file', str(self.connection), '--game', str(self.root / 'game'),
+                     '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                     '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+
+        def finish(*, on_stage, **_):
+            on_stage('participant_admitted', 18)
+            return {'profile_id': 45841, 'owned_cleanup_confirmed': True}
+
+        for write_error in (None, OSError('PRIVATE_PATH')):
+            with self.subTest(write_error=write_error):
+                output, errors = io.StringIO(), io.StringIO()
+                with (patch.object(cli, 'os') as platform,
+                      patch('authority.windows_fixture_session.run_fixture_session', side_effect=finish),
+                      patch('authority.windows_fixture_workspace.WindowsFixtureWorkspace') as workspace,
+                      contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
+                    platform.name = 'nt'
+                    writer = workspace.return_value.write_pilot_result
+                    writer.side_effect = write_error
+                    self.assertEqual(cli.main(arguments), 0)
+                final = json.loads(output.getvalue().splitlines()[-1])
+                writer.assert_called_once_with(final)
+                self.assertEqual(final['status'], 'fixture_observation_complete')
+                self.assertEqual(final['confirmed_stages'], {'participant_admitted': 18})
+                self.assertNotIn('PRIVATE_PATH', errors.getvalue())
+                self.assertEqual(bool(errors.getvalue()), write_error is not None)
+
+    def test_interrupted_pilot_keeps_only_allowlisted_counts_and_preserves_error(self):
+        arguments = ['--isolated-fixture-test', '--play-until-exit', '--company-ship-index', '18',
+                     '--connection-file', str(self.connection), '--game', str(self.root / 'game'),
+                     '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                     '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+
+        def interrupt(*, failure_stats, **_):
+            failure_stats.update(
+                company_motion={'samples_acknowledged': 8, 'last_acknowledged_sample': self.settings},
+                company_observer={'samples_confirmed': 3, 'snapshots_received': 999},
+                company_combat={'confirmed': 2, 'observed': 4, 'rejected': -1, 'unknown': True},
+                company_cockpit_health={'expired': 0, 'delivered': self.settings['shared_key']},
+                company_motion_failure=self.settings['shared_key'])
+            raise KeyboardInterrupt(self.settings['shared_key'])
+
+        with (patch.object(cli, 'os') as platform,
+              patch('authority.windows_fixture_session.run_fixture_session', side_effect=interrupt),
+              patch('authority.windows_fixture_workspace.WindowsFixtureWorkspace') as workspace,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            platform.name = 'nt'
+            self.assertEqual(cli.main(arguments), 1)
+        workspace.return_value.write_pilot_result.assert_called_once_with({
+            'status': 'failed', 'success': False, 'error_type': 'KeyboardInterrupt',
+            'company_motion': {'samples_acknowledged': 8},
+            'company_observer': {'samples_confirmed': 3},
+            'company_combat': {'confirmed': 2, 'observed': 4},
+            'company_cockpit_health': {'expired': 0},
+        })
+        self.assertNotIn(self.settings['shared_key'], errors.getvalue())
+        self.assertEqual(json.loads(errors.getvalue())['error_type'], 'KeyboardInterrupt')
+
+    def test_failure_diagnostics_are_best_effort_and_ignore_empty_runs(self):
+        workspace = Mock()
+        workspace.write_pilot_result.side_effect = OSError('private directory')
+        original = TimeoutError('private request')
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            for samples in (None, 0):
+                with self.assertRaises(TimeoutError) as caught, cli._interrupted_pilot(workspace) as stats:
+                    stats['company_motion'] = {'samples_acknowledged': samples}
+                    raise original
+                self.assertIs(caught.exception, original)
+        workspace.write_pilot_result.assert_called_once()
+        self.assertNotIn('private', errors.getvalue())
+
+    def test_menu_persists_same_sanitized_report_as_console(self):
+        arguments = ['--isolated-fixture-test', '--menu', '--game', str(self.root / 'game'),
+                     '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                     '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        workspace = Mock()
+
+        def run_menu(_args, *, on_stage, persist_result, failure_context, trial_cockpit_health=False):
+            self.assertIs(failure_context, cli._interrupted_pilot)
+            on_stage('menu_pid_retained')
+            result = {'success': True, 'mode': 'windows_main_menu', 'admitted_sessions': 2,
+                      'company_motion': {'samples_acknowledged': 5},
+                      'company_combat': {'confirmed': 1}}
+            persist_result(workspace, result)
+            return result
+
+        with (patch.object(cli, 'os') as platform,
+              patch('authority_windows_menu_client.run_windows_menu', side_effect=run_menu),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            platform.name = 'nt'
+            self.assertEqual(cli.main(arguments), 0)
+        final = json.loads(output.getvalue().splitlines()[-1])
+        workspace.write_pilot_result.assert_called_once_with(final)
+        self.assertEqual(final['status'], 'menu_session_complete')
+        self.assertEqual(final['confirmed_stages'], {'menu_pid_retained': True})
 
     def test_connection_decodes_only_expected_fields(self):
         settings = cli.read_connection_settings(self.connection)
@@ -156,6 +503,23 @@ class FixtureCliTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), 'Session Full\n')
         self.assertEqual(stdout.getvalue(), '')
 
+    def test_cli_reports_fixed_checkpoint_refusal(self):
+        arguments = ['--connection-file', str(self.connection), '--game', str(self.root / 'game'),
+                     '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
+                     '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
+        refusal = cli.CheckpointLoadRefused('checkpoint_extensions_unavailable')
+        refusal.add_note('PRIVATE_CLEANUP_DETAIL')
+        with (patch.object(cli, 'run', side_effect=refusal),
+              contextlib.redirect_stdout(io.StringIO()) as stdout,
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(cli.main(arguments), 1)
+        self.assertEqual(stdout.getvalue(), '')
+        report = json.loads(stderr.getvalue())
+        self.assertEqual(report['status'], 'failed')
+        self.assertEqual(report['reason'], 'checkpoint_extensions_unavailable')
+        self.assertEqual(report['message'], 'The downloaded checkpoint requires X4 extensions that are unavailable.')
+        self.assertNotIn('PRIVATE_CLEANUP_DETAIL', stderr.getvalue())
+
     def test_terminal_selector_explains_lost_choice_and_prompts_again(self):
         first = dict(ship_index=7, code='ABC-123', name='Scout', sector_macro='sector_01_macro')
         second = dict(ship_index=8, code='DEF-456', name='Courier', sector_macro='sector_01_macro')
@@ -189,7 +553,7 @@ class FixtureCliTests(unittest.TestCase):
         arguments = ['--connection-file', str(self.connection), '--game', str(self.root / 'game'),
                      '--view-container', str(self.root / 'view'), '--out', str(self.root / 'out'),
                      '--network-dll', str(self.root / 'net.dll'), '--network-dll-sha256', 'a' * 64]
-        def late_failure(args, *, on_stage):
+        def late_failure(args, *, on_stage, confirmed_stages):
             on_stage('cockpit_control_confirmed', 18)
             on_stage('participant_admitted')
             on_stage('first_local_resume_confirmed')
@@ -242,6 +606,13 @@ class FixtureCliTests(unittest.TestCase):
             cli.run(cli.parser().parse_args([*base, '--company-motion', *observe]))
             self.assertEqual(run_session.call_args.kwargs['observed_npc'], (42, 'NPC-042'))
             self.assertNotIn('company_combat', run_session.call_args.kwargs)
+            self.assertNotIn('observe_npc_health', run_session.call_args.kwargs)
+            for incomplete in (observe, ['--base-game-only']):
+                with self.assertRaisesRegex(ValueError, '--trial-npc-health requires'):
+                    cli.run(cli.parser().parse_args([*base, '--company-motion', *incomplete, '--trial-npc-health']))
+            cli.run(cli.parser().parse_args([*base, '--base-game-only', '--company-motion', *observe,
+                                             '--trial-npc-health']))
+            self.assertTrue(run_session.call_args.kwargs['observe_npc_health'])
             cli.run(cli.parser().parse_args([*base, '--company-motion', '--company-combat', '--combat-capture']))
             self.assertTrue(run_session.call_args.kwargs['company_combat'])
             self.assertTrue(run_session.call_args.kwargs['combat_capture'])
@@ -254,6 +625,20 @@ class FixtureCliTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'vanilla pilot'):
                 cli.run(cli.parser().parse_args([*base, *measure]))
             cli.run(parsed)
+            self.assertNotIn('cockpit_continuous_playback', run_session.call_args.kwargs)
+            self.assertNotIn('private_map_marker', run_session.call_args.kwargs)
+            marker = '--company-map-marker'
+            cli.run(cli.parser().parse_args([*base, '--company-motion', marker]))
+            self.assertIs(run_session.call_args.kwargs['private_map_marker'], True)
+            self.assertNotIn('cockpit_radar_playback', run_session.call_args.kwargs)
+            for extra in ([marker], ['--company-motion', marker, *observe]):
+                with self.assertRaisesRegex(ValueError, '--company-map-marker requires --company-motion'):
+                    cli.run(cli.parser().parse_args([*base, *extra]))
+            recovery = '--company-cockpit-continuous-playback'
+            cli.run(cli.parser().parse_args([*base, '--company-motion', '--company-cockpit-playback', recovery]))
+            self.assertIs(run_session.call_args.kwargs['cockpit_continuous_playback'], True)
+            with self.assertRaisesRegex(ValueError, 'requires --company-motion and --company-cockpit-playback'):
+                cli.run(cli.parser().parse_args([*base, '--company-motion', '--company-cockpit-playback-index', '1074', recovery]))
             with self.assertRaisesRegex(ValueError, 'requires company motion'):
                 cli.run(cli.parser().parse_args([*base, '--company-cockpit-playback']))
         self.assertTrue(run_session.call_args.kwargs['company_motion'])
@@ -287,7 +672,7 @@ class FixtureCliTests(unittest.TestCase):
                 '--network-dll-sha256', 'a' * 64]
         features = ('company_motion', 'company_combat', 'combat_capture', 'company_purchases',
                     'company_fleet_orders', 'company_trade_view', 'company_sales', 'company_undock_test',
-                    'play_until_exit')
+                    'play_until_exit', 'trial_motion_wake')
         flags = ['--' + name.replace('_', '-') for name in features]
         with (patch.object(cli, 'os') as platform,
               patch('authority.windows_fixture_session.run_fixture_session', return_value={}) as session,
@@ -295,11 +680,90 @@ class FixtureCliTests(unittest.TestCase):
             platform.name = 'nt'
             cli.run(cli.parser().parse_args(base))
             self.assertTrue(set(features).isdisjoint(session.call_args.kwargs))
+            with self.assertRaisesRegex(ValueError, '--trial-motion-wake requires --company-motion'):
+                cli.run(cli.parser().parse_args([*base, '--trial-motion-wake']))
             cli.run(cli.parser().parse_args([*base, *flags, '--company-cockpit-playback-index', '1074']))
             forwarded = session.call_args.kwargs
             self.assertEqual({name: forwarded[name] for name in features}, dict.fromkeys(features, True))
             self.assertIs(forwarded['cockpit_radar_playback'], True)
             self.assertEqual(forwarded['company_hull_playback_index'], 1074)
+
+    def test_radar_placement_requires_automatic_playback_and_a_fresh_company_profile(self):
+        base = ['--isolated-fixture-test', '--connection-file', str(self.connection),
+                '--game', str(self.root / 'game'), '--view-container', str(self.root / 'view'),
+                '--out', str(self.root / 'out'), '--network-dll', str(self.root / 'net.dll'),
+                '--network-dll-sha256', 'a' * 64]
+        parse = cli.parser().parse_args
+        automatic = ['--company-motion', '--company-cockpit-playback', '--fresh-company-profile']
+        with (patch.object(cli, 'os') as platform,
+              patch('authority.windows_fixture_session.run_fixture_session') as session,
+              patch('authority.windows_fixture_workspace.WindowsFixtureWorkspace') as workspace):
+            platform.name = 'nt'
+            for invalid in (automatic[:-1], [automatic[0], automatic[2]],
+                            ['--company-motion', '--company-cockpit-playback-index', '7', '--fresh-company-profile']):
+                with self.subTest(flags=invalid), self.assertRaisesRegex(ValueError, '--company-radar-placement'):
+                    cli.run(parse([*base, *invalid, '--company-radar-placement']))
+            workspace.assert_not_called()
+            session.assert_not_called()
+            cli.run(parse([*base, *automatic]))
+            self.assertNotIn('private_radar_placement', session.call_args.kwargs)
+            cli.run(parse([*base, *automatic, '--company-radar-placement']))
+            self.assertTrue(session.call_args.kwargs['private_radar_placement'])
+            self.assertTrue(workspace.call_args.kwargs['fresh_company_profile'])
+
+    def test_flight_trail_requires_automatic_continuous_playback(self):
+        base = ['--isolated-fixture-test', '--connection-file', str(self.connection),
+                '--game', str(self.root / 'game'), '--view-container', str(self.root / 'view'),
+                '--out', str(self.root / 'out'), '--network-dll', str(self.root / 'net.dll'),
+                '--network-dll-sha256', 'a' * 64, '--company-motion']
+        parse = cli.parser().parse_args
+        continuous = '--company-cockpit-continuous-playback'
+        trail = '--company-flight-trail'
+        with (patch.object(cli, 'os') as platform,
+              patch('authority.windows_fixture_session.run_fixture_session') as session,
+              patch('authority.windows_fixture_workspace.WindowsFixtureWorkspace')):
+            platform.name = 'nt'
+            with self.assertRaisesRegex(ValueError, '--company-flight-trail requires'):
+                cli.run(parse([*base, '--company-cockpit-playback', trail]))
+            with self.assertRaisesRegex(ValueError, '--company-cockpit-continuous-playback requires'):
+                cli.run(parse([*base, '--company-cockpit-playback-index', '7', continuous, trail]))
+            session.assert_not_called()
+            automatic = [*base, '--company-cockpit-playback', continuous]
+            cli.run(parse(automatic))
+            self.assertNotIn('flight_trail_trial', session.call_args.kwargs)
+            cli.run(parse([*automatic, trail]))
+            self.assertIs(session.call_args.kwargs['flight_trail_trial'], True)
+            self.assertNotIn('cockpit_native_velocity', session.call_args.kwargs)
+
+    def test_native_velocity_requires_fresh_automatic_cockpit_and_is_independent_of_flight_trail(self):
+        base = ['--isolated-fixture-test', '--connection-file', str(self.connection),
+                '--game', str(self.root / 'game'), '--view-container', str(self.root / 'view'),
+                '--out', str(self.root / 'out'), '--network-dll', str(self.root / 'net.dll'),
+                '--network-dll-sha256', 'a' * 64, '--company-motion']
+        parse = cli.parser().parse_args
+        fresh = '--fresh-company-profile'
+        automatic = '--company-cockpit-playback'
+        velocity = '--company-cockpit-native-velocity'
+        with (patch.object(cli, 'os') as platform,
+              patch.object(cli, 'read_connection_settings', wraps=cli.read_connection_settings) as read_settings,
+              patch('authority.windows_fixture_session.run_fixture_session') as session,
+              patch('authority.windows_fixture_workspace.WindowsFixtureWorkspace') as workspace):
+            platform.name = 'nt'
+            for invalid in ([automatic], [fresh], [fresh, '--company-cockpit-playback-index', '7'],
+                            [fresh, '--company-hull-playback-index', '7'],
+                            [fresh, '--observe-registered-npc', '42', 'NPC-042']):
+                with self.subTest(flags=invalid), self.assertRaisesRegex(ValueError, velocity):
+                    cli.run(parse([*base, *invalid, velocity]))
+            read_settings.assert_not_called()
+            session.assert_not_called()
+            workspace.assert_not_called()
+            cli.run(parse([*base, fresh, automatic]))
+            self.assertNotIn('cockpit_native_velocity', session.call_args.kwargs)
+            cli.run(parse([*base, fresh, automatic, '--company-cockpit-continuous-playback', velocity]))
+            self.assertIs(session.call_args.kwargs['cockpit_native_velocity'], True)
+            self.assertTrue(workspace.call_args.kwargs['fresh_company_profile'])
+            self.assertNotIn('flight_trail_trial', session.call_args.kwargs)
+            self.assertNotIn('private_radar_placement', session.call_args.kwargs)
 
     def test_fresh_company_profile_requires_explicit_seat_join_and_no_legacy_motion(self):
         base = ['--isolated-fixture-test', '--connection-file', str(self.connection),

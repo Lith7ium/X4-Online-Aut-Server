@@ -13,9 +13,12 @@ const char *GetSaveFolderPath(void){return "/private/45841/save";}
 #include <string.h>
 typedef uint64_t UniverseID;
 typedef struct {float x,y,z,yaw,pitch,roll;} UIPosRot;
-bool IsValidComponent(UniverseID v){return v==41 || v==43;}
+static bool ship_valid = true;
+void TestShipValid(bool valid) { ship_valid = valid; }
+static bool is_sector(UniverseID id) { return id == 43 || id == 47; }
+bool IsValidComponent(UniverseID v){return (v==41 && ship_valid) || is_sector(v);}
 bool IsComponentOperational(UniverseID v){return v==41;}
-bool IsComponentClass(UniverseID v,const char *c){return (v==41 && !strcmp(c,"ship")) || (v==43 && !strcmp(c,"sector"));}
+bool IsComponentClass(UniverseID v,const char *c){return (v==41 && !strcmp(c,"ship")) || (is_sector(v) && !strcmp(c,"sector"));}
 static UniverseID actor_sector = 43;
 static UniverseID actor_zone;
 static UniverseID actor_highway;

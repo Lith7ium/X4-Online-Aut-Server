@@ -20,9 +20,18 @@ local function stop_undock()
  if company_purchase and company_purchase.stop_undock then company_purchase:stop_undock() end
 end
 
+local gun_seat
+local function active_pilot_revision(index)
+ if not failed and gun and company_motion and gun_seat and gun_seat==X4LAN_AUTHORITY_SELECTED_SEAT
+     and running and sources_running then
+  return company_motion:active_pilot_revision(index)
+ end
+end
+
 local function update_capture(seat)
+ gun_seat=seat
  if gun then
-  local ok=pcall(gun.tick,seat)
+  local ok=pcall(gun.tick,seat,active_pilot_revision)
   if not ok then
    pcall(gun.stop)
    gun=nil
@@ -105,17 +114,17 @@ local function frame()
  local helm_running=running and admitted_seat~=nil and admitted_seat:ready()
  if admitted_seat and X4LAN_AUTHORITY_SELECTED_SEAT~=admitted_seat then stop_undock() end
  if running and sources_running and not helm_running then stop_undock() end
- if capture or gun then
-  local capturing=helm_running and X4LAN_AUTHORITY_SELECTED_SEAT==admitted_seat
-                    and not ffi.C.IsGamePaused()
-  update_capture(capturing and admitted_seat or nil)
- end
  set_sources_running(helm_running)
  if company_fleet then
   company_fleet:prepare(admitted_seat)
   company_fleet:tick()
  end
  if company_motion then company_motion:tick() end
+ if capture or gun then
+  local capturing=helm_running and X4LAN_AUTHORITY_SELECTED_SEAT==admitted_seat
+                    and not ffi.C.IsGamePaused()
+  update_capture(capturing and admitted_seat or nil)
+ end
  if company_purchase then
   if helm_running then company_purchase:prepare_seat() end
   company_purchase:tick()

@@ -1,6 +1,7 @@
 """WorldCoordinator over actual loopback UDP to LuaJIT controller doubles; no X4."""
 import os
 import gzip
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import socket
@@ -14,9 +15,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tools/dev'))
-from authority.checkpoints import CheckpointStore
+from authority.checkpoints import CheckpointError, CheckpointStore
 from authority.local_control_bridge import LocalControlBridge
 from authority.marker_evidence import MarkerEvidenceError
+from authority.trusted_marker_load_session import TrustedMarkerLoadSession
 from authority.save_transfer import SaveOffers
 from authority.world import WorldCoordinator
 from lockstep.launcher import joinfiles
@@ -34,8 +36,13 @@ class BridgeTests(unittest.TestCase):
         self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.sock.bind(('127.0.0.1',0));self.sock.settimeout(3)
         self.addCleanup(self.sock.close)
         self.lease='a'*32;self.epoch='b'*32
-        self.marker_required = self._testMethodName in ('test_marked_save_waits_for_md_receipt_and_is_durable',
-                                                        'test_wrong_saved_marker_is_never_confirmed')
+        self.marker_required = self._testMethodName in (
+            'test_marked_save_waits_for_md_receipt_and_is_durable',
+            'test_wrong_saved_marker_is_never_confirmed',
+            'test_verified_publication_skips_one_marker_parse_but_rechecks_bytes',
+            'test_publication_marker_is_specific_to_the_requested_script',
+            'test_missing_native_publication_ack_leaves_no_marker_proof',
+        )
         peer_mode = ('badmarker' if self._testMethodName == 'test_wrong_saved_marker_is_never_confirmed'
                      else 'marked' if self.marker_required else 'legacy')
         self.proc=subprocess.Popen(['luajit',str(ROOT/'tests/authority_bridge_peer.lua'),str(self.sock.getsockname()[1]),
@@ -83,6 +90,62 @@ class BridgeTests(unittest.TestCase):
             with gzip.open(checkpoint.path, 'rt') as source:
                 self.assertIn('string="'+checkpoint.marker+'"', source.read())
         self.assertIsNone(self.bridge.pending_marker)
+
+    def test_verified_publication_skips_one_marker_parse_but_rechecks_bytes(self):
+        session = TrustedMarkerLoadSession(self.world, enabled=True)
+        # The provider installs its process guard after constructing the session.
+        original = self.world._engine
+
+        class GuardedEngine:
+            def __getattr__(self, name):
+                return getattr(original, name)
+
+        self.world._engine = GuardedEngine()
+        pilot = object()
+        session.attach(pilot)
+        self.world.step()
+        self.world.step()
+        checkpoint = self.store.latest_marked_confirmed()
+        script = 'X4AuthorityCheckpointMarker'
+        self.assertTrue(self.bridge.verified_publication_marker(checkpoint, script))
+        for field in ('checkpoint_id', 'sha256', 'size', 'path', 'marker'):
+            changed = replace(checkpoint, **{field: None})
+            self.assertFalse(self.bridge.verified_publication_marker(changed, script))
+        with mock.patch('authority.trusted_marker_load_session.verify_saved_marker') as parse:
+            offer = session.begin(pilot)
+            self.assertEqual(offer.marker, checkpoint.marker)
+            self.assertEqual(offer.offer.sha256, checkpoint.sha256)
+            checkpoint.path.write_bytes(b'x' * checkpoint.size)
+            with self.assertRaises(CheckpointError):
+                session.begin(pilot)
+            parse.assert_not_called()
+
+    def test_publication_marker_is_specific_to_the_requested_script(self):
+        session = TrustedMarkerLoadSession(self.world, enabled=True, marker_script='X4AuthorityPlayerFixtureMarker')
+        pilot = object()
+        session.attach(pilot)
+        self.world.step()
+        self.world.step()
+        with self.assertRaises(MarkerEvidenceError):
+            session.begin(pilot)
+
+    def test_missing_native_publication_ack_leaves_no_marker_proof(self):
+        self.world.join('a')
+        self.world.step()
+        exchange = self.bridge._exchange
+
+        def lose_confirmation(message, expected, **kwargs):
+            if message.startswith('VERIFY|'):
+                raise TimeoutError('no publication acknowledgement')
+            return exchange(message, expected, **kwargs)
+
+        with mock.patch.object(self.bridge, '_exchange', side_effect=lose_confirmation):
+            with self.assertRaisesRegex(TimeoutError, 'no publication acknowledgement'):
+                self.world.step()
+        current = self.store.latest()
+        self.assertFalse(self.bridge.verified_publication_marker(current, 'X4AuthorityCheckpointMarker'))
+        with self.assertRaises(FileNotFoundError):
+            self.store.latest_confirmed()
 
     def test_verification_failure_faults_and_never_authorizes_resume(self):
         self.world.join('a');self.world.step()

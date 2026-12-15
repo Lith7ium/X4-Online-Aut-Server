@@ -52,15 +52,16 @@ class CompanyPurchaseSourceTests(unittest.TestCase):
         source.bind_validator(lambda peer: self.peer_valid and peer == self.client.getsockname())
         exchange = source.control_callbacks(None)['company_undock_exchange']
         intent = dict(request_id=config['undock_request'], sector='cluster_01_sector001_macro',
-                      station_code='BIM-169', bay_seed='507326418098681806',
+                      station_code='BIM-169', bay_seed='0',
                       bay_macro='bay_macro', dockarea_macro='area_macro')
         packet = f"T|{config['lease']}|UNDOCK|" + '|'.join(intent.values())
         self.peer_valid = False
         self.client.send(packet.encode())
         self.assertIsNone(exchange(None))
         self.peer_valid = True
-        self.client.send(packet.replace(intent['bay_seed'], '18446744073709551616').encode())
-        self.assertIsNone(exchange(None))
+        for invalid in ('00', '-0', '18446744073709551616'):
+            self.client.send(packet.replace('|0|', f'|{invalid}|').encode())
+            self.assertIsNone(exchange(None))
         self.client.send(packet.encode())
         self.assertEqual(exchange(None), intent)
         self.assertEqual(exchange(dict(intent, bay_seed='9', outcome='confirmed')), intent)
@@ -331,3 +332,8 @@ class CompanyPurchaseSourceTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         with chdir(root):
             run_fixture(root / 'tests/authority_company_purchase_source.lua')
+
+    def test_native_undock_row_and_release_fence(self):
+        root = Path(__file__).resolve().parents[1]
+        with chdir(root):
+            run_fixture(root / 'tests/authority_company_undock_hold.lua')

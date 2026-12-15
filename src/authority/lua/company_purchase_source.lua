@@ -134,6 +134,10 @@ local function market_client(options, prefix)
         for index = 1, view.count do
             if not view.page[index] then return end
         end
+        -- The receive loop runs before tick. Check the completed page here
+        -- so a late reply cannot publish expired offers or renew the timer.
+        local now = options.clock()
+        if now >= view.page_deadline or not options.available() then fail(); return end
         for index = 1, view.count do
             local offer = view.page[index]
             offer.encoded = nil
@@ -144,7 +148,7 @@ local function market_client(options, prefix)
             return
         end
         view.offset, view.count, view.next_send, view.page = view.offset + 8, nil, 0, {}
-        view.page_deadline = options.clock() + 8
+        view.page_deadline = math.min(view.deadline, now + 8)
     end
 
     function api:can_sell(expected_view)
@@ -174,8 +178,11 @@ local function market_client(options, prefix)
         local now = options.clock()
         if not options.available() then fail(); return end
         if not view.deadline then
-            view.deadline, view.page_deadline = now + 90, now + 20
-        elseif now >= view.deadline or now >= view.page_deadline then
+            -- The first page may queue behind another pilot's native X4
+            -- survey. Only subsequent pages come from a cached snapshot.
+            view.deadline = now + 90
+            view.page_deadline = view.deadline
+        elseif now >= view.page_deadline then
             fail()
             return
         end
@@ -359,22 +366,25 @@ function M.new(options)
     return api
 end
 
-function M.new_x4(config, pinned, udp)
+function M.new_x4(config, pinned, udp, session_seat)
     assert(type(config) == 'table' and config.epoch == pinned.epoch
         and type(config.index) == 'number' and config.index % 1 == 0 and config.index >= 1
         and config.index <= pinned.issued_count and pinned.operational_bits:sub(config.index, config.index) == '1'
         and type(config.lease) == 'string' and #config.lease == 32 and config.lease:match('^[0-9a-f]+$')
         and type(config.port) == 'number' and config.port % 1 == 0 and config.port >= 1 and config.port <= 65535)
-    local selected
+    -- Legacy launchers arm the module after construction. A menu join owns
+    -- its seat locally so a later join can never inherit this pilot.
+    local function current_seat() return session_seat or seat end
+    local selected, capture, closed, close_result
     local ffi = require('ffi')
     if not pcall(ffi.typeof, 'UniverseID') then ffi.cdef('typedef uint64_t UniverseID;') end
     ffi.cdef[[bool IsGamePaused(void); bool IsPlayerValid(void); UniverseID GetPlayerControlledShipID(void);]]
     local C = ffi.C
     local net = assert(udp.open('127.0.0.1', config.port))
     local function available()
-        return selected and C.IsPlayerValid() and not C.IsGamePaused()
+        return not closed and selected and C.IsPlayerValid() and not C.IsGamePaused()
             and C.GetPlayerControlledShipID() == selected
-            and X4LAN_RESOLVE_STRING.parse_hex(seat:controlled_actor()) == selected
+            and X4LAN_RESOLVE_STRING.parse_hex(current_seat():controlled_actor()) == selected
     end
     local options = {net = net, lease = config.lease, clock = udp.monotonic, available = available,
         trade_view = config.trade_view == true, sales = config.sales == true}
@@ -390,10 +400,12 @@ function M.new_x4(config, pinned, udp)
     local market_ui
     if undock or source.market then
         local set_running, tick = source.set_running, source.tick
+        local was_running = false
         function source:set_running(value)
             set_running(self, value)
             if undock then undock:set_running(value) end
-            if market_ui and value ~= true then market_ui:stop() end
+            if market_ui and was_running and value ~= true then market_ui:stop() end
+            was_running = value == true
         end
         if undock then
             function source:stop_undock() undock:stop() end
@@ -401,23 +413,29 @@ function M.new_x4(config, pinned, udp)
         function source:tick()
             tick(self)
             if market_ui then market_ui:tick() end
-            if undock then undock:tick(seat) end
+            if undock then undock:tick(current_seat()) end
         end
     end
     function source:prepare_seat()
+        if closed then return false end
         if selected then return true end
-        local actor = seat and X4LAN_RESOLVE_STRING.parse_hex(seat:controlled_actor())
+        local pilot = current_seat()
+        local actor = pilot and X4LAN_RESOLVE_STRING.parse_hex(pilot:controlled_actor())
         if not actor or type(Menus) ~= 'table' then return false end
-        local map
+        local map, docked_menu
         for _, menu in ipairs(Menus) do
             if menu.name == 'MapMenu' then
                 assert(not map, 'ambiguous Company purchase menu')
                 map = menu
+            elseif menu.name == 'DockedMenu' and docked_menu ~= false then
+                -- A missing or ambiguous station menu must not disable trade.
+                if docked_menu then docked_menu = false else docked_menu = menu end
             end
         end
         if not map then return false end
-        local capture = assert(X4LAN_COMPANY_TRADE_CAPTURE.install_x4({
-            enabled = true, menu = map, ship = actor, dynamic_station = true, market = source.market,
+        capture = assert(X4LAN_COMPANY_TRADE_CAPTURE.install_x4({
+            enabled = true, menu = map, docked_menu = docked_menu, ship = actor,
+            dynamic_station = true, market = source.market,
             request_sale = source.request_sale and function(intent, settle)
                 return source:request_sale(intent, settle)
             end,
@@ -428,6 +446,20 @@ function M.new_x4(config, pinned, udp)
         market_ui = capture.market_ui
         selected = actor
         return true
+    end
+    function source:close()
+        if closed then return close_result end
+        closed, selected, session_seat = true, nil, nil
+        local function retire(controller, method)
+            if not controller then return true end
+            local ok, detached = pcall(controller[method], controller)
+            return ok and detached == true
+        end
+        local undock_closed = retire(undock, 'detach')
+        local trade_closed = retire(capture, 'retire')
+        local released, result = pcall(net.close, net)
+        close_result = undock_closed and trade_closed and released and result ~= false
+        return close_result
     end
     return source
 end

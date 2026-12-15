@@ -226,6 +226,12 @@ class ObservedSessionTest(unittest.TestCase):
                                   'first_local_resume_confirmed'])
         self.assertEqual(len(self.claims), 1)
         self.assertGreater(len(self.keepalives), 0)
+        movement, publisher = socket.socketpair()
+        with movement, publisher, patch.object(owner, 'poll', wraps=owner.poll) as poll:
+            publisher.sendall(b'motion')
+            self.assertFalse(session.poll(.25, wake_reader=movement))
+            poll.assert_called_once_with(.25, wake_reader=movement)
+            self.assertEqual(movement.recv(6), b'motion')
         self.log += request
         with self.assertRaisesRegex(ValueError, 'out of order'):
             session.poll()
@@ -467,6 +473,57 @@ class ObservedSessionTest(unittest.TestCase):
         self.assertEqual(len(self.claims), 1)
         self.assertEqual(client.fileno(), -1)
         self.assertEqual(controller.sock.fileno(), -1)
+
+    def session_with_split_line_after_poll(self, suffix):
+        owner, client, bound, deadline = self.connect()
+        controller = LocalParticipantControl(enabled=True, timeout=2)
+        self.addCleanup(controller.close)
+        self.start_fake_participant(controller)
+        self.log = b''.join(self.log_parts())
+        real_poll = owner.poll
+        reads = []
+        receipts = []
+
+        def read_log():
+            if receipts:
+                reads.append(len(self.log))
+                if len(reads) == 2:
+                    self.log += suffix
+            return self.log
+
+        session = ObservedClientSession(owner, bound, controller, slot='save_009',
+            read_log=read_log, guard=lambda: True, deadline=deadline)
+        self.addCleanup(session.close)
+        self.assertTrue(session.start())
+
+        def poll(*args, **kwargs):
+            self.assertFalse(receipts, 'a pending log line must not cause another participant poll')
+            sent = real_poll(*args, **kwargs)
+            if sent:
+                receipts.append(sent)
+                self.log += b'[X4LAN] AUTH_PARTICIPANT '
+            return sent
+
+        with patch.object(owner, 'poll', side_effect=poll):
+            while not receipts:
+                result = session.poll(.1)
+        self.assertIs(result, True)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(self.commands, ['resume'])
+        self.assertNotEqual(client.fileno(), -1)
+        return session
+
+    def test_line_completed_after_poll_preserves_the_original_control_receipt(self):
+        session = self.session_with_split_line_after_poll(b'OK\n')
+        self.assertEqual(session.poll_log_rechecks, 1)
+
+    def test_split_error_after_poll_is_still_fatal(self):
+        with self.assertRaisesRegex(ValueError, 'client script reported'):
+            self.session_with_split_line_after_poll(b'ERROR state\n')
+
+    def test_unfinished_line_after_poll_is_still_fatal(self):
+        with self.assertRaisesRegex(RuntimeError, 'incomplete during poll'):
+            self.session_with_split_line_after_poll(b'')
 
     def test_partial_late_error_defers_pending_command_then_faults(self):
         owner, client, bound, deadline = self.connect()

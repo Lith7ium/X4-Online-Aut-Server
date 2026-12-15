@@ -21,6 +21,7 @@
           and '%s'.[$ship] == @$a.$actor and $ship == player.controlled
           and $ship == player.occupiedship and $ship == player.container and $ship.pilot == player.entity
           and not $ship.isinternallystored and @$bay.isclass.dockingbay and $bay.external and not $bay.isstorage
+          and '%s'.[$bay] == @$a.$local_bay
           and $bay.dockstate == dockstate.default and $bay.docked.count == 1 and $bay.docked.{1} == $ship
           and @$bay.dockarea.isclass.dockarea and @$station.isclass.station and $station.isoperational
           and @$station.sector.isclass.sector and $ship.sector == $station.sector

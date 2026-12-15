@@ -45,6 +45,10 @@ class NpcPilotObservationTests(unittest.TestCase):
         with chdir(ROOT):
             run_fixture(ROOT / 'tests/authority_npc_map_interest.lua')
 
+    def test_isolated_shield_sync_rechecks_live_radar_and_confirms_via_getter(self):
+        with chdir(ROOT):
+            run_fixture(ROOT / 'tests/authority_npc_shield_sync.lua')
+
     def test_explicit_hold_trial_requires_radar_and_confirms_safe_release(self):
         with chdir(ROOT):
             run_fixture(ROOT / 'tests/authority_registered_npc_hold_trial.lua')

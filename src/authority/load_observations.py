@@ -19,6 +19,33 @@ TICKET_FIELDS = ('world_epoch', 'connection_handle', 'baseline_id', 'load_genera
 STREAM_FAULTS = (b'auth_participant error', b'auth_identity load error',
                  b'auth_recovered_client_motion error', b'auth_client_playback failure')
 
+_CHECKPOINT_REFUSAL_MESSAGES = {
+    'checkpoint_unreadable': 'X4 could not read the downloaded checkpoint.',
+    'checkpoint_game_incompatible': 'The downloaded checkpoint is incompatible with this X4 installation.',
+    'checkpoint_version_unsupported': 'This version of X4 cannot load the downloaded checkpoint.',
+    'checkpoint_extensions_unavailable': 'The downloaded checkpoint requires X4 extensions that are unavailable.',
+}
+_CHECKPOINT_REFUSAL_ROWS = {b'refused|' + code.encode('ascii'): code for code in _CHECKPOINT_REFUSAL_MESSAGES}
+
+
+class CheckpointLoadRefused(ValueError):
+    """X4 refused the checkpoint before loading it with a known reason."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(_CHECKPOINT_REFUSAL_MESSAGES[code])
+
+
+def load_receipt_payload(line):
+    """Read one complete tagged log line and raise on a checkpoint refusal."""
+    payload = line.split(LOAD_TAG, 1)[1].strip()
+    if payload.startswith(b'refused|'):
+        code = _CHECKPOINT_REFUSAL_ROWS.get(payload)
+        if code is None:
+            raise ValueError('invalid checkpoint refusal record')
+        raise CheckpointLoadRefused(code)
+    return payload
+
 
 def validate_client_receipts(data, ticket, marker):
     """Require exactly request, inspected marker and observed pause, in order.
@@ -40,7 +67,7 @@ def validate_client_receipts(data, ticket, marker):
             raise ValueError('client log line too long')
         rows = []
         if LOAD_TAG in line:
-            rows.append(('load', line.split(LOAD_TAG, 1)[1].strip()))
+            rows.append(('load', load_receipt_payload(line)))
         if MARKER_TAG in line:
             rows.append(('marker', line.split(MARKER_TAG, 1)[1].strip()))
         for row in rows:
@@ -163,7 +190,7 @@ class BoundReceiptStream:
                     if SEAT_TAG in line:
                         rows.append(('seat', line.split(SEAT_TAG, 1)[1].strip()))
                 if LOAD_TAG in line:
-                    rows.append(('load', line.split(LOAD_TAG, 1)[1].strip()))
+                    rows.append(('load', load_receipt_payload(line)))
                 if MARKER_TAG in line:
                     rows.append(('marker', line.split(MARKER_TAG, 1)[1].strip()))
                 if self._full_inspection and FULL_INSPECT_TAG in line:

@@ -33,6 +33,33 @@ class ClientLoadObservations(unittest.TestCase):
     def test_exact_order_with_unrelated_lines(self):
         self.assertIsNone(self.validate(self.snapshot))
 
+    def test_checkpoint_refusal_is_terminal_and_only_reports_known_reasons(self):
+        for code in ('checkpoint_unreadable', 'checkpoint_game_incompatible',
+                     'checkpoint_version_unsupported', 'checkpoint_extensions_unavailable'):
+            with self.subTest(code=code):
+                receipt = b'[=ERROR=] PRIVATE_PREFIX ' + observations.LOAD_TAG + b'refused|' + code.encode('ascii') + b'\r\n'
+                stream = observations.BoundReceiptStream(self.bound, slot='save_009')
+                self.assertFalse(stream.feed(receipt[:-4]))
+                self.assertFalse(stream.feed(receipt[-4:-1]))
+                with self.assertRaises(observations.CheckpointLoadRefused) as pair:
+                    stream.feed(receipt[-1:] + self.snapshot)
+                self.assertEqual(pair.exception.code, code)
+                self.assertNotIn('PRIVATE_PREFIX', str(pair.exception))
+                with self.assertRaisesRegex(RuntimeError, 'stream failed'):
+                    stream.feed(self.snapshot)
+                with self.assertRaises(observations.CheckpointLoadRefused) as standalone:
+                    self.validate(receipt + self.snapshot)
+                self.assertEqual(standalone.exception.code, code)
+                self.assertEqual(str(standalone.exception), str(pair.exception))
+
+        for token in (b'PRIVATE_REASON\xff', b'checkpoint_unreadable|PRIVATE_SUFFIX'):
+            receipt = observations.LOAD_TAG + b'refused|' + token + b'\n'
+            stream = observations.BoundReceiptStream(self.bound, slot='save_009')
+            for validate in (self.validate, stream.feed):
+                with self.assertRaisesRegex(ValueError, '^invalid checkpoint refusal record$') as failure:
+                    validate(receipt)
+                self.assertNotIsInstance(failure.exception, observations.CheckpointLoadRefused)
+
     def test_wrong_offer_marker_or_slot_refused(self):
         variants = [replace(self.offer, **{name: value}) for name, value in (
             ('world_epoch', 'other'), ('connection_handle', 9), ('baseline_id', 9),

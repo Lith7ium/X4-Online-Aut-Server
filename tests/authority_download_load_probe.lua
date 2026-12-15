@@ -56,3 +56,29 @@ check_path('C:/Users/Player/45851/save',alternate,false)
 check_path('/home/Player/45850/save','/home/Player/45850/save',false)
 ffi.os='Linux'
 check_path(alternate,alternate,false)
+
+-- A listed slot can still be disabled in X4's Load Game menu.
+X4LAN_CONFIG.authority_windows_company_profile=false
+X4LAN_CONFIG.test_profile='45841'
+X4LAN_CONFIG.authority_load_save_path='/private/save'
+C.GetSaveFolderPath=function() return '/private/save' end
+for _, example in ipairs({
+ {'error', true, 'checkpoint_unreadable'},
+ {'invalidgameid', true, 'checkpoint_game_incompatible'},
+ {'invalidversion', true, 'checkpoint_version_unsupported'},
+ {'invalidpatches', {{id='ego_dlc_split'}}, 'checkpoint_extensions_unavailable'},
+}) do
+ local entry={filename='save_009',modified=true}
+ entry[example[1]]=example[2]
+ for _, mismatch_on_read in ipairs({1, 2}) do
+  local reads=0
+  GetSaveList=function()
+   reads=reads+1
+   return {reads>=mismatch_on_read and entry or {filename='save_009',modified=true}}
+  end
+  menu=true;logs={};loaded=0
+  dofile('tools/dev/authority_download_load_probe.lua')
+  frame();frame();frame()
+  assert(loaded==0 and #logs==1 and logs[1]=='[X4LAN] AUTH_DOWNLOAD_LOAD refused|'..example[3])
+ end
+end

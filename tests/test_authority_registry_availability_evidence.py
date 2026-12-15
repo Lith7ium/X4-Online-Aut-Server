@@ -148,6 +148,66 @@ class RegistryAvailabilityEvidenceTests(unittest.TestCase):
         self.assertEqual((result['epoch'], result['run_id'], result['issued_count']), (EPOCH, RUN, 3))
         self.assertTrue(result['source_registry_checked'])
 
+    def test_recovery_checks_marker_during_the_three_registry_passes(self):
+        import authority.registry_availability_evidence as evidence
+        import authority.marker_evidence as marker
+
+        # A marker may reuse the snapshot's run ID or reference another copy
+        # of the same text. Opaque reference IDs must not be coerced to numbers.
+        for reference in (b'11', b'0011'):
+            xml = self.marked_xml(reference)
+            md, rest = xml.split(b'</md>')
+            script, universe = rest.split(b'</script>')
+            reordered = b'<savegame>' + script + b'</script>' + md[len(b'<savegame>'):] + b'</md>' + universe
+            for content in (xml, reordered):
+                with self.subTest(reference=reference, reordered=content == reordered), self.checkpoint(content, RUN) as cp:
+                    expected = verify_join_snapshot(cp)
+                    with patch.object(evidence, '_parse', wraps=evidence._parse) as scans, \
+                            patch.object(marker, '_parse', side_effect=AssertionError('unexpected marker pass')):
+                        self.assertEqual(verify_join_snapshot(cp, require_saved_marker=True), expected)
+                        self.assertEqual([call.kwargs['section'] for call in scans.call_args_list],
+                                         ['md', 'script', 'universe'])
+
+    @staticmethod
+    def marked_xml(reference=b'0011'):
+        cue = (b'<script name="X4AuthorityCheckpointMarker"><cue name="MarkerState"><vars>'
+               b'<value name="$marker" type="string" value="' + reference + b'"/>'
+               b'<value name="$loaded" type="integer"/></vars></cue></script>')
+        extra = b'<ref id="0011" string="' + RUN.encode() + b'"/>'
+        return build_xml().replace(b'</md>', cue + b'</md>').replace(b'</refs>', extra + b'</refs>', 1)
+
+    def test_valid_registry_cannot_hide_a_bad_recovery_marker(self):
+        xml = self.marked_xml()
+        marker_id = b'<ref id="0011" string="' + RUN.encode() + b'"/>'
+        cue = xml[xml.index(b'<script name="X4AuthorityCheckpointMarker"'):xml.index(b'</md>')]
+        for problem, content in {
+            'no marker': build_xml(),
+            'duplicate script': xml.replace(cue, cue + cue),
+            'missing string': xml.replace(marker_id, b''),
+            'duplicate ID': xml.replace(marker_id, marker_id + marker_id),
+            'wrong string': xml.replace(marker_id, marker_id.replace(RUN.encode(), EPOCH.encode())),
+            'two string tables': xml.replace(b'</refs>', b'</refs><refs type="string"/>', 1),
+            'loaded': xml.replace(b'name="$loaded"', b'name="$loaded" value="1"'),
+        }.items():
+            with self.subTest(problem=problem), self.checkpoint(content, RUN) as cp:
+                # The ordinary snapshot check still succeeds on its own.
+                self.assertEqual(verify_join_snapshot(cp)['run_id'], RUN)
+                with self.assertRaisesRegex(RegistryAvailabilityEvidenceError, 'marker'):
+                    verify_join_snapshot(cp, require_saved_marker=True)
+
+    def test_join_observer_keeps_order_when_universe_precedes_registry(self):
+        xml = build_xml((1, 0, 1), operational=(1, 0, 0))
+        registry, universe = xml.removeprefix(b'<savegame>').removesuffix(b'</savegame>').split(b'<universe>')
+        ordered = []
+        for body in (registry + b'<universe>' + universe, b'<universe>' + universe + registry):
+            events = []
+            with self.checkpoint(b'<savegame>' + body + b'</savegame>', RUN) as cp:
+                evidence = verify_join_snapshot(cp, observe_universe=lambda *args: events.append(args))
+            ordered.append((events, evidence))
+        self.assertEqual(ordered[0], ordered[1])
+        self.assertEqual([(tag, depth, index) for tag, depth, attrs, index in ordered[0][0]],
+                         [('universe', 2, None), ('component', 3, 1), ('component', 3, None)])
+
     def test_join_requires_marker_and_rejects_mismatched_saved_state(self):
         with self.checkpoint(build_xml()) as cp:
             with self.assertRaisesRegex(RegistryAvailabilityEvidenceError, 'requires a run marker'):

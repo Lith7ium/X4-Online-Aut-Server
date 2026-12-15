@@ -37,7 +37,7 @@ MARKERS = ('AUTH_REUSE ARMED', *tuple(
         f'AUTH_REUSE RESUME {cycle} confirmed')), 'AUTH_REUSE COMPLETE')
 
 
-def install_probe(case, port, lease, cycle_id):
+def install_probe(case, port, lease, cycle_id, *, net_module=None):
     """Replace only the freshly generated, private capture overlay in this case."""
     if type(port) is not int or not 1 <= port <= 65535 or not re.fullmatch(r'[0-9a-f]{32}', lease) or not re.fullmatch(r'[0-9a-f]{32}', cycle_id):
         raise ValueError('invalid private control configuration')
@@ -60,10 +60,14 @@ def install_probe(case, port, lease, cycle_id):
     config.write_text('X4LAN_CONFIG = {enabled=false, test_profile="45841", '
                       'x4ls_autostart="custom_creative", authority_reuse_probe=true, '
                       f'authority_control_port={port}, authority_control_lease="{lease}", authority_cycle_id="{cycle_id}"'+'}\n', encoding='ascii')
+    target = lab/'native/x4lan_net.so'
+    if net_module is not None:
+        with target.open('xb') as stream:
+            stream.write(net_module)
+        return
     compiler = shutil.which('cc')
     if not compiler:
         raise ValueError('a C compiler is needed for the existing native UDP module')
-    target = lab/'native/x4lan_net.so'
     subprocess.run([compiler, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
                     str(REPO/'src/native/net.c'), '-ldl', '-o', str(target)], check=True, capture_output=True)
 

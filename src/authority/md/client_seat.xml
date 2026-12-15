@@ -106,7 +106,8 @@
           and @$bay.dockarea.isclass.dockarea and $bay.docked.count == 1 and $bay.docked.{1} == $ship
           and @$station.isclass.station and $station.isoperational and @$station.sector.isclass.sector
           and $ship.sector == $station.sector">
-       <set_value name="$receipt" exact="'%s|%s|%s|%s|%s'.[$station.sector.macro.id,$station.idcode,$bay.seed,$bay.macro.id,$bay.dockarea.macro.id]"/>
+       <!-- A bay can have a zero seed. Keep its actual reference on this client. -->
+       <set_value name="$receipt" exact="'%s|%s|%s|%s|%s|%s'.[$station.sector.macro.id,$station.idcode,$bay.seed,$bay.macro.id,$bay.dockarea.macro.id,$bay]"/>
       </do_if>
      </do_if>
     </do_if>

@@ -36,7 +36,16 @@
        <include_actions ref="ProcessPose"/>
       </do_if>
      </do_elseif>
-     <raise_lua_event name="'X4AuthorityCompanyShipPose.Result'" param="'%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s'.[$args.$request_id,$args.$epoch,$index,$args.$generation,$action,$status,$actor,$replyframe,$x,$y,$z]"/>
+     <do_if value="@$args.$read_radar == true and ($status == 'INSPECTED' or $status == 'LOCATED' or $status == 'OBSERVED')">
+      <set_value name="$radarrange" exact="'-'"/>
+      <do_if value="@$ship.currentradarrange gt 0m">
+       <set_value name="$radarrange" exact="$ship.currentradarrange / 1m"/>
+      </do_if>
+      <raise_lua_event name="'X4AuthorityCompanyShipPose.Result'" param="'%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s'.[$args.$request_id,$args.$epoch,$index,$args.$generation,$action,$status,$actor,$replyframe,$x,$y,$z,$radarrange]"/>
+     </do_if>
+     <do_else>
+      <raise_lua_event name="'X4AuthorityCompanyShipPose.Result'" param="'%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s'.[$args.$request_id,$args.$epoch,$index,$args.$generation,$action,$status,$actor,$replyframe,$x,$y,$z]"/>
+     </do_else>
     </do_if>
    </actions>
   </cue>

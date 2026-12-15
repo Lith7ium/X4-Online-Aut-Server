@@ -19,7 +19,6 @@ from authority_recovered_registry_snapshot import receipt
 from authority.checkpoints import CHUNK, MAX_COMPRESSED, CheckpointStore
 from authority.load_messages import _pairs, _reject_constant
 from authority.company_purchase_ledger import PURCHASE_LEDGER_NAME, verify_purchase_ledger
-from authority.marker_evidence import verify_saved_marker
 
 CONTENT = 'case/home/.config/EgoSoft/X4/45841/content.xml'
 MD = 'case/extensions/x4_lan_lab/md'
@@ -79,9 +78,7 @@ def _verify(source, profile=None):
         raise ValueError('source content is not the portable test extension configuration')
     original = read_evidence(source / 'result.json', 1 << 20)
     _, evidence = verify_previous_source(store, checkpoint, profile or content.parent,
-                                         require_registry_snapshot=True)
-    verify_saved_marker(checkpoint, checkpoint.marker,
-                        script_name='X4AuthorityCheckpointMarker', cue_name='MarkerState')
+                                         require_registry_snapshot=True, require_saved_marker=True)
     if read_evidence(source / 'result.json', 1 << 20) != original:
         raise ValueError('source result changed during validation')
     result = _json(original)

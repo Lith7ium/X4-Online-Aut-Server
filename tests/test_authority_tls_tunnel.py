@@ -17,11 +17,12 @@ sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'tests'), str(ROOT / 'tools/dev')]
 
 from authority.experimental_client_session import client_connection
 from authority.experimental_tls_tunnel import (
-    _COMBAT, _CONTROL, _FILE, _MAGIC, _MOTION, _client_context, _relay,
-    create_server_context, start_client, start_server,
+    _COMBAT, _CONTROL, _CONTROL_WITH_FILE_AUTH, _FILE, _MAGIC, _MOTION, _client_context, _relay,
+    create_server_context, read_file_authorization, start_client, start_server,
 )
 from authority_recovered_tls_gateway import RecoveredTLSGateway
 from authority_windows_fixture_client import read_connection_settings
+from lockstep.launcher.joinfiles import FileService, request_line
 from test_authority_tls_tunnel_integration import TEST_CERTIFICATE, TEST_PRIVATE_KEY
 
 
@@ -76,6 +77,83 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         server = await asyncio.start_server(handler, '127.0.0.1', 0)
         self.servers.append(server)
         return server.sockets[0].getsockname()[1]
+
+    async def test_v2_file_authorization_rotates_on_restart_and_v1_still_works(self):
+        control_port = await self.endpoint(b'control:')
+        shared_key = b'a' * 32
+        first, second = '1' * 32, '2' * 32
+        offered = Path(self.temp.name) / 'save.xml.gz'
+        offered.write_bytes(b'current offered save')
+        remote_port = 0
+
+        for token in (first, second):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as host:
+                host.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                host.bind(('127.0.0.1', remote_port))
+                host.listen(8)
+                remote_port = host.getsockname()[1]
+                service = FileService(token, slots=(1,))
+                service.start()
+                try:
+                    service.offer('j1.xml.gz', offered)
+                    server = await start_server(
+                        listener=host, ssl_context=self.context, shared_key=shared_key,
+                        control_port=control_port, file_port=service.port, file_authorization=token)
+                    try:
+                        before = len(self.backend_connections)
+                        reader, writer = await asyncio.open_connection(
+                            '127.0.0.1', remote_port, ssl=_client_context())
+                        try:
+                            writer.write(_MAGIC + b'z' * 32 + bytes([_CONTROL_WITH_FILE_AUTH]))
+                            await writer.drain()
+                            self.assertEqual(await asyncio.wait_for(reader.read(192), 3), b'')
+                            self.assertEqual(len(self.backend_connections), before)
+                        finally:
+                            writer.close()
+                            await writer.wait_closed()
+
+                        for fresh in (True, False):
+                            local_control, local_file = listener(), listener()
+                            control_address, file_address = local_control.getsockname(), local_file.getsockname()
+                            client = await start_client(
+                                control_listener=local_control, file_listener=local_file,
+                                server_host='127.0.0.1', server_port=remote_port,
+                                server_fingerprint=self.fingerprint, shared_key=shared_key,
+                                fresh_file_authorization=fresh)
+                            try:
+                                def run_control():
+                                    with socket.create_connection(control_address, timeout=3) as sock:
+                                        auth = read_file_authorization(sock, 3) if fresh else None
+                                        if sock.gettimeout() != 3:
+                                            raise AssertionError('socket timeout changed')
+                                        sock.sendall(b'join')
+                                        sock.shutdown(socket.SHUT_WR)
+                                        with sock.makefile('rb') as reply:
+                                            return auth, reply.read()
+
+                                auth, reply = await asyncio.to_thread(run_control)
+                                self.assertEqual(auth, (token, 1) if fresh else None)
+                                self.assertEqual(reply, b'control:join')
+
+                                def fetch(file_token, nonce):
+                                    with socket.create_connection(file_address, timeout=3) as sock:
+                                        sock.sendall(request_line(file_token, 1, 'j1.xml.gz', nonce=nonce))
+                                        with sock.makefile('rb') as reply:
+                                            return reply.readline(), reply.read()
+
+                                header, payload = await asyncio.to_thread(
+                                    fetch, auth[0] if fresh else token, ('a' if fresh else 'b') * 16)
+                                self.assertTrue(header.startswith(b'OK|'))
+                                self.assertEqual(payload, offered.read_bytes())
+                                if token == second and fresh:
+                                    stale, _ = await asyncio.to_thread(fetch, first, 'c' * 16)
+                                    self.assertEqual(stale, b'NO|mac\n')
+                            finally:
+                                await client.close()
+                    finally:
+                        await server.close()
+                finally:
+                    await asyncio.to_thread(service.close)
 
     async def make_pair(self, *, key=b'a' * 32, fingerprint=None, max_connections=8, idle_timeout=5):
         control_port = await self.endpoint(b'control:')
@@ -431,6 +509,46 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(reader.read(), 3), b'')
         writer.close()
         await writer.wait_closed()
+
+    async def test_shutdown_during_local_close_still_closes_client_tls_writer(self):
+        from authority import experimental_tls_tunnel as tunnel
+
+        # A refused connection enters cleanup without a running relay. Stop
+        # the tunnel while its local writer is still finishing that cleanup.
+        port, _ = await self.make_pair(key=b'b' * 32)
+        client = self.tunnels[-1]
+        closing_local = asyncio.Event()
+        tls_writers = []
+        closed = []
+        open_tls = tunnel._open_client_stream
+        close_writer = tunnel._close_writer
+
+        async def record_tls(*args, **kwargs):
+            reader, writer = await open_tls(*args, **kwargs)
+            tls_writers.append(writer)
+            return reader, writer
+
+        async def block_local_close(writer):
+            if writer and writer.get_extra_info('sockname') == ('127.0.0.1', port):
+                writer.close()
+                closing_local.set()
+                await asyncio.Future()
+            closed.append(writer)
+            await close_writer(writer)
+
+        with (patch.object(tunnel, '_open_client_stream', record_tls),
+              patch.object(tunnel, '_close_writer', block_local_close)):
+            _, local = await asyncio.open_connection('127.0.0.1', port)
+            try:
+                await asyncio.wait_for(closing_local.wait(), 2)
+                await asyncio.wait_for(client.close(), 3)
+                self.assertEqual(len(tls_writers), 1)
+                self.assertIn(tls_writers[0], closed)
+            finally:
+                await close_writer(local)
+                for writer in tls_writers:
+                    if writer not in closed:
+                        await close_writer(writer)
 
     async def test_heartbeat_response_does_not_block_tls_reader_behind_writer(self):
         inbound_data_read = asyncio.Event()

@@ -1,4 +1,4 @@
-"""Bridge the existing one-shot stock undock cue to the owned provider."""
+"""Bridge serialized stock undock requests to the owned provider."""
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -141,7 +141,7 @@ function M.new(lease, net, monotonic)
         active.nonce = active.id .. '-' .. active.sequence
         local fields, actors = active.fields, active.actors
         local request = {
-            nonce=active.nonce, epoch=fields[4], index=active.index, ship_code=fields[6],
+            request_id=active.id, nonce=active.nonce, epoch=fields[4], index=active.index, ship_code=fields[6],
             sector=fields[7], station_code=fields[8], bay_seed=fields[9],
             bay_macro=fields[10], dockarea_macro=fields[11], captain_seed=fields[12],
             check_only=actors == nil,

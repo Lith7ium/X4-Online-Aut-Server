@@ -28,12 +28,14 @@ def _gate(parent, ref, value):
 def render_undock(data):
     """Expose only the already verified stock release to the private pose cue."""
     root = ET.fromstring(data)
-    readback = root.find(".//cue[@name='Readback']/actions/do_if")
-    statuses = readback.findall("set_value[@exact=\"'undocked'\"]")
-    if len(statuses) != 1:
-        raise ValueError('expected one proved berth departure')
-    readback.append(_set('State.$PoseRelease',
-                         'table[$ship=$Ship,$captain=$Captain,$avatar=$Avatar,$station=$AvatarStation,$room=$AvatarRoom]'))
+    # This standalone trial has no provider request ID. Never grant pose
+    # access from the separate path for a live pilot's departure.
+    standalone = root.findall(".//cue[@name='Readback']/actions/do_if/do_if[@value='not $HasRequestID']")
+    if len(standalone) != 1 or len(standalone[0].findall("set_value[@name='$Status'][@exact=\"'undocked'\"]")) != 1:
+        raise ValueError('expected one proved standalone berth departure')
+    standalone[0].append(_set(
+        'State.$PoseRelease',
+        'table[$ship=$Ship,$captain=$Captain,$avatar=$Avatar,$station=$AvatarStation,$room=$AvatarRoom]'))
     return ET.tostring(root, encoding='utf-8', xml_declaration=True)
 
 

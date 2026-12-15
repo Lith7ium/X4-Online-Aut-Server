@@ -7,6 +7,7 @@ import secrets
 import socket
 import time
 
+from authority.company_motion_frames import decode_npc_health_fields
 from authority.company_npc_measurement import NPC_CODE, NPC_INDEX, REGISTRY_EPOCH, NpcMeasurementIngress
 from authority.experimental_tcp_motion import check_motion_progress, motion_value
 from authority_tcp_job_client_live import socket_owner
@@ -23,6 +24,8 @@ _MODULES = ('tools/dev/authority_registry_resolve_string.lua',
             'src/authority/lua/source_motion_sampler.lua',
             'tools/dev/authority_registered_npc_source.lua')
 _MAX_AGE = 2.0
+_MOTION_BYTES = 512
+_HEALTH_BYTES = 128
 
 
 class NpcCheckpointTarget:
@@ -66,7 +69,11 @@ class NpcCheckpointTarget:
 class RegisteredNpcSource:
     """Read process-owned native samples and feed one server-owned publication."""
 
-    def __init__(self, target, *, clock=time.monotonic, trial_measurement=False):
+    def __init__(self, target, *, clock=time.monotonic, trial_measurement=False, observe_health=False):
+        if type(observe_health) is not bool:
+            raise ValueError('invalid NPC health trial setting')
+        self._observe_health = observe_health
+        self._health_samples = 0
         if type(trial_measurement) is not bool or (trial_measurement and
                 (target['epoch'], target['index'], target['code']) != (REGISTRY_EPOCH, NPC_INDEX, NPC_CODE)):
             raise ValueError('private measurement requires the confirmed MFQ-419 provider binding')
@@ -87,23 +94,48 @@ class RegisteredNpcSource:
         self._previous_poll_time = self._end_time = None
         self._longest_poll_gap = 0.0
         self._stale_samples = 0
+        self._expiry = None
         self._join_checkpoint = self._join_component = None
-        self._running_seen = False
+        self._running_window = None
+        self._paused_window = self._retired_marker = self._resume_after = None
+        self._resumptions = 0
         self._service = self._reservation_guard = self._end_reason = None
         self._samples = self._velocity_samples = 0
         self._initial_publications = []
         self._recent_publications = deque(maxlen=32)
 
+    def _pause_observation(self):
+        """Invalidate the old offer before validating a new paused-world publication."""
+        if self._running_window is None:
+            return
+        if not self._observe_health or self._service.window != self._running_window + 1:
+            return self._withdraw('motion_window_ended')
+        self._retire_publication()
+        self._paused_window = self._service.window
+        self._retired_marker = self._join_checkpoint.marker if self._join_checkpoint else None
+        self._running_window = self._resume_after = None
+        self._join_checkpoint = self._join_component = None
+        # The sampler restarts its sequence, but the X4 process and live actor must match.
+        self._previous = self._previous_poll_time = None
+
     def join_candidate(self):
-        if not self._running_seen:
+        # The synchronous join can save before the next provider poll.
+        if self._service is not None and not self._service.running and self._end_reason is None:
+            self._pause_observation()
+        if self._running_window is None and self._end_reason is None:
             return NpcCheckpointTarget(str(self.target['index']), self.target['code'])
         return None
 
     def confirm_join_checkpoint(self, checkpoint, snapshot, candidate):
         """Keep a selection only while an exact, independently verified offer backs it."""
-        if self._running_seen:
+        if self._running_window is not None or self._end_reason is not None:
             return
         self._join_checkpoint = self._join_component = None
+        if self._paused_window is not None:
+            self._resume_after = None
+            if (self._service.running or self._service.window != self._paused_window
+                    or checkpoint.marker == self._retired_marker):
+                return
         try:
             saved = candidate.confirmed(snapshot)
         except ValueError:
@@ -112,6 +144,8 @@ class RegisteredNpcSource:
                 and all(saved[key] == self.target[key] for key in ('epoch', 'index', 'code', 'owner'))):
             self._join_checkpoint = checkpoint
             self._join_component = f"[0x{int(saved['actor'], 16):x}]"
+            if self._paused_window is not None:
+                self._resume_after = self._clock()
 
     def reserved_or_unverified(self, checkpoint, reserved):
         return (self._join_checkpoint is None or self._join_checkpoint != checkpoint
@@ -154,6 +188,7 @@ class RegisteredNpcSource:
    return X4LAN_REGISTERED_NPC_SOURCE.new_x4({{
     epoch="{target['epoch']}", index={target['index']}, code="{target['code']}", owner="{target['owner']}",
     count={target['count']}, lease="{self._lease}", generation="{self._generation}",
+    observe_health={str(self._observe_health).lower()},
     nonce="{self._nonce}", lookup_nonce="{self._lookup_nonce}", save_path=cfg.authority_load_save_path,
    }}, assert(lib.open('127.0.0.1',{self._socket.getsockname()[1]})), lib.monotonic,
     function() return registry_checkpoint:admission_ready() end)
@@ -202,6 +237,9 @@ class RegisteredNpcSource:
     def _withdraw(self, reason):
         self._end_reason = reason
         self._end_time = self._clock()
+        self._retire_publication()
+
+    def _retire_publication(self):
         if self._binding is not None:
             self._service.withdraw_npc_source(self._binding)
             self._binding = None
@@ -221,6 +259,8 @@ class RegisteredNpcSource:
                                'sequence': int(sequence), 'sector_macro': sector, 'source_time': float(source),
                                'capture_time': float(capture), 'x': float(x), 'y': float(y), 'z': float(z),
                                'real_velocity': velocity})
+        if self._resume_after is not None and sample['capture_time'] <= self._resume_after:
+            return None, runtime_ref
         if self._previous is not None and sample['sequence'] <= self._previous['sequence']:
             raise ValueError('NPC source sequence regressed')
         check_motion_progress(sample, self._previous)
@@ -231,10 +271,15 @@ class RegisteredNpcSource:
             return
         service = self._service
         if not service.running:
-            if self._running_seen:
-                self._withdraw('motion_window_ended')
-            return
-        self._running_seen = True
+            return self._pause_observation()
+        if self._paused_window is not None:
+            if self._resume_after is None or service.window != self._paused_window + 1:
+                return self._withdraw('resume_checkpoint_unverified')
+            self._paused_window = None
+            self._resumptions += 1
+        if self._running_window not in (None, service.window):
+            return self._withdraw('motion_window_ended')
+        self._running_window = service.window
         now = self._clock()
         if self._previous_poll_time is not None:
             self._longest_poll_gap = max(self._longest_poll_gap, now - self._previous_poll_time)
@@ -249,7 +294,7 @@ class RegisteredNpcSource:
         samples, checked_peer = [], None
         for _ in range(32):
             try:
-                packet, peer = self._socket.recvfrom(513)
+                packet, peer = self._socket.recvfrom(_MOTION_BYTES + _HEALTH_BYTES + 1)
             except BlockingIOError:
                 break
             except OSError:
@@ -271,27 +316,45 @@ class RegisteredNpcSource:
                 fields = packet[len(self._prefix):].decode('ascii').split('|')
                 if len(fields) == 2 and fields[0] == 'END' and re.fullmatch(r'[a-z][a-z_]{0,63}', fields[1]):
                     return self._withdraw('native_' + fields[1])
-                if len(packet) > 512 or len(fields) != 16 or fields[0] != 'SAMPLE3':
+                health = None
+                if (self._observe_health and len(packet) <= _MOTION_BYTES + _HEALTH_BYTES
+                        and len(fields) == 20 and fields[0] == 'SAMPLE3H'):
+                    health = decode_npc_health_fields(fields[16:])
+                elif len(packet) > _MOTION_BYTES or len(fields) != 16 or fields[0] != 'SAMPLE3':
                     raise ValueError('invalid NPC frame')
-                sample, runtime_ref = self._decode(fields)
+                sample, runtime_ref = self._decode(fields[:16])
             except (ValueError, OverflowError):
                 return self._withdraw('invalid_native_sample')
+            if sample is None:
+                self._stale_samples += 1
+                continue
             capture = sample['capture_time']
-            if capture > self._clock():
+            received_at = self._clock()
+            if capture > received_at:
                 return self._withdraw('sample_clock_or_age_invalid')
             if self._previous is not None and capture - self._previous['capture_time'] >= _MAX_AGE:
-                return self._withdraw('source_expired')
+                self._expiry = {'cause': 'capture_gap', 'previous_sequence': self._previous['sequence'],
+                                'previous_capture': self._previous['capture_time'], 'next_sequence': sample['sequence'],
+                                'next_capture': capture, 'checked_at': received_at}
+                # Retire visibility and its generation, while retaining the native identity and sequence.
+                self._retire_publication()
+                self._stale_samples += len(samples)
+                samples.clear()
             self._previous, self._runtime_ref = sample, runtime_ref
-            samples.append(sample)
+            samples.append((sample, health))
         # A late polling tick can contain older frames followed by a current one.
         # Validate the entire sequence, but only publish captures still fresh now.
         drain_time = self._clock()
-        fresh = [sample for sample in samples if drain_time - sample['capture_time'] < _MAX_AGE]
+        fresh = [(sample, health) for sample, health in samples if drain_time - sample['capture_time'] < _MAX_AGE]
         self._stale_samples += len(samples) - len(fresh)
         if not fresh:
-            if self._previous is not None and drain_time - self._previous['capture_time'] >= _MAX_AGE:
-                self._withdraw('source_expired')
+            if (self._binding is not None and self._previous is not None
+                    and drain_time - self._previous['capture_time'] >= _MAX_AGE):
+                self._expiry = {'cause': 'no_fresh_capture', 'previous_sequence': self._previous['sequence'],
+                                'previous_capture': self._previous['capture_time'], 'checked_at': drain_time}
+                self._retire_publication()
             return
+        reacquiring = self._binding is None and self._samples > 0
         if self._binding is None:
             try:
                 self._binding = service.register_npc_source(self.target['epoch'], self.target['index'],
@@ -299,15 +362,19 @@ class RegisteredNpcSource:
             except (OSError, RuntimeError, ValueError):
                 return self._withdraw('publication_refused')
         # Keep the first pose in each sector so the service sees its no-rate baseline.
-        for original in fresh:
+        for original, health in fresh:
             sample = dict(original, generation=self._binding.generation)
+            if reacquiring:
+                sample['real_velocity'] = None
+                reacquiring = False
             try:
-                accepted = service.publish_npc_sample(self._binding, sample)
+                accepted = service.publish_npc_sample(self._binding, sample, health=health)
             except (OSError, RuntimeError, ValueError):
                 return self._withdraw('publication_rejected')
             if not accepted:
                 return self._withdraw('publication_lost')
             self._samples += 1
+            self._health_samples += int(health is not None)
             self._velocity_samples += int(sample['real_velocity'] is not None)
             if len(self._initial_publications) < 64:
                 self._initial_publications.append(sample)
@@ -320,10 +387,13 @@ class RegisteredNpcSource:
                 'join_checkpoint_id': self._join_checkpoint.checkpoint_id if self._join_checkpoint else None,
                 'samples': self._samples, 'stale_samples_discarded': self._stale_samples,
                 'longest_running_poll_gap': self._longest_poll_gap, 'end_monotonic_time': self._end_time,
-                'initial_publications': list(self._initial_publications),
+                'initial_publications': list(self._initial_publications), 'expiry': self._expiry,
                 'samples_with_velocity': self._velocity_samples, 'last_native_sample': self._previous,
                 'recent_publications': list(self._recent_publications), 'end_reason': self._end_reason}
 
+        if self._observe_health:
+            result['health_samples'] = self._health_samples
+            result['verified_resumptions'] = self._resumptions
         if self._measurement is not None:
             result['trial_measurement'] = {
                 'accepted': self._measurement.accepted,

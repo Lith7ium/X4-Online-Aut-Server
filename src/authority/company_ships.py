@@ -8,6 +8,19 @@ _SECTOR_MACRO = re.compile(r'[A-Za-z0-9_]{1,128}')
 _DISPLAY_CODE = re.compile(r'[A-Z0-9]{3}-[A-Z0-9]{3}')
 _COMPONENT = re.compile(r'\[0x([0-9a-f]+)\]')
 _DECIMAL_SEED = re.compile(r'-?[0-9]{1,20}')
+_DOCK_MACRO = re.compile(r'[a-z][a-z0-9_]{0,127}')
+
+
+@dataclass(frozen=True)
+class SavedStationBerth:
+    """Saved topology only. The bay reference is local to this checkpoint."""
+
+    station_code: str
+    dockarea_macro: str
+    bay_macro: str
+    bay_connection: str
+    bay_seed: str | None
+    bay_ref: str
 
 
 @dataclass(frozen=True)
@@ -20,6 +33,7 @@ class CompanyShip:
     name: str | None
     code: str | None
     captain_seed: str | None = None
+    saved_berth: SavedStationBerth | None = None
 
 
 @dataclass(frozen=True)
@@ -127,46 +141,117 @@ class _SavedCaptainScan:
         self._open.append((depth, element, crew, npc))
 
 
-def read_company_ship_catalogue(checkpoint, *, pump=None, include_captains=False):
+class _StationBerthScan:
+    """Recognize the direct station / dock area / bay / ship save hierarchy."""
+
+    def __init__(self):
+        self._path = {}
+
+    def observe(self, element, depth, attrs):
+        # Snapshot verification visits every opening element. A sibling
+        # overwrites the entry at its depth before any of its children.
+        self._path[depth] = element, attrs
+
+    def _parent(self, depth, kind):
+        """One component edge is encoded as component / connections / connection."""
+        element, parent = self._path.get(depth - 3, (None, {}))
+        children, _ = self._path.get(depth - 2, (None, {}))
+        link, attrs = self._path.get(depth - 1, (None, {}))
+        if (element == 'component' and parent.get('class') == kind
+                and children == 'connections' and link == 'connection'
+                and _component_ref(parent.get('id', ''))):
+            return parent, attrs.get('connection')
+        return {}, None
+
+    def berth(self, depth, ship) -> SavedStationBerth | None:
+        if ship.get('connection') != 'dock':
+            return None
+        bay, dock_link = self._parent(depth, 'dockingbay')
+        area, bay_link = self._parent(depth - 3, 'dockarea')
+        station, area_link = self._parent(depth - 6, 'station')
+        if (dock_link != 'dock' or area_link != 'modules'
+                or not bay_link or not _DOCK_MACRO.fullmatch(bay_link)
+                or not _DOCK_MACRO.fullmatch(bay.get('macro', ''))
+                or not _DOCK_MACRO.fullmatch(area.get('macro', ''))
+                or not _DISPLAY_CODE.fullmatch(station.get('code', ''))):
+            return None
+        # Some saves omit this attribute even though X4 reports zero at
+        # runtime. Absence does not prove a particular value or bay.
+        seed = bay.get('seed')
+        if seed is not None:
+            if not _DECIMAL_SEED.fullmatch(seed):
+                return None
+            number = int(seed)
+            if str(number) != seed or not -(2**63) <= number < 2**64:
+                return None
+        return SavedStationBerth(station['code'], area['macro'], bay['macro'], bay_link, seed, bay['id'])
+
+
+class CompanyShipScan:
+    """Collect a catalogue during one format-3 snapshot verification.
+
+    Pass observe to verify_join_snapshot and discard the scan on failure.
+    Catalogue-specific errors must not interrupt verification of the world.
+    """
+
+    def __init__(self, *, include_captains=False, include_berths=False):
+        self._candidates = []
+        self._sectors = []
+        self._captains = _SavedCaptainScan() if include_captains else None
+        self._berths = _StationBerthScan() if include_berths else None
+        self._error = None
+
+    def observe(self, element, depth, attrs, ship_index):
+        if self._error is not None:
+            return
+        if self._captains is not None:
+            self._captains.observe(element, depth, attrs, ship_index)
+        if self._berths is not None:
+            self._berths.observe(element, depth, attrs)
+        while self._sectors and depth <= self._sectors[-1][0]:
+            self._sectors.pop()
+        if element == 'component' and attrs.get('class') == 'sector':
+            self._sectors.append((depth, attrs.get('macro', '')))
+        if ship_index is None or attrs.get('owner') != 'player':
+            return
+        if len(self._sectors) != 1 or not _SECTOR_MACRO.fullmatch(self._sectors[0][1]):
+            self._error = 'operational company ship has no unambiguous sector macro'
+            return
+        component = _component_ref(attrs.get('id', ''))
+        if component is None:
+            self._error = 'operational company ship has no valid component reference'
+            return
+        raw_name = attrs.get('name', '').strip()
+        name = raw_name if (0 < len(raw_name) <= 128 and raw_name.isprintable()
+                            and '{' not in raw_name and '}' not in raw_name) else None
+        raw_code = attrs.get('code', '')
+        code = raw_code if _DISPLAY_CODE.fullmatch(raw_code) else None
+        berth = self._berths.berth(depth, attrs) if self._berths is not None else None
+        self._candidates.append(CompanyShip(ship_index, f'[0x{component}]', self._sectors[0][1],
+                                            name, code, saved_berth=berth))
+
+    def catalogue(self, registry_epoch):
+        """Use the epoch returned by the successful verification of this scan."""
+        if self._error is not None:
+            raise RegistryAvailabilityEvidenceError(self._error)
+        candidates = self._candidates
+        if self._captains is not None:
+            self._captains.finish_before(0)
+            seeds = self._captains.seeds
+            candidates = [replace(ship, captain_seed=seeds[ship.ship_index])
+                          if ship.ship_index in seeds else ship for ship in candidates]
+        return CompanyShipCatalogue(registry_epoch, tuple(sorted(candidates, key=lambda ship: ship.ship_index)))
+
+
+def read_company_ship_catalogue(checkpoint, *, pump=None, include_captains=False, include_berths=False):
     """Return the verified registry epoch and operational company ships.
 
     The format-3 verifier checks the checkpoint digest, available bindings and
     source registry. The caller owns separate MD marker checks. This inventory
     establishes neither current occupancy nor permission to board or steer.
     The optional captain seed identifies an unambiguous saved ship assignment.
+    Optional berth data describes only the saved station and dock structure.
     """
-    candidates = []
-    sectors = []
-
-    def observe(element, depth, attrs, ship_index):
-        while sectors and depth <= sectors[-1][0]:
-            sectors.pop()
-        if element == 'component' and attrs.get('class') == 'sector':
-            sectors.append((depth, attrs.get('macro', '')))
-        if ship_index is None or attrs.get('owner') != 'player':
-            return
-        if len(sectors) != 1 or not _SECTOR_MACRO.fullmatch(sectors[0][1]):
-            raise RegistryAvailabilityEvidenceError('operational company ship has no unambiguous sector macro')
-        raw_name = attrs.get('name', '').strip()
-        name = raw_name if (0 < len(raw_name) <= 128 and raw_name.isprintable()
-                            and '{' not in raw_name and '}' not in raw_name) else None
-        raw_code = attrs.get('code', '')
-        code = raw_code if _DISPLAY_CODE.fullmatch(raw_code) else None
-        raw_id = _COMPONENT.fullmatch(attrs['id']).group(1)
-        candidates.append(CompanyShip(ship_index, f'[0x{int(raw_id, 16):x}]', sectors[0][1], name, code))
-
-    observer = observe
-    if include_captains:
-        captains = _SavedCaptainScan()
-
-        def observe_with_captains(element, depth, attrs, ship_index):
-            observe(element, depth, attrs, ship_index)
-            captains.observe(element, depth, attrs, ship_index)
-
-        observer = observe_with_captains
-    snapshot = verify_join_snapshot(checkpoint, pump=pump, observe_universe=observer)
-    if include_captains:
-        captains.finish_before(0)
-        candidates = [replace(ship, captain_seed=captains.seeds[ship.ship_index])
-                      if ship.ship_index in captains.seeds else ship for ship in candidates]
-    return CompanyShipCatalogue(snapshot['epoch'], tuple(sorted(candidates, key=lambda ship: ship.ship_index)))
+    scan = CompanyShipScan(include_captains=include_captains, include_berths=include_berths)
+    snapshot = verify_join_snapshot(checkpoint, pump=pump, observe_universe=scan.observe)
+    return scan.catalogue(snapshot['epoch'])

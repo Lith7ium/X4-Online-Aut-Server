@@ -9,6 +9,7 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tools/dev')]
 from authority.checkpoints import CheckpointStore
+from authority.load_observations import CheckpointLoadRefused
 from lockstep.launcher import joinfiles
 import authority_download_load_live as experiment
 
@@ -50,5 +51,21 @@ class DownloadLoadTest(unittest.TestCase):
                 with self.assertRaises(ValueError):watch.poll()
             path.write_bytes(row('pause_observed',ticket));watch=experiment.ReceiptWatch(path,ticket)
             with self.assertRaises(ValueError):watch.poll()
+
+    def test_receipt_watch_rejects_checkpoint_refusal_before_load(self):
+        ticket = dict(zip(experiment.FIELDS, ('epoch', 1, 2, 3, 'checkpoint-' + 'a' * 32,
+                                              'b' * 64, 'c' * 32, 'save_009'), strict=True))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'log'
+            watch = experiment.ReceiptWatch(path, ticket)
+            path.write_bytes(experiment.TAG + b'refused|checkpoint_unreadable')
+            self.assertFalse(watch.poll())
+            with path.open('ab') as stream:
+                stream.write(b'\n')
+            with self.assertRaises(CheckpointLoadRefused) as refused:
+                watch.poll()
+            self.assertEqual(refused.exception.code, 'checkpoint_unreadable')
+            self.assertEqual(watch.stage, 0)
+
 
 if __name__=='__main__': unittest.main()

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import ssl
 import sys
 import time
@@ -18,7 +19,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT/'src'), str(ROOT/'tests')]
+sys.path[:0] = [str(ROOT/'src'), str(ROOT/'tests'), str(ROOT/'tools/dev')]
 from authority import experimental_client_connection as subject
 from authority.experimental_tls_tunnel import create_server_context, start_server
 import test_authority_experimental_local_host as host_fixture
@@ -95,6 +96,56 @@ class IndependentStageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.08)  # Let the actual host observe EOF, without claiming.
         self.assertEqual(self.fixture.world.session.players, ())
         self.assertEqual(self.fixture.world.session.ready_players, ())
+
+    async def test_same_versioned_invitation_downloads_after_tls_restart_and_token_rotation(self):
+        from authority.experimental_client_session import FileAuthorizationUnavailable, client_connection
+        from authority_client_options import read_connection_settings
+
+        await self.server.close()
+        certificate, key = self.root / 'certificate.pem', self.root / 'key.pem'
+        context = create_server_context(certificate, key)
+        invitation = self.root / 'invitation.json'
+        content = json.dumps(dict(version=2, server_host='127.0.0.1', server_port=self.server_port,
+                                  server_fingerprint=self.fingerprint, shared_key=(b'k' * 32).hex()))
+        invitation.write_text(content)
+        invitation.chmod(0o600)
+
+        def download(save_dir):
+            with client_connection(**read_connection_settings(invitation), deadline=time.monotonic() + 8,
+                                   io_timeout=2, keepalive_interval=.2) as owner:
+                bound = owner.request_offer()
+                path = owner.download(save_dir)
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), bound.offer.sha256)
+
+        def rejected_password():
+            settings = read_connection_settings(invitation)
+            settings['shared_key'] = b'?' * 32
+            with self.assertRaises(FileAuthorizationUnavailable), client_connection(
+                    **settings, deadline=time.monotonic() + 8, io_timeout=2):
+                self.fail('unexpected world access with an invalid password')
+
+        for generation, token in enumerate(('a' * 32, 'b' * 32), 1):
+            self.fixture.service.token = token
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(('127.0.0.1', self.server_port))
+            listener.listen(8)
+            server = await start_server(
+                listener=listener, ssl_context=context, shared_key=b'k' * 32,
+                control_port=self.fixture.listener.getsockname()[1],
+                file_port=self.fixture.service.port, file_authorization=token)
+            try:
+                if generation == 1:
+                    await asyncio.to_thread(rejected_password)
+                await asyncio.to_thread(download, self.root / f'fresh-download-{generation}')
+            finally:
+                await server.close()
+            self.assertEqual(invitation.read_text(), content)
+            for _ in range(50):
+                if not self.fixture.world.session.players:
+                    break
+                await asyncio.sleep(.01)
+            self.assertEqual(self.fixture.world.session.players, ())
 
     @unittest.skipUnless(HAS_PWD, 'authority_client_native is the Linux-only client (needs pwd)')
     async def test_native_staging_real_tls_simulated_load_activation_and_cleanup(self):

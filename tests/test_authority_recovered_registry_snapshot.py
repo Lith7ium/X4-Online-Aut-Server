@@ -1,4 +1,5 @@
 """Offline source and lifetime checks for opt-in format-3 server recovery."""
+import gzip
 import importlib.util
 import json
 from pathlib import Path
@@ -14,6 +15,147 @@ SPEC = importlib.util.spec_from_file_location('registry_snapshot_server',
 server = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(server)
 import authority_recovered_registry_snapshot as snapshots
+from authority_control_cycle_evidence import EvidenceError, read_cycle_evidence
+from authority import registry_availability_evidence as registry
+from authority.checkpoints import CheckpointStore
+from authority.company_ships import read_company_ship_catalogue
+from test_authority_company_ships import connections, control, npc, sector, ship
+from test_authority_registry_availability_evidence import EPOCH, RUN, build_xml
+
+
+class AdmissionCatalogueTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        directory = Path(private.name) / 'store'
+        directory.mkdir()
+        self.store = CheckpointStore(directory)
+        self.save = directory.parent / 'save.xml.gz'
+        self.log = directory.parent / 'engine.log'
+        source = SimpleNamespace(checkpoint_id='source', sha256='1' * 64, marker='c' * 32)
+        initial = dict(format=3, source_registry_checked=True, run_id=source.marker,
+                       epoch=EPOCH, issued_count=1, availability_bits='1',
+                       availability_sha256='3' * 64, operational_sha256='4' * 64, mapping_sha256='5' * 64)
+        self.source, self.initial = source, initial
+        self.state = snapshots.RegistrySnapshotState(source, initial)
+        bridge = patch.object(snapshots.bridge_gate, 'verify_bridge_observation')
+        self.bridge = bridge.start()
+        self.addCleanup(bridge.stop)
+        self.state.verify_initial(self.log)
+
+    def publish(self, macro='cluster_14_sector001_macro', *, info=b''):
+        crew = connections(npc(seed='123')) + control()
+        xml = build_xml((1,), definitions=sector(ship(crew), macro))
+        self.save.write_bytes(gzip.compress(xml.replace(b'</savegame>', info + b'</savegame>')))
+        return self.store.publish(self.save, marker=RUN)
+
+    def test_publication_checks_save_identity_on_the_existing_registry_pass(self):
+        saved = self.publish(info=b'<info><game time="154.0123"/><save name="Session 4"/></info>')
+        expected = read_cycle_evidence(self.store, saved.checkpoint_id, 'Session 4')
+        with patch.object(registry, '_parse', wraps=registry._parse) as parse:
+            result = self.state.verify_publication(saved, self.log, 'Session 4', collect_company=True)
+        self.assertEqual(result, expected)
+        self.assertEqual(parse.call_count, 3)
+        self.assertEqual(self.state.save_count, 1)
+        self.assertEqual(self.bridge.call_count, 2)
+
+    def test_publication_matches_separate_ship_scan_with_and_without_captains(self):
+        saved = self.publish(info=b'<info><game time="154"/><save name="Session 4"/></info>')
+        self.store.confirm(saved)
+        for include_captains in (False, True):
+            with self.subTest(include_captains=include_captains):
+                expected = read_company_ship_catalogue(saved, include_captains=include_captains)
+                state = snapshots.RegistrySnapshotState(self.source, self.initial,
+                                                         include_captains=include_captains)
+                state.verify_initial(self.log)
+                with patch.object(registry, '_parse', wraps=registry._parse) as parse:
+                    state.verify_publication(saved, self.log, 'Session 4', collect_company=True)
+                    for _ in range(2):
+                        self.assertEqual(state.admission_catalogue(saved, store=self.store), expected)
+                    self.assertEqual(parse.call_count, 3)
+                self.assertEqual(expected.ships[0].captain_seed, '123' if include_captains else None)
+
+    def test_invalid_publication_request_discards_previous_admission_scan(self):
+        saved = self.publish(info=b'<info><game time="154"/><save name="Session 4"/></info>')
+        self.state.verify_publication(saved, self.log, 'Session 4', collect_company=True)
+        self.assertIsNotNone(self.state._admission_scan)
+        with self.assertRaises(EvidenceError):
+            self.state.verify_publication(saved, self.log, None, collect_company=True)
+        self.assertIsNone(self.state._admission_scan)
+        self.assertEqual(self.state.save_count, 1)
+
+    def test_publication_rejects_replaced_bytes_with_the_same_identity(self):
+        info = b'<info><game time="154.0123"/><save name="Session 4"/></info>'
+        saved = self.publish(info=info)
+        # A different valid gzip with the same XML must fail the digest check.
+        original = saved.path.read_bytes()
+        replacement = gzip.compress(gzip.decompress(original), mtime=123)
+        self.assertNotEqual(original, replacement)
+        saved.path.unlink()
+        saved.path.write_bytes(replacement)
+        with self.assertRaises(registry.RegistryAvailabilityEvidenceError) as rejected:
+            self.state.verify_publication(saved, self.log, 'Session 4', collect_company=True)
+        self.assertRegex(str(rejected.exception.__cause__), 'digest')
+        self.assertEqual(self.state.latest_receipt, self.state.source_receipt)
+        self.assertIsNone(self.state._admission_scan)
+        self.assertEqual(self.bridge.call_count, 1)
+
+    def test_bad_save_identity_cannot_advance_a_registry_or_populate_an_offer(self):
+        good = b'<info><game time="1"/><save name="Session 4"/></info>'
+        for info in (b'', good + good, good.replace(b'1', b'nan'), good.replace(b'4', b'5'),
+                     good.replace(b'</info>', b'<save name="Session 4"/></info>'),
+                     b'<nested>' + good + b'</nested>'):
+            with self.subTest(info=info):
+                saved = self.publish(info=info)
+                with self.assertRaises(EvidenceError):
+                    self.state.verify_publication(saved, self.log, 'Session 4', collect_company=True)
+                self.assertEqual(self.state.save_count, 0)
+                self.assertEqual(self.state.latest_receipt, self.state.source_receipt)
+                self.assertIsNone(self.state._admission_scan)
+                self.assertEqual(self.bridge.call_count, 1)
+
+    def test_only_confirmed_unchanged_bytes_supply_captains_and_preserve_the_other_observer(self):
+        saved = self.publish()
+        observed = []
+        self.state.verify_save(saved, self.log, collect_company=True,
+                               observe_registry=lambda *row: observed.append(row[3]))
+        self.assertIn(1, observed)
+        with self.assertRaises((ValueError, OSError)):
+            self.state.admission_catalogue(saved, store=self.store)
+        self.store.confirm(saved)
+        with patch.object(snapshots, 'verify_join_snapshot', side_effect=AssertionError('reparsed')):
+            catalogue = self.state.admission_catalogue(saved, store=self.store)
+        self.assertEqual(catalogue.registry_epoch, EPOCH)
+        self.assertEqual([(s.ship_index, s.captain_seed) for s in catalogue.ships], [(1, '123')])
+        saved.path.write_bytes(b'changed after confirmation')
+        with self.assertRaisesRegex(ValueError, 'does not match manifest'):
+            self.state.admission_catalogue(saved, store=self.store)
+
+    def test_an_invalid_sector_blocks_only_admission(self):
+        saved = self.publish(macro='invalid sector')
+        self.state.verify_save(saved, self.log, collect_company=True)
+        self.store.confirm(saved)
+        with self.assertRaisesRegex(ValueError, 'unambiguous sector'):
+            self.state.admission_catalogue(saved, store=self.store)
+
+    def test_rejected_bridge_observation_cannot_provide_an_inventory(self):
+        saved = self.publish()
+        self.bridge.side_effect = ValueError('wrong observation')
+        with self.assertRaisesRegex(ValueError, 'wrong observation'):
+            self.state.verify_save(saved, self.log, collect_company=True)
+        self.assertEqual(self.state.save_count, 0)
+        with self.assertRaisesRegex(ValueError, 'no verified company scan'):
+            self.state.admission_catalogue(saved, store=self.store)
+
+    def test_another_confirmed_generation_cannot_reuse_the_scan_even_for_equal_bytes(self):
+        original = self.publish()
+        self.state.verify_save(original, self.log, collect_company=True)
+        self.store.confirm(original)
+        other = self.store.publish(self.save, marker=RUN)
+        self.store.confirm(other)
+        for checkpoint in (original, other):
+            with self.subTest(checkpoint=checkpoint), self.assertRaises(ValueError):
+                self.state.admission_catalogue(checkpoint, store=self.store)
 
 
 class ConfirmedSnapshotSourceTests(unittest.TestCase):

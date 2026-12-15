@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mdscript name="X4AuthorityNpcShieldSync" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+ <cues>
+  <cue name="State">
+   <actions><set_value name="State.$last_request" exact="0"/></actions>
+   <cues>
+    <library name="ResolveNpc" purpose="include_actions">
+     <actions>
+      <set_value name="$matched" exact="false"/>
+      <set_value name="$pilot_index" exact="__NPC_SHIELD_PILOT__"/>
+      <do_if value="md.X4AuthorityShipRegistry.State.$epoch? and md.X4AuthorityShipRegistry.State.$last?
+         and md.X4AuthorityShipRegistry.State.$ships? and md.X4AuthorityShipRegistry.State.$byship?
+         and md.X4AuthorityShipRegistry.State.$faulted? and not md.X4AuthorityShipRegistry.State.$faulted
+         and $proposal.$epoch == md.X4AuthorityShipRegistry.State.$epoch
+         and $proposal.$index == 943 and md.X4AuthorityShipRegistry.State.$last ge $pilot_index">
+       <set_value name="$own" exact="@md.X4AuthorityShipRegistry.State.$ships.{$pilot_index}"/>
+       <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{943}"/>
+       <do_if value="@$own.isclass.ship and $own.isoperational and @md.X4AuthorityShipRegistry.State.$byship.{$own} == $pilot_index
+          and $own.idcode == '__NPC_SHIELD_CODE__'
+          and $own.owner == faction.player and $own.trueowner == faction.player
+          and $own == player.controlled and $own == player.occupiedship and $own == player.container and $own == player.ship
+          and @player.sector.isclass.sector and $own.sector == player.sector and @$own.currentradarrange gt 0m">
+        <set_value name="$matched" exact="@$ship.isclass.ship and $ship.isoperational and $ship != $own
+           and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == 943
+           and $ship.idcode == 'MFQ-419' and '%s'.[$ship] == $proposal.$actor
+           and $ship.owner != null and $ship.owner != faction.player and $ship.trueowner != faction.player
+           and @$ship.pilot.isclass.npc and $ship.pilot.assignedcontrolled == $ship
+           and not $ship.dock.exists and not $ship.isinternallystored
+           and $ship.sector == player.sector and $ship.sector.macro.id == $proposal.$sector
+           and $ship.attention ge attention.visible and $ship.isphysicsready
+           and $ship.distanceto.{$own} le $own.currentradarrange
+           and $ship.hull gt 0 and $ship.hull == $proposal.$hull and $ship.maxhull == $proposal.$maxhull
+           and $ship.shield gt 0 and $ship.shield le $ship.maxshield and $ship.maxshield == $proposal.$maxshield"/>
+       </do_if>
+      </do_if>
+      <!-- NPC_SHOOTER_ONLY
+      <set_value name="$matched" exact="$matched and @$proposal.$gun_window gt 0
+         and md.X4AuthorityCompanyGunSource.State.$epoch == $proposal.$epoch
+         and md.X4AuthorityCompanyGunSource.State.$index == $pilot_index
+         and md.X4AuthorityCompanyGunSource.State.$pve_target_index == $proposal.$index
+         and md.X4AuthorityCompanyGunSource.State.$burst_enabled
+         and not md.X4AuthorityCompanyGunSource.State.$burst_open
+         and md.X4AuthorityCompanyGunSource.State.$burst_window == $proposal.$gun_window"/>
+      END_NPC_SHOOTER_ONLY -->
+     </actions>
+    </library>
+    <cue name="Command" instantiate="true" namespace="this">
+     <conditions><event_ui_triggered screen="'X4AuthorityNpcShieldSync'"/></conditions>
+     <actions>
+      <set_value name="$args" exact="event.param3"/>
+      <do_if value="typeof $args == datatype.table and @$args.$lease == '__NPC_SHIELD_LEASE__'
+         and @$args.$request ge 1 and $args.$request le 2147483647 and ($args.$request)i == $args.$request">
+       <set_value name="$status" exact="''"/>
+       <do_if value="event.param2 == 'Clear' and $args.$request ge State.$last_request">
+        <set_value name="State.$last_request" exact="$args.$request"/>
+        <remove_value name="State.$proposal"/>
+       </do_if>
+       <do_elseif value="event.param2 == 'Prepare' and $args.$request gt State.$last_request">
+        <set_value name="State.$last_request" exact="$args.$request"/>
+        <remove_value name="State.$proposal"/>
+        <set_value name="$status" exact="'prepare_rejected'"/>
+        <do_if value="typeof @$args.$generation == datatype.string and typeof @$args.$epoch == datatype.string
+           and typeof @$args.$actor == datatype.string and typeof @$args.$sector == datatype.string
+           and @$args.$window ge 1 and $args.$window le 2147483647 and ($args.$window)i == $args.$window
+           and @$args.$sequence ge 1 and $args.$sequence le 9007199254740991L and ($args.$sequence)L == $args.$sequence
+           and @$args.$index == 943 and @$args.$validity gt 0 and $args.$validity le 0.25
+           and @$args.$shield gt 0 and $args.$shield le @$args.$maxshield and $args.$maxshield le 9007199254740991L
+           and @$args.$hull gt 0 and $args.$hull le @$args.$maxhull and $args.$maxhull le 9007199254740991L">
+         <set_value name="$proposal" exact="$args"/>
+         <include_actions ref="ResolveNpc"/>
+         <do_if value="$matched">
+          <set_value name="State.$proposal" exact="$proposal"/>
+          <set_value name="State.$prepared" exact="player.age"/>
+          <set_value name="$status" exact="'prepared'"/>
+         </do_if>
+        </do_if>
+       </do_elseif>
+       <do_elseif value="event.param2 == 'Apply' and State.$proposal?
+          and $args.$request == State.$last_request and $args.$request == State.$proposal.$request
+          and @$args.$generation == State.$proposal.$generation and @$args.$window == State.$proposal.$window
+          and @$args.$sequence == State.$proposal.$sequence">
+        <set_value name="$proposal" exact="State.$proposal"/>
+        <remove_value name="State.$proposal"/>
+        <set_value name="$status" exact="'apply_rejected'"/>
+        <include_actions ref="ResolveNpc"/>
+        <do_if value="$matched and @$args.$validity gt 0 and $args.$validity le $proposal.$validity
+           and player.age ge State.$prepared and player.age lt State.$prepared + $args.$validity * 1s">
+         <do_if value="$proposal.$maxshield gt 0 and $ship.shield != $proposal.$shield">
+          <set_object_shield object="$ship" exact="100.0 * $proposal.$shield / $proposal.$maxshield"/>
+         </do_if>
+         <set_value name="$status" exact="'applied'"/>
+        </do_if>
+       </do_elseif>
+       <do_if value="$status != ''">
+        <raise_lua_event name="'X4AuthorityNpcShieldSync.Result'"
+                         param="'%s|%s|%s'.[$args.$lease,($args.$request)i,$status]"/>
+       </do_if>
+      </do_if>
+      <cancel_cue cue="this"/>
+     </actions>
+    </cue>
+   </cues>
+  </cue>
+ </cues>
+</mdscript>

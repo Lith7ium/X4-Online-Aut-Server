@@ -15,7 +15,7 @@ from lockstep.launcher import profile
 
 from .checkpoints import Checkpoint
 from .combat_capture import capture_binding, collect_hits, write_receipt
-from .company_motion_source import validate_npc_observation, validate_playback_index
+from .company_motion_source import validate_map_marker, validate_npc_observation, validate_playback_index
 from .company_npc_measurement import validate_measurement_trial
 from .company_ship_selection import reserve_company_ship
 from .experimental_client_owner import CompanyShipChoiceDenied
@@ -128,8 +128,12 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
                         require_registry_snapshot=False, select_ship=None, company_motion=False,
                         company_hull_playback_index=None, on_stage=None, company_purchases=False, company_undock_test=False, company_trade_view=False,
                         company_sales=False,
-                        play_until_exit=False, cockpit_radar_playback=False, company_fleet_orders=False, observed_npc=None,
-                        registered_npc_local_measurement=False, combat_capture=False, company_combat=False):
+                        play_until_exit=False, cockpit_radar_playback=False, cockpit_continuous_playback=False,
+                        company_fleet_orders=False, observed_npc=None, observe_npc_health=False,
+                        registered_npc_local_measurement=False, combat_capture=False, company_combat=False,
+                        company_pvp_shield_burst=False,
+                        private_map_marker=False, private_radar_placement=False, cockpit_native_velocity=False,
+                        flight_trail_trial=False, trial_motion_wake=False, failure_stats=None):
     """Stage, admit and poll one fixture, stopping its owned job on every exit.
 
     The workspace must provide prepare/view/save_dir/download_dir/guard,
@@ -140,12 +144,19 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
     callbacks must be bounded and cannot be interrupted by the deadline. No
     profile is deleted or reused here.
 
+    On failure, ``failure_stats`` receives available Company reports in memory.
+    No connection settings, session log or exception details are copied.
+
     The staged save is inspected on this same thread before launching X4.
     Its streaming reader pumps the load connection between bounded chunks.
     The saved registry header is then required in both the live and final log;
     this does not independently prove runtime actor identity.
     """
+    valid_file_authorization = ((file_token is None and file_slot is None) or
+        (type(file_token) is str and re.fullmatch(r'[0-9a-f]{32}', file_token) is not None
+         and type(file_slot) is int and 1 <= file_slot <= 8))
     if (enabled is not True or type(require_registry_snapshot) is not bool or not callable(stop_requested) or
+            (failure_stats is not None and type(failure_stats) is not dict) or
             (on_stage is not None and not callable(on_stage)) or
             type(deadline) not in (int, float) or not math.isfinite(deadline) or
             not 0 < deadline - time.monotonic() <= 3600 or
@@ -155,10 +166,9 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
             type(participant_timeout) not in (int, float) or not math.isfinite(participant_timeout) or
             not 0 < participant_timeout <= 299 or
             type(server_host) is not str or not server_host or type(server_port) is not int or
-            not 1 <= server_port <= 65535 or type(file_slot) is not int or not 1 <= file_slot <= 8 or
+            not 1 <= server_port <= 65535 or not valid_file_authorization or
             type(server_fingerprint) is not str or not re.fullmatch(r'[0-9a-f]{64}', server_fingerprint) or
             type(shared_key) is not bytes or len(shared_key) != 32 or
-            type(file_token) is not str or not re.fullmatch(r'[0-9a-f]{32}', file_token) or
             type(dll_sha256) is not str or not re.fullmatch(r'[0-9a-f]{64}', dll_sha256)):
         raise ValueError('invalid enabled fixture session configuration')
     if select_ship is not None and (not callable(select_ship) or not require_registry_snapshot):
@@ -168,6 +178,8 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
         raise ValueError('fresh Company profiles require a Company seat join without a legacy motion fixture')
     if type(company_motion) is not bool or (company_motion and (select_ship is None or motion_request is not None)):
         raise ValueError('company motion requires a seat selection and its own transport')
+    if type(trial_motion_wake) is not bool or (trial_motion_wake and not company_motion):
+        raise ValueError('movement wake trial requires company motion')
     if type(play_until_exit) is not bool or (play_until_exit and (select_ship is None or motion_request is not None)):
         raise ValueError('open-ended play requires a Company pilot')
     if type(company_fleet_orders) is not bool or (company_fleet_orders and not company_purchases):
@@ -182,18 +194,39 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
         raise ValueError('Company purchases require a verified selected seat')
     if type(combat_capture) is not bool or (combat_capture and (select_ship is None or not require_registry_snapshot)):
         raise ValueError('combat capture requires a verified selected seat')
+    if type(company_pvp_shield_burst) is not bool or (company_pvp_shield_burst and (
+            not company_combat or not cockpit_radar_playback or company_hull_playback_index is not None)):
+        raise ValueError('Company PvP shield burst requires Company combat and automatic cockpit playback')
     if type(company_combat) is not bool or (company_combat and (not company_motion or not require_registry_snapshot)):
         raise ValueError('Company combat requires Company motion and registry snapshot')
     observed_npc = validate_npc_observation(observed_npc, company_motion=company_motion,
                                             playback_index=company_hull_playback_index,
                                             cockpit_radar_playback=cockpit_radar_playback)
+    validate_map_marker(private_map_marker, company_motion=company_motion, observed_npc=observed_npc)
     validate_playback_index(company_hull_playback_index, company_motion=company_motion,
                             cockpit_radar_playback=cockpit_radar_playback)
+    if type(cockpit_continuous_playback) is not bool or (cockpit_continuous_playback and
+            (not company_motion or not cockpit_radar_playback or company_hull_playback_index is not None)):
+        raise ValueError('Company continuous playback requires automatic cockpit playback')
+    if type(flight_trail_trial) is not bool or (flight_trail_trial and not cockpit_continuous_playback):
+        raise ValueError('Company flight trail requires automatic continuous cockpit playback')
+    if type(private_radar_placement) is not bool or (private_radar_placement and (
+            not company_motion or not cockpit_radar_playback or company_hull_playback_index is not None
+            or fresh_company_profile is not True)):
+        raise ValueError('Company radar placement requires automatic cockpit playback in a fresh Company profile')
+    if type(cockpit_native_velocity) is not bool or (cockpit_native_velocity and (
+            not company_motion or not cockpit_radar_playback or company_hull_playback_index is not None
+            or fresh_company_profile is not True)):
+        raise ValueError('private cockpit native velocity requires automatic cockpit playback in a fresh Company profile')
     validate_measurement_trial(registered_npc_local_measurement, base_game_only=getattr(workspace, 'base_game_only', False),
                                observed_npc=observed_npc)
+    if type(observe_npc_health) is not bool or (observe_npc_health and (
+            getattr(workspace, 'base_game_only', False) is not True or observed_npc is None)):
+        raise ValueError('NPC health requires a registered NPC in the base game')
     validate_motion_request(motion_request, participant_timeout)
 
     outer_error = None
+    reports = {}
     try:
         workspace.prepare()
         profile_id = getattr(workspace, 'profile_id', profile.CAPTURE_PROFILE)
@@ -272,8 +305,14 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
                 if company_motion:
                     from .company_motion_source import CompanyMotionSource
                     company_source = CompanyMotionSource(playback_index=company_hull_playback_index, observed_npc=observed_npc,
+                                                        observe_npc_health=observe_npc_health,
                                                         registered_npc_local_measurement=registered_npc_local_measurement,
                                                         cockpit_radar_playback=cockpit_radar_playback,
+                                                        cockpit_continuous_playback=cockpit_continuous_playback,
+                                                        flight_trail_trial=flight_trail_trial,
+                                                        private_map_marker=private_map_marker,
+                                                        private_radar_placement=private_radar_placement,
+                                                        cockpit_native_velocity=cockpit_native_velocity,
                                                         on_stage=on_stage)
                     source_options['company_motion'] = company_source
                 if company_purchases:
@@ -294,6 +333,8 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
                     source_options['combat_capture'] = True
                 if company_combat:
                     source_options['company_combat'] = True
+                    if company_pvp_shield_burst:
+                        source_options['company_pvp_shield_burst'] = True
                 hashes = install_fixture_overlay(workspace.view, new_test_view=True, bound_offer=bound,
                     save_path=str(workspace.save_dir), participant_port=controller.sock.getsockname()[1],
                     participant_lease=controller.lease, windows_dll=windows_dll, dll_sha256=dll_sha256,
@@ -364,7 +405,8 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
                         raise RuntimeError('Company combat source process unavailable')
                     combat_sender = CompanyCombatSender(workspace.log_path, owner.combat_port,
                         owner.ship_motion_credential, epoch=registry_snapshot['epoch'], index=seat_index,
-                        log_identity=workspace.log_identity, health_bridge=health_bridge)
+                        log_identity=workspace.log_identity, health_bridge=health_bridge,
+                        pvp_shield_burst=company_pvp_shield_burst)
                 first_traffic = {
                     'samples_acknowledged': 'first_own_sample_acknowledged',
                     'snapshots_received': 'first_remote_pose_received',
@@ -386,7 +428,10 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
                         if stop:
                             break
                         poll_started = time.monotonic()
-                        if session.poll(.1):
+                        wake_reader = (company_client.wake_reader
+                                       if trial_motion_wake and company_client is not None else None)
+                        poll_options = {} if wake_reader is None else {'wake_reader': wake_reader}
+                        if session.poll(.1, **poll_options):
                             commands += 1
                         if company_client is not None:
                             company_client.poll()
@@ -398,7 +443,10 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
                         now = time.monotonic()
                         if expired():
                             raise TimeoutError('fixture session deadline expired')
-                        delay = .05 - (now - poll_started)
+                        # An incomplete log can return without entering the socket wait.
+                        # Keep a short floor on fast iterations of the guarded trial loop.
+                        minimum_iteration = .005 if wake_reader is not None else .05
+                        delay = minimum_iteration - (now - poll_started)
                         if not play_until_exit:
                             delay = min(delay, deadline - now)
                         if delay > 0:
@@ -421,25 +469,35 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
             except BaseException as error:
                 original = error
             finally:
+                # The sender returns its final report exactly once. Keep these
+                # groups separate until TLS and workspace cleanup also finish.
                 if combat_sender is not None:
                     try:
-                        combat_result = combat_sender.close()
-                        if result is not None:
-                            result['company_combat'] = combat_result
+                        reports['company_combat'] = combat_sender.close()
                     except BaseException:
                         cleanup_errors.append('Company combat sender cleanup failed')
-                if health_bridge is not None and result is not None:
-                    result['company_cockpit_health'] = health_bridge.stats()
+                collect_reports = result is not None or failure_stats is not None
+                if health_bridge is not None and collect_reports:
+                    try:
+                        reports['company_cockpit_health'] = health_bridge.stats()
+                    except BaseException as error:
+                        if original is None and not cleanup_errors:
+                            original = error
                 if company_client is not None:
                     try:
                         company_client.close()
-                        if result is not None:
-                            result['company_motion'] = company_client.stats()
-                            result['company_observer'] = company_source.observer_stats()
-                            if company_client.failure is not None:
-                                result['company_motion_failure'] = company_client.failure
+                        if result is not None and company_client.failure is not None:
+                            result['company_motion_failure'] = company_client.failure
                     except BaseException:
                         cleanup_errors.append('company motion client cleanup failed')
+                    if collect_reports:
+                        for group, read in (('company_motion', lambda: company_client.stats()),
+                                            ('company_observer', lambda: company_source.observer_stats())):
+                            try:
+                                reports[group] = read()
+                            except BaseException:
+                                if original is None and not cleanup_errors:
+                                    cleanup_errors.append('company motion client cleanup failed')
                 if company_source is not None:
                     try:
                         company_source.close()
@@ -522,7 +580,7 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
                 raise failure
             if original is not None:
                 raise original
-            result.update(owned_cleanup_confirmed=True, configuration_redacted=True)
+            result.update(reports, owned_cleanup_confirmed=True, configuration_redacted=True)
             return result
     except BaseException as error:
         outer_error = error
@@ -534,5 +592,13 @@ def run_fixture_session(*, enabled=False, workspace, server_host, server_port,
             if outer_error is not None:
                 _annotate(outer_error, 'fixture workspace cleanup failed: ' + type(cleanup_error).__name__)
             else:
-                raise FixtureCleanupError('fixture workspace cleanup failed', process_owner=None,
-                                          workspace=workspace) from cleanup_error
+                outer_error = FixtureCleanupError('fixture workspace cleanup failed', process_owner=None,
+                                                  workspace=workspace)
+                raise outer_error from cleanup_error
+        finally:
+            if outer_error is not None and failure_stats is not None:
+                try:
+                    failure_stats.update({key: value for key, value in reports.items() if type(value) is dict})
+                except BaseException:
+                    # A failed diagnostic must never replace the session error.
+                    pass

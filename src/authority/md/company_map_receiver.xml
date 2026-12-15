@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cockpit only. The local bridge authenticates the server source and
+     validates the current stream, request ID, macro tokens and station code.
+     Each row is an idempotent addition to the local player's map. -->
+<mdscript name="X4AuthorityCompanyMapReceiver" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+ <cues>
+  <cue name="Apply" instantiate="true" namespace="this">
+   <conditions>
+    <event_ui_triggered screen="'X4AuthorityCompanyMapReceiver'" control="'Apply'"/>
+   </conditions>
+   <actions>
+    <set_value name="$args" exact="event.param3"/>
+    <do_if value="typeof $args == datatype.table and typeof @$args.$request_id == datatype.string and $args.$request_id
+          and typeof @$args.$epoch == datatype.string and $args.$epoch
+          and (typeof @$args.$own).isnumeric and $args.$own ge 1 and $args.$own le 200000 and $args.$own == ($args.$own)i
+          and typeof @$args.$sector == datatype.string and $args.$sector
+          and typeof @$args.$code == datatype.string and $args.$code
+          and typeof @$args.$macro == datatype.string and $args.$macro">
+     <set_value name="$status" exact="'REFUSED'"/>
+     <set_value name="$own" exact="($args.$own)i"/>
+     <do_if value="md.X4AuthorityShipRegistry.State.$epoch? and md.X4AuthorityShipRegistry.State.$faulted?
+           and not md.X4AuthorityShipRegistry.State.$faulted and md.X4AuthorityShipRegistry.State.$epoch == $args.$epoch
+           and md.X4AuthorityShipRegistry.State.$ships? and md.X4AuthorityShipRegistry.State.$byship?
+           and md.X4AuthorityShipRegistry.State.$last? and $own le md.X4AuthorityShipRegistry.State.$last">
+      <set_value name="$seat" exact="@md.X4AuthorityShipRegistry.State.$ships.{$own}"/>
+      <do_if value="@$seat.isclass.ship and $seat.isoperational and $seat.owner == faction.player
+            and $seat == player.controlled and $seat == player.occupiedship and $seat == player.container
+            and @md.X4AuthorityShipRegistry.State.$byship.{$seat} == $own">
+       <include_actions ref="Resolve"/>
+      </do_if>
+     </do_if>
+     <raise_lua_event name="'X4AuthorityCompanyMapReceiver.Result'" param="'%s|%s|%s|%s|%s|%s|%s'.[$args.$request_id,$args.$epoch,$status,$own,$args.$sector,$args.$code,$args.$macro]"/>
+    </do_if>
+   </actions>
+  </cue>
+
+  <library name="Resolve" purpose="include_actions">
+   <actions>
+    <set_value name="$requested" exact="@macro.{$args.$sector}"/>
+    <do_if value="$requested">
+     <find_sector name="$matches" macro="$requested" multiple="true"/>
+     <do_if value="$matches.count == 1 and @$matches.{1}.isclass.sector and $matches.{1}.macro.id == $args.$sector">
+      <set_value name="$sector" exact="$matches.{1}"/>
+      <do_if value="$args.$code == '-' and $args.$macro == '-'">
+       <set_value name="$station" exact="null"/>
+       <include_actions ref="AddKnown"/>
+      </do_if>
+      <do_elseif value="$args.$code != '-' and $args.$macro != '-'">
+       <!-- Match all instances of the code before testing the macro. Even
+            two different station types sharing one code are ambiguous. -->
+       <find_station name="$local" space="$sector" multiple="true" checkoperational="false"/>
+       <set_value name="$count" exact="0"/>
+       <do_for_each name="$candidate" in="$local">
+        <do_if value="@$candidate.idcode == $args.$code">
+         <set_value name="$count" operation="add" exact="1"/>
+         <set_value name="$station" exact="$candidate"/>
+        </do_if>
+       </do_for_each>
+       <do_if value="$count == 1 and @$station.isclass.station and $station.isoperational
+             and $station.sector == $sector and $station.idcode == $args.$code and $station.macro.id == $args.$macro">
+        <include_actions ref="AddKnown"/>
+       </do_if>
+      </do_elseif>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="AddKnown" purpose="include_actions">
+   <actions>
+    <do_if value="$sector.isknown and (not $station or $station.isknown)">
+     <set_value name="$status" exact="'KNOWN'"/>
+    </do_if>
+    <do_else>
+     <set_value name="$status" exact="'UNCONFIRMED'"/>
+     <do_if value="not $sector.isknown">
+      <set_known object="$sector" known="true"/>
+     </do_if>
+     <do_if value="$sector.isknown and $station and not $station.isknown">
+      <set_known object="$station" known="true" updatesnapshot="true"/>
+     </do_if>
+     <do_if value="$sector.isknown and (not $station or $station.isknown)">
+      <set_value name="$status" exact="'APPLIED'"/>
+     </do_if>
+    </do_else>
+   </actions>
+  </library>
+ </cues>
+</mdscript>

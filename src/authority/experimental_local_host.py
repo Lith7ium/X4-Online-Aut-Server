@@ -69,7 +69,7 @@ class ExperimentalLocalHost:
         finally:
             self._busy = False
 
-    def tick(self, timeout=0, *, defer_world=False, wake_reader=None):
+    def tick(self, timeout=0, *, defer_world=False, wake_reader=None, motion_wake=None):
         """Pump sockets and dispatch at most one pending synchronous action."""
         if type(defer_world) is not bool:raise ValueError('invalid world dispatch option')
         self._check()
@@ -78,10 +78,12 @@ class ExperimentalLocalHost:
             motion = self._control._latest_motion
             if motion is not None and self._world.session.pending is not None:
                 motion.barrier(world=True)
-            if wake_reader is None:
-                self._control.poll(timeout)
-            else:
+            if motion_wake is not None:
+                self._control.poll(timeout, wake_reader=wake_reader, motion_wake=motion_wake)
+            elif wake_reader is not None:
                 self._control.poll(timeout, wake_reader=wake_reader)
+            else:
+                self._control.poll(timeout)
             pending = self._world.session.pending
             if pending is None:
                 if motion is not None and motion.world_blocked:

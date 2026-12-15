@@ -5,6 +5,7 @@ No local server/coordinator is constructed. This internal diagnostic cannot
 prove exact file consumption, gameplay, Windows operation or Internet quality.
 """
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import math
@@ -29,15 +30,18 @@ from authority.experimental_client_owner import CompanyShipChoiceDenied
 from authority.experimental_remote_load_client import SessionFull
 from authority.experimental_client_session import client_connection
 from authority.client_seat_overlay import REFUSALS
-from authority.company_motion_source import CompanyMotionSource, validate_npc_observation, validate_playback_index
-from authority.company_npc_measurement import validate_measurement_trial
+from authority.load_observations import CheckpointLoadRefused
+from authority.company_motion_source import CompanyMotionSource, validate_map_marker, validate_npc_observation, validate_playback_index
+from authority.company_npc_measurement import NPC_INDEX, validate_measurement_trial
 from authority.company_purchase_source import CompanyPurchaseSource
 from lockstep.launcher import profile as x4_profile
 import authority_client_stage as stage_cli
+from authority_client_options import validate_npc_shield_sync
 import authority_download_load_live as download
 import authority_load_live as load
 import authority_linux_company_seat as company_seat
-from authority_linux_player_namespace import command_with_private_lock
+from authority_linux_player_namespace import (command_with_private_lock, command_with_private_session_bus,
+                                              interactive_player_command, record_launcher_returncode)
 from authority_sector_pair_transfer_live import compile_net
 import authority_trusted_marked_live as marked
 from authority_two_x4_resume_live import Participant
@@ -48,6 +52,8 @@ import linux_gate_live as live
 import linux_snapshot_capture as snapshot
 
 MAX_NATIVE_BUDGET = 3600
+# Native Steam build 27093066, supported for internal authority pilot trials.
+STEAM_27093066_PILOT_SHA = 'f7e9f8f2035506d64fcefa535a72424a32cfeeb9078f529d7affe118c36e97df'
 
 
 class NativeParticipant(Participant):
@@ -117,7 +123,9 @@ def stage_offered_save(owner, new_directory, target):
     copy_to_new_slot requires the downloaded state and itself verifies the
     completed target before advancing to staged. Do not mutate its metadata
     after verification: the owner rechecks its full fingerprint at claim time.
-    X4 must not be running yet; its later read-only bind protects game writes.
+    The private game's view of the save remains read-only. For a menu join,
+    its empty save directory was mounted before launch and the Lua load gate
+    waits until the staged bytes and session descriptor are both verified.
     """
     downloaded = owner.download(new_directory)
     return owner.copy_to_new_slot(downloaded, target)
@@ -190,14 +198,24 @@ def observe_and_activate(owner, participant, watch, ticket, marker, guard, verif
     result['phase'] = 'active'
 
 
-def validate_environment(args, *, player_mode=False):
+def validate_environment(args, *, player_mode=False, menu_mode=False):
     if args.internal_native_client is not True or sys.platform != 'linux' or os.geteuid() == 0:
         raise ValueError('explicit_unprivileged_linux_opt_in_required')
     if threading.current_thread() is not threading.main_thread():
         raise ValueError('native_main_thread_required')
     out = snapshot.output_path(args.out)
     game = args.game.resolve(strict=True)
-    if live.sha(game/'X4') != live.EXE_SHA or not (game/'extensions').is_dir() or not shutil.which('bwrap'):
+    supported_images = {live.EXE_SHA}
+    if player_mode:
+        supported_images.add(STEAM_27093066_PILOT_SHA)
+    digest = live.sha(game / 'X4')
+    gog = False
+    if digest not in supported_images and player_mode and menu_mode:
+        from authority_recovered_loopback_server import GOG_EXE_SHA256, verify_provider_installation
+        if digest == GOG_EXE_SHA256:
+            gog = verify_provider_installation(game)['distribution'] == 'gog'
+    if (not shutil.which('bwrap') or
+            (not gog and (digest not in supported_images or not (game / 'extensions').is_dir()))):
         raise ValueError('pinned_game_or_namespace_unavailable')
     if not player_mode and live.x4_executables():
         raise ValueError('another_x4_running')
@@ -214,8 +232,13 @@ def validate_environment(args, *, player_mode=False):
             not 0 <= args.seed <= 0xffffffff):
         raise ValueError('invalid_native_budget')
     library = None
+    if gog:
+        from authority_provider_net_module import read_prebuilt
+        prebuilt = read_prebuilt(ROOT)
+        if prebuilt is not None:
+            library = prebuilt[0]
     if player_mode:
-        if not shutil.which('cc'):
+        if library is None and not shutil.which('cc'):
             raise ValueError('native_udp_compiler_unavailable')
     else:
         library = args.native_library.resolve(strict=True)
@@ -233,7 +256,7 @@ def validate_environment(args, *, player_mode=False):
             raise ValueError('invalid_compatibility_pin')
     user = pwd.getpwuid(os.geteuid())
     home = Path(user.pw_dir)
-    steam = live.steam_identity(home, user.pw_uid)
+    steam = None if gog else live.steam_identity(home, user.pw_uid)
     return out, game, auth.resolve(strict=True), library, user, home, steam
 
 
@@ -241,6 +264,8 @@ def error_code(error):
     """Map only known failures to fixed, credential-free diagnostic codes."""
     if isinstance(error, SessionFull):
         return SessionFull.code
+    if isinstance(error, CheckpointLoadRefused):
+        return error.code
     known_codes = {'native_client_deadline', 'owned_launcher_stopped', 'owned_x4_changed',
         'owned_x4_disappeared', 'steam_identity_changed', 'protected_configuration_changed',
         'owned_loaded_state_unconfirmed', 'no_server_control_confirmed', 'insufficient_active_budget',
@@ -260,17 +285,78 @@ def error_code(error):
     return code if code in known_codes else 'operation_failed'
 
 
+def stop_private_display(processes, release_private_display):
+    """Release our X11 context before certifying that any dependent helpers exited."""
+    try:
+        for process, started in processes:
+            if started is not None and process.poll() is None:
+                snapshot.stop_owned(process, started)
+    finally:
+        release_private_display()
+
+
 def run(args, *, playback_driver=None, player_settings=None, select_ship=None, on_admitted=None,
         company_motion=False, software_vulkan_icd=None, company_hull_playback_index=None, company_purchases=False,
-        cockpit_radar_playback=False, company_undock_test=False, company_trade_view=False, company_fleet_orders=False,
+        cockpit_radar_playback=False, cockpit_continuous_playback=False, company_undock_test=False,
+        company_trade_view=False, company_fleet_orders=False,
         company_sales=False,
         observed_npc=None, registered_npc_hold_trial=False, registered_npc_alignment_trial=False,
-        registered_npc_local_measurement=False, combat_capture=False, company_combat=False):
-    player_mode = player_settings is not None
+        registered_npc_local_measurement=False, observe_npc_health=False, sync_npc_shield=False,
+        sync_npc_shooter=False, combat_capture=False, company_combat=False,
+        company_pvp_shield_burst=False,
+        private_map_marker=False, private_radar_placement=False, cockpit_native_velocity=False,
+        flight_trail_trial=False, trial_motion_wake=False, menu_state=None, release_private_display=None,
+        trial_menu_cockpit_native_velocity_5000=False, trial_pve_target_index=None, private_cockpit_crossing=False):
+    menu_mode = menu_state is not None
+    player_mode = player_settings is not None or menu_mode
+    if menu_mode and player_settings is not None:
+        raise ValueError('choose the multiplayer menu or a connection file')
+    if release_private_display is not None and (not menu_mode or not callable(release_private_display)):
+        raise ValueError('private display release requires the owned multiplayer menu')
+    if menu_mode and combat_capture:
+        raise ValueError('the private menu trial does not enable combat capture')
+    cockpit_flight = False
+    if menu_mode:
+        import authority_menu_same_process as same_process
+
+        menu_company = same_process.MenuCompanyOptions.from_flags(
+            purchases=company_purchases, trade_view=company_trade_view, sales=company_sales,
+            fleet_orders=company_fleet_orders, undock_test=company_undock_test)
+        cockpit_flight = same_process.menu_cockpit_flight_enabled(
+            cockpit_continuous_playback, cockpit_native_velocity, flight_trail_trial)
+    if private_cockpit_crossing is not False:
+        if not menu_mode or not company_motion or company_hull_playback_index is not None or observed_npc is not None:
+            raise ValueError('private cockpit crossing requires automatic Linux menu cockpit observation')
+        same_process.validate_private_cockpit_crossing(private_cockpit_crossing, radar=cockpit_radar_playback,
+                                                      flight=cockpit_flight)
+    crossing = {'private_cockpit_crossing': True} if private_cockpit_crossing else {}
+    if (type(trial_menu_cockpit_native_velocity_5000) is not bool
+            or (trial_menu_cockpit_native_velocity_5000 and
+                not (cockpit_flight and cockpit_radar_playback and company_motion
+                     and company_hull_playback_index is None))):
+        raise ValueError('private 5000 m/s trial requires automatic Linux menu cockpit flight')
+    if trial_pve_target_index is not None:
+        if not (menu_mode and getattr(args, 'base_game_only', False) and company_combat and company_motion
+                and cockpit_radar_playback and company_hull_playback_index is None):
+            raise ValueError('PvE trial target requires base-game Linux menu combat and automatic cockpit playback')
+        same_process.validate_pve_target_index(trial_pve_target_index)
+    if menu_mode and private_map_marker and not cockpit_radar_playback:
+        raise ValueError('menu map marker requires automatic cockpit playback')
+    if menu_mode and company_combat and not cockpit_radar_playback:
+        raise ValueError('private menu Company combat requires automatic cockpit playback')
+    if menu_mode and cockpit_radar_playback and (not company_motion or company_hull_playback_index is not None):
+        raise ValueError('private menu cockpit playback requires Company motion and automatic pilot selection')
     if type(combat_capture) is not bool or (combat_capture and not player_mode):
         raise ValueError('combat capture requires a Company pilot')
     if type(company_motion) is not bool or (company_motion and not player_mode):
         raise ValueError('company motion requires player mode')
+    if type(trial_motion_wake) is not bool or (trial_motion_wake and not company_motion):
+        raise ValueError('movement wake requires Company motion')
+    if getattr(args, 'trial_native_motion_wake', False) and not (menu_mode and company_motion):
+        raise ValueError('native movement wake requires menu Company motion')
+    if type(company_pvp_shield_burst) is not bool or (company_pvp_shield_burst and (
+            not company_combat or not cockpit_radar_playback or company_hull_playback_index is not None)):
+        raise ValueError('Company PvP shield burst requires Company combat and automatic cockpit playback')
     if type(company_combat) is not bool or (company_combat and not company_motion):
         raise ValueError('Company combat requires Company motion')
     if type(company_purchases) is not bool or (company_purchases and not player_mode):
@@ -286,6 +372,15 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
     observed_npc = validate_npc_observation(observed_npc, company_motion=company_motion,
                                             playback_index=company_hull_playback_index,
                                             cockpit_radar_playback=cockpit_radar_playback)
+    validate_map_marker(private_map_marker, company_motion=company_motion, observed_npc=observed_npc)
+    requested_pilot = None if menu_mode else getattr(args, 'company_ship_index', None)
+    npc_sync_options = validate_npc_shield_sync(
+        sync_npc_shield, shooter=sync_npc_shooter, base_game_only=getattr(args, 'base_game_only', False),
+        pilot_index=requested_pilot,
+        observed_npc=observed_npc, observe_npc_health=observe_npc_health,
+        company_combat=company_combat, combat_capture=combat_capture,
+        other_npc_trial=registered_npc_hold_trial or registered_npc_alignment_trial or registered_npc_local_measurement,
+        other_shooter_trial=company_pvp_shield_burst or trial_motion_wake or company_undock_test)
     validate_measurement_trial(registered_npc_local_measurement, base_game_only=getattr(args, 'base_game_only', False),
                                observed_npc=observed_npc)
     if registered_npc_local_measurement and registered_npc_hold_trial:
@@ -297,16 +392,30 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
         raise ValueError('NPC hold trial requires the vanilla MFQ-419 observation')
     validate_playback_index(company_hull_playback_index, company_motion=company_motion,
                             cockpit_radar_playback=cockpit_radar_playback)
-    if player_mode and (not callable(select_ship) or not callable(on_admitted) or playback_driver is not None):
+    if type(private_radar_placement) is not bool or (private_radar_placement and
+            (not player_mode or not company_motion or not cockpit_radar_playback or company_hull_playback_index is not None)):
+        raise ValueError('private radar placement requires an admitted pilot and automatic cockpit observation')
+    if type(cockpit_native_velocity) is not bool or (cockpit_native_velocity and
+            (not player_mode or not company_motion or not cockpit_radar_playback or company_hull_playback_index is not None)):
+        raise ValueError('private cockpit native velocity requires an admitted pilot and automatic cockpit observation')
+    if type(cockpit_continuous_playback) is not bool or (cockpit_continuous_playback and
+            (not company_motion or not cockpit_radar_playback or company_hull_playback_index is not None)):
+        raise ValueError('Company continuous playback requires automatic cockpit playback')
+    if type(flight_trail_trial) is not bool or (flight_trail_trial and not cockpit_continuous_playback):
+        raise ValueError('Company flight trail requires automatic continuous cockpit playback')
+    if player_mode and ((not menu_mode and not callable(select_ship))
+                        or not callable(on_admitted) or playback_driver is not None):
         raise ValueError('player seat selection and admission callback required')
     if software_vulkan_icd is not None and (
-        not company_motion or args.keepalive_interval is None or not 0 < args.keepalive_interval <= 30
+        (not company_motion and not menu_mode) or args.keepalive_interval is None
+        or not 0 < args.keepalive_interval <= 30
     ):
         raise ValueError('software Vulkan requires company motion and load keepalive')
     playback_scripts = native_playback.read_config(
         getattr(args, 'internal_saved_playback_config', None), args, playback_driver)
     if player_mode:
-        out, game, auth, library, user, home, steam = validate_environment(args, player_mode=True)
+        out, game, auth, library, user, home, steam = validate_environment(
+            args, player_mode=True, menu_mode=menu_mode)
         connection_settings = player_settings
         if playback_scripts is not None or args.archived_identity_fixture is not None:
             raise ValueError('fixture diagnostics unavailable in player mode')
@@ -323,8 +432,8 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
         config_home = Path(os.environ.get('XDG_CONFIG_HOME', ''))
         if not config_home.is_absolute():
             config_home = home / '.config'
-        case_options['graphics_xml'] = x4_profile.human_graphics_xml(
-            config_home / 'EgoSoft' / 'X4', source=getattr(args, 'graphics_config', None))
+        case_options.update(x4_profile.human_pilot_options(
+            config_home / 'EgoSoft' / 'X4', source=getattr(args, 'graphics_config', None)))
     join_deadline = time.monotonic() + (MAX_NATIVE_BUDGET if args.timeout is None else args.timeout)
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     result = dict(success=False, scope='one private Linux native client; cooperative load/control; no gameplay proof',
@@ -338,10 +447,12 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
     cleanup_attempted = False
     result['phase'] = 'connect'
     stop_requested = False
+    extension = None
+    menu_context = ExitStack()
 
     def cancel(number, frame):
         nonlocal stop_requested
-        if player_mode and number == signal.SIGINT and result['phase'] == 'active':
+        if player_mode and number == signal.SIGINT and (menu_mode or result['phase'] == 'active'):
             stop_requested = True
         else:
             snapshot.cancel_capture(number, frame)
@@ -351,17 +462,101 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
             handlers[number] = signal.signal(number, cancel)
         if player_mode:
             result['phase'] = 'build_native_module'
+            prebuilt_body = library
             library = out / 'x4lan_net.so'
-            compile_net(shutil.which('cc'), library)
+            if prebuilt_body is not None:
+                library.write_bytes(prebuilt_body)
+            else:
+                compile_net(shutil.which('cc'), library)
             library_digest = live.sha(library)
             result['phase'] = 'connect'
         else:
             download.create_owned_lock(user.pw_uid, user.pw_gid, lockbox)
+        if menu_mode:
+            from authority.multiplayer_menu import MultiplayerMenu
+
+            menu_identity = None
+
+            def check_owned_game():
+                nonlocal menu_identity
+                owner_process, started = processes[0]
+                observed = download.game_identity(owner_process, started, game)
+                if observed is None:
+                    if menu_identity is not None:
+                        raise RuntimeError('owned_x4_disappeared')
+                    return None
+                if menu_identity is not None and observed != menu_identity:
+                    raise RuntimeError('owned_x4_changed')
+                if menu_identity is None and steam is None:
+                    from authority_recovered_loopback_server import GOG_EXE_SHA256
+                    if live.sha(Path('/proc') / str(observed[0]) / 'exe') != GOG_EXE_SHA256:
+                        raise RuntimeError('owned_x4_changed')
+                menu_identity = observed
+                image = (Path('/proc') / str(observed[0]) / 'exe').stat()
+                return dict(pid=observed[0], start_ticks=observed[1], exe_dev=image.st_dev, exe_ino=image.st_ino)
+
+            def owns_menu_peer(peer, port):
+                try:
+                    identity = check_owned_game() if processes else None
+                    return identity is not None and socket_owner(peer, ('127.0.0.1', port), identity)
+                except (OSError, RuntimeError, ValueError):
+                    return False
+
+            menu = menu_context.enter_context(MultiplayerMenu(menu_state, owns_menu_peer))
+            if steam is None:
+                case_options['steam'] = False
+            case, profile, binds, lock = snapshot.prepare_case(out, game, home, **case_options)
+            shutil.rmtree(case / 'extensions/x4_lan_lab')
+            extension = case / 'extensions' / same_process.EXTENSION_ID
+            shutil.copytree(ROOT / 'src/authority/extensions' / same_process.EXTENSION_ID, extension)
+            (extension / 'native').mkdir(exist_ok=True)
+            shutil.copyfile(library, extension / 'native/x4lan_net.so')
+            same_process.prepare_overlay(extension, motion_enabled=company_motion, private_map_marker=private_map_marker,
+                                         company_options=menu_company,
+                                         cockpit_flight=cockpit_flight, cockpit_radar_playback=cockpit_radar_playback,
+                                         combat_enabled=company_combat, cockpit_health_enabled=company_combat,
+                                         private_radar_placement=private_radar_placement, **crossing)
+            (extension / 'ui/controller_config.lua').write_text(
+                'return {nonce="' + menu.nonce + '",port=' + str(menu.port)
+                + ',native_session=true,save_path=' + load.lua_literal(str(profile / 'save')) + '}\n',
+                encoding='ascii')
+            content = profile / 'content.xml'
+            content.write_text(content.read_text(encoding='utf-8').replace(
+                'id="x4_lan_lab"', f'id="{same_process.EXTENSION_ID}"'), encoding='utf-8')
+            command = snapshot.command_for(case, game, binds, lock, args.display, auth, user.pw_name, args.seed,
+                                           steam=steam is not None)
+            position = command.index('--die-with-parent')
+            save_dir = str(profile / 'save')
+            command[position:position] = ['--ro-bind', save_dir, save_dir]
+            if software_vulkan_icd is not None:
+                import authority_software_vulkan
+                command = authority_software_vulkan.constrain(command, display=args.display,
+                    authorization=auth, icd=software_vulkan_icd)
+                authority_software_vulkan.verify(command, out / 'client-software-vulkan.log')
+            else:
+                command = command_with_private_lock(command, display=args.display, authorization=auth)
+                command = interactive_player_command(command)
+            command = command_with_private_session_bus(command)
+            result['phase'] = 'menu'
+            load.spawn_owned_gated(command, out / 'process.log', processes)
+            from authority_linux_menu_sessions import serve_menu_sessions
+
+            serve_menu_sessions(args, menu, extension, profile, out, processes[0][0],
+                                check_owned_game, result, lambda: stop_requested,
+                                on_admitted, motion_requested=company_motion, company_options=menu_company,
+                                cockpit_radar_playback=cockpit_radar_playback, trial_motion_wake=trial_motion_wake,
+                                combat_requested=company_combat, private_map_marker=private_map_marker,
+                                cockpit_flight=cockpit_flight, private_radar_placement=private_radar_placement,
+                                trial_native_velocity_5000=trial_menu_cockpit_native_velocity_5000,
+                                trial_pve_target_index=trial_pve_target_index, **crossing)
+            return result
         channel_options = {'motion_enabled': True} if company_motion else {}
         if company_combat:
             channel_options['combat_enabled'] = True
-        with client_connection(**connection_settings, deadline=join_deadline,
-                keepalive_interval=args.keepalive_interval, **channel_options) as owner:
+
+        connection = client_connection(**connection_settings, deadline=join_deadline,
+            keepalive_interval=args.keepalive_interval, **channel_options)
+        with connection as owner:
             try:
                 case, profile, binds, lock = snapshot.prepare_case(out, game, home, **case_options)
                 if any((profile/'save').iterdir()):
@@ -372,6 +567,8 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
                 if player_mode:
                     result['phase'] = 'choose_company_ship'
                     index = reserve_company_ship(owner, select_ship)
+                    if npc_sync_options and index != requested_pilot:
+                        raise ValueError('NPC shield sync requires the pilot selected for this trial')
                     validate_playback_index(company_hull_playback_index,
                                             company_motion=company_motion, own_index=index)
                     if company_motion:
@@ -425,11 +622,11 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
                 participant = NativeParticipant(owner, join_deadline, guard,
                     keepalive_interval=args.keepalive_interval)
                 participant.server_library = library
+                fixture_path = None
                 config = download.install_probe(case, profile, ticket)
                 participant.install(case, include_identity=False)
                 marked.install_marked_load_probe(case)
                 lab = case/'extensions/x4_lan_lab'
-                fixture_path = None
                 if args.expected_content_sha256 is not None and live.sha(profile/'content.xml') != args.expected_content_sha256:
                     raise ValueError('private_content_configuration_differs')
                 if args.archived_identity_fixture is not None:
@@ -455,12 +652,22 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
                         source_options['combat_capture'] = True
                     if company_combat:
                         source_options['company_combat'] = True
+                        if company_pvp_shield_burst:
+                            source_options['company_pvp_shield_burst'] = True
                     if company_motion:
                         company_source = CompanyMotionSource(
                             playback_index=company_hull_playback_index, observed_npc=observed_npc,
-                            cockpit_radar_playback=cockpit_radar_playback, registered_npc_hold_trial=registered_npc_hold_trial,
+                            observe_npc_health=observe_npc_health,
+                            cockpit_radar_playback=cockpit_radar_playback,
+                            cockpit_continuous_playback=cockpit_continuous_playback,
+                            flight_trail_trial=flight_trail_trial,
+                            cockpit_native_velocity=cockpit_native_velocity,
+                            private_radar_placement=private_radar_placement,
+                            private_map_marker=private_map_marker,
+                            registered_npc_hold_trial=registered_npc_hold_trial,
                             registered_npc_alignment_trial=registered_npc_alignment_trial,
-                            registered_npc_local_measurement=registered_npc_local_measurement)
+                            registered_npc_local_measurement=registered_npc_local_measurement,
+                            **npc_sync_options)
                         source_options['company_motion'] = company_source
                     if company_purchases:
                         sale_options = {'sales': True} if company_sales else {}
@@ -492,6 +699,7 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
                     authority_software_vulkan.verify(command, out/'client-software-vulkan.log')
                 if player_mode:
                     command = command_with_private_lock(command, display=args.display, authorization=auth)
+                    command = command_with_private_session_bus(command)
                 position = command.index('--die-with-parent')
                 for path in protected:
                     command[position:position] = ['--ro-bind', str(path), str(path)]
@@ -551,25 +759,36 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
                             return participant.process is not None and socket_owner(
                                 peer, company_source.socket.getsockname(), participant.process)
 
-                        credential = owner.ship_motion_credential
-                        if company_combat:
-                            health_bridge = company_source.bind_cockpit_health(credential)
-                        clock_options = {'on_clock': health_bridge.on_clock} if health_bridge is not None else {}
-                        company_client = ReconnectingCompanyMotionClient.observing(owner.motion_port,
-                            credential, company_source, validate_peer, **clock_options)
-                    if company_combat:
-                        from authority.company_combat_source import CompanyCombatSender
+                        def start_combat_sender():
+                            from authority.company_combat_source import CompanyCombatSender
 
-                        guard(full=True)
-                        combat_sender = CompanyCombatSender(seat_watch.path, owner.combat_port,
-                            owner.ship_motion_credential, epoch=seat_watch.registry_epoch, index=index,
-                            log_identity=seat_watch.log_identity, health_bridge=health_bridge)
+                            guard(full=True)
+                            target = dict(npc_shield_target=NPC_INDEX, sync_npc_shooter=True) if sync_npc_shooter else {}
+                            return CompanyCombatSender(seat_watch.path, owner.combat_port, credential,
+                                epoch=seat_watch.registry_epoch, index=index, log_identity=seat_watch.log_identity,
+                                health_bridge=health_bridge, pvp_shield_burst=company_pvp_shield_burst or sync_npc_shooter,
+                                **target)
+
+                        credential = owner.ship_motion_credential
+                        motion_options = {}
+                        if sync_npc_shooter:
+                            # Bind the receipt reader before the first NPC health snapshot.
+                            combat_sender = start_combat_sender()
+                            motion_options['npc_shooter'] = combat_sender
+                        elif company_combat:
+                            health_bridge = company_source.bind_cockpit_health(credential)
+                            motion_options['on_clock'] = health_bridge.on_clock
+                        company_client = ReconnectingCompanyMotionClient.observing(owner.motion_port,
+                            credential, company_source, validate_peer, **motion_options)
+                        if company_combat and not sync_npc_shooter:
+                            combat_sender = start_combat_sender()
                     on_admitted(index)
                     result['session_end'] = poll_player(owner, processes[0][0], guard,
-                        participant.deadline, lambda: stop_requested, company_client=company_client,
-                        seat_watch=seat_watch)
+                        participant.deadline, lambda: stop_requested, result=result, company_client=company_client,
+                        seat_watch=seat_watch, trial_motion_wake=trial_motion_wake)
                     if seat_watch.seat_status == 'controlled':
                         result['controlled_company_ship_index'] = index
+                    result['company_seat_status'] = seat_watch.seat_status
                 else:
                     active_until = time.monotonic()+args.active_seconds
                     if active_until >= join_deadline:
@@ -595,6 +814,8 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
                 raise
             finally:
                 result['phase'] = 'cleanup'
+                if player_mode and processes and not stop_requested:
+                    record_launcher_returncode(processes[0][0], result)
                 # Native ownership is fenced before owner/tunnel/thread release.
                 for number in handlers:
                     signal.signal(number, signal.SIG_IGN)
@@ -682,6 +903,8 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
                            if isinstance(error, kind)), 'other_failure')
         result.update(success=False, error_class='native_client_failed', error_type=error_type,
                       error_code=error_code(error))
+        if isinstance(error, CheckpointLoadRefused):
+            result['error_message'] = str(error)
         if any(note.endswith('cleanup_failed') for note in getattr(error, '__notes__', ())):
             cleanup_errors.append('client_connection_cleanup_failed')
         if error.args in (('client_cleanup_failed',), ('tls_cleanup_failed',)):
@@ -690,13 +913,28 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
         try:
             for number in handlers:
                 signal.signal(number, signal.SIG_IGN)
+            if menu_mode:
+                if processes and not stop_requested:
+                    record_launcher_returncode(processes[0][0], result)
+                try:
+                    menu_context.close()
+                    if extension is not None:
+                        same_process.clear_session(extension)
+                except (OSError, ValueError):
+                    cleanup_errors.append('menu_cleanup_failed')
+            if release_private_display is not None:
+                try:
+                    stop_private_display(processes, release_private_display)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    cleanup_errors.append('private_display_cleanup_failed')
             if not cleanup_attempted:
                 resources_stopped = download.stop_owned_resources([], processes, result, cleanup_errors)
-            try:
-                if live.steam_identity(home, user.pw_uid) != steam:
-                    cleanup_errors.append('steam_identity_changed')
-            except BaseException:
-                cleanup_errors.append('steam_identity_unavailable')
+            if steam is not None:
+                try:
+                    if live.steam_identity(home, user.pw_uid) != steam:
+                        cleanup_errors.append('steam_identity_changed')
+                except BaseException:
+                    cleanup_errors.append('steam_identity_unavailable')
             if lockbox:
                 download.finish_owned_lock(*lockbox[0], resources_stopped and not cleanup_errors, cleanup_errors)
             if evidence_errors:
@@ -712,26 +950,25 @@ def run(args, *, playback_driver=None, player_settings=None, select_ship=None, o
     return result
 
 
-def poll_player(owner, process, guard, deadline, stop_requested, *, company_client=None, seat_watch=None):
+def poll_player(owner, process, guard, deadline, stop_requested, *, result, company_client=None, seat_watch=None,
+                trial_motion_wake=False):
     """Serve the admitted client until its own game exits or the user leaves."""
     next_seat_check = 0
     while deadline is None or time.monotonic() < deadline:
         if stop_requested():
             return 'user_left'
-        if process.poll() == 0:
+        if record_launcher_returncode(process, result) == 0:
             return 'game_closed'
         try:
             guard()
-        except RuntimeError as error:
-            if error.args not in (('owned_x4_disappeared',), ('owned_launcher_stopped',)):
-                raise
-            try:
-                if process.wait(timeout=.25) == 0:
-                    return 'game_closed'
-            except subprocess.TimeoutExpired:
-                pass
+        except (OSError, RuntimeError) as error:
+            if record_launcher_returncode(process, result, error=error) == 0:
+                return 'game_closed'
             raise
-        owner.poll(.1)
+        if trial_motion_wake and company_client is not None:
+            owner.poll(.1, wake_reader=company_client.wake_reader)
+        else:
+            owner.poll(.1)
         if seat_watch is not None and seat_watch.seat_status == 'aboard' and time.monotonic() >= next_seat_check:
             seat_watch.poll()
             next_seat_check = time.monotonic() + .25

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<addon name="x4_authority_multiplayer_menu">
+  <environment type="menus">
+    <dependency name="ego_detailmonitor" />
+    <file name="ui/local_controller.lua" />
+    <file name="ui/multiplayer_menu.lua" />
+  </environment>
+</addon>

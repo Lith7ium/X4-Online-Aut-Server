@@ -145,16 +145,22 @@ def socket_owner(peer, destination, process, *, diagnostic=None):
         if reason:
             return reject(reason)
     wanted = 'socket:[' + inode + ']'
-    found = []
-    for fd in (proc / 'fd').iterdir():
-        try:
-            target = os.readlink(fd)
-        except FileNotFoundError:
-            continue
-        if target == wanted:
-            found.append(fd.name)
+    matching_descriptors = 0
+    directory = os.open(proc / 'fd', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # A game process can have hundreds of open files. Resolve each link
+        # relative to the same process directory for this ownership sample.
+        for name in os.listdir(directory):
+            try:
+                target = os.readlink(name, dir_fd=directory)
+            except FileNotFoundError:
+                continue
+            if target == wanted:
+                matching_descriptors += 1
+    finally:
+        os.close(directory)
     check_process(process)
-    if len(found) != 1:
+    if matching_descriptors != 1:
         return reject('process socket descriptor count differs from one')
     return True
 

@@ -141,8 +141,8 @@ released. The verifier returned 0. Its private `verified.json` in
 `.local/headless-stock-fleet/run-01/` has SHA-256
 `249511d13f9455924a7ac4bef056707b196f082d48a8dd7410d3919123d34b71`.
 
-Two native cockpit loads and stock-map actions, Fedora and a
-machine-boundary transport remain open.
+That run left two native cockpit loads and stock-map actions,
+Fedora and a machine-boundary transport open.
 
 The normal Company ship catalogue read this final checkpoint with captain
 lookup enabled. It listed BBS-493 at index 1077 with captain seed
@@ -150,3 +150,97 @@ lookup enabled. It listed BBS-493 at index 1077 with captain seed
 requires an empty order queue. While A and B remain queued, selection in
 the catalogue alone does not establish that another pilot can take over
 flight. This run only issued fleet orders.
+
+## Candidate sector-handover check, 3 December
+
+Apocca reports that moving active ship orders between simulation owners
+was one of the hardest parts of delegating a player-occupied sector.
+The two destinations and captain above give us a known starting point for
+a comparison. Record the registered ship, captain, active destination and
+waiting destination before the sector crossing, immediately after the
+handover and after reloading the server save. A completed first order may
+legitimately leave the queue. Its completion and the second order starting
+once distinguish normal progress from a lost or replayed order. Our
+existing same-sector result does not exercise that transition.
+[Apocca's account of sector handovers](https://forum.egosoft.com/viewtopic.php?p=5328224#p5328224)
+
+## Two native cockpits on Bazzite and a Fedora GOG provider, 5 December
+
+On `721386a3` two distinct native Steam cockpits on Bazzite
+each appended one stock Fleet v2 order to the same free,
+NPC-captained BBS-493 #1077 in Black Hole Sun V. The authority
+ran in a private Fedora GOG process with 12 verified llvmpipe
+workers and FSR Performance. The ordinary direct selected-seat
+route supplied the actual EST-929 #1078 and OVO-739 #1079 helms.
+The private driver invoked the mounted **Keep** and **Fly and
+Wait** map widgets. Native ownership of both helms and the
+same provider passed both release barriers.
+
+The unchanged vanilla source was
+`checkpoint-924ab73caa75491d97598b73b85de645`, SHA-256
+`2966ae73ef1c0779684fb9dbd88cb031e89f44d31f874907d8648f9e809cae28`.
+It had no explicit BBS order and retained captain seed
+`-97168325741795052`. The two actual downloads and the installed
+game files byte-matched independently archived marked offers.
+
+| Seat | Offer | Save SHA-256 |
+| --- | --- | --- |
+| EST #1078 | `1c35438cb2d346f5b39ffc6488a6da42` | `7989cba14e38cace585967ed1b6a79c0b0448efdeabb4313e06985f968f4531e` |
+| OVO #1079 | `657a95b4215e4351adf08bfaf093ba18` | `256b2a7dbbd5fa4e70360595e0efc350b1d3c2c1757ea86ff93451b5597fbccb` |
+
+The read-only evidence used a dedicated host-key-pinned SSH
+stream to the exact private recorder because Bazzite refused
+the SSHFS mount. The game used its ordinary pinned TLS
+connection. An initial setup stopped in ship selection before
+either game started when the inherited host-wide memory
+pressure guard saw 0.90% full avg10 with roughly 23 GiB
+available and unchanged swap. Both local scopes closed and the
+provider recorded zero Fleet dispatches for that setup. One
+fresh setup used the same provider after headroom and cgroup
+checks passed. The private guard tolerated an isolated
+pre-spawn global stall and retained the original strict live
+game limit.
+
+Both pilot-local BBS map queues stayed empty before and after
+the mounted callbacks and at receipt. Only the authoritative
+server queue held and saved the orders. Each request received a
+matching accepted TLS receipt. EST's accepted native queue
+readback gated OVO's release. The native target and captain
+identities remained the same in all four queue observations.
+
+| Order | Accepted native ID | Sector-relative destination in metres | After OVO's reply |
+| --- | ---: | --- | --- |
+| EST | 10423 | (50,000, 100,000, 53,505) | First, started |
+| OVO | 10525 | (75,000, 100,000, −41,495) | Second, ready |
+
+The original fixed map offsets were applied to the selected
+ship's starting sector position. The reported points are the
+actual mounted stock callback coordinates. The provider saw
+the empty queue, EST alone, then the original EST order
+followed by exactly one OVO entry.
+
+Both direct clients left normally with exit status zero and
+no owned survivors. The two private Bazzite displays closed.
+The Fedora provider completed exactly two admissions and
+published a distinct confirmed paused departure checkpoint
+`checkpoint-3bcbc15f04fb4c5b8195433c8efb01fd`, 14,245,018 bytes,
+SHA-256 `aca8bca63da8b82cf5dead86e6ce6551aff40b0869ca3fea7f8a0a1d54b4da26`,
+marker `e85b846baae48848051cf139a8358335`. The independent saved
+queue parser found both MoveWait destinations in order, the
+original captain seed, one native attempt marker per command
+and zero business ledger rows. The source copy remained
+byte-identical. Fedora stopped normally with no owned
+processes, private display, listener or established socket.
+
+This is evidence for two concurrent native selected-seat
+cockpits and an ordered saved queue across the private Linux
+LAN. Native continuation after loading this final queue remains
+untested. The current same-process in-game multiplayer menu
+lacks the purchase capability used by the direct Fleet and
+Company trade routes. The private evidence is in
+`.local/fedora-fleet-two-native.To940ren/` and
+`.local/fedora-fleet-721386a3-owner.kALugC3X/`. The full
+Bazzite verifier result has SHA-256
+`f3ef719021a0431149219bc608d4e768482c10c0197e220481612a5da56a286a`.
+The separate saved-queue parser result has SHA-256
+`2a3d4b51c1baca78359b7d9b9e481fc68530eb0bb8d3821436fd25e52e91f59e`.

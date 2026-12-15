@@ -1,5 +1,22 @@
 # Strict development checks on 25 November 2026
 
+## 27 November, combined cockpit playback and radar placement
+
+The full Linux runner at `08848d8e` discovered 6,133 tests. In
+1,087.875 seconds, 6,107 passed and 26 were skipped. The runner exited 1
+under its default skip policy. Fourteen checks require Windows, eleven need
+the original native symbol or FFI references, and one needs the released
+lane tool. The run used CPython 3.14.10, LuaJIT through Lupa 2.8 and the
+resolved stock XML references. Log SHA-256
+`0f133b9b0f4b7c093924d33f2e460091022df6fbf8f44edd96965f49fc63e871`.
+
+A follow-up reproduced velocity playback taking control after a radar
+placement lost its native confirmation. At `26692c7a` all nine tests in
+`test_authority_company_radar_placement` and
+`test_authority_company_observer_stream` passed. An uncertain placement
+keeps that ship out of native velocity playback for the rest of the
+observer session. Other pilots' ships can keep moving.
+
 ## 26 November, integrated Windows repairs and Linux regression
 
 Cobalt ran three affected modules on Windows 11 with CPython 3.11.9 at

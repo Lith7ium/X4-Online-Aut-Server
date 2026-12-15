@@ -149,3 +149,15 @@ do
  assert(not track:push({frame='a',sequence=2,source_time=2,pose={1,0,0}},1.5))
 end
 print('real motion buffer playback, measured drift and lifecycle checks passed')
+
+-- Private async crossing is never published as a synchronous native write.
+do
+ local controller,e,_,sample=rig(function(options)
+  options.private_crossing=true
+  options.write=function() return false,'pending_external' end
+ end)
+ assert(controller:push(sample(1,10),1) and controller:tick())
+ assert(#e.events==1 and e.events[1].kind=='observation' and not controller:outcome_uncertain())
+ e.now=1.1
+ assert(controller:tick() and #e.events==2 and e.events[2].kind=='observation')
+end

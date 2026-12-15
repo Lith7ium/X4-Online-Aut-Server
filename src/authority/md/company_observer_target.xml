@@ -20,7 +20,10 @@
             and md.X4AuthorityShipRegistry.State.$ships? and md.X4AuthorityShipRegistry.State.$byship?
             and md.X4AuthorityShipRegistry.State.$epoch == $args.$epoch
             and $args.$count ge 1 and $args.$count == ($args.$count)i and md.X4AuthorityShipRegistry.State.$last ge $args.$count">
-     <do_if value="@$target.isclass.ship and $target.isoperational and $target.owner == faction.player and $target != player.ship and $target != player.occupiedship and $target != player.controlled and $target != player.container">
+     <do_if value="@$target.isclass.ship and $target.isoperational and ($target.owner == faction.player
+            or ($mode == 'map' and $target.owner != null and $target.trueowner != faction.player
+                and @$target.pilot.isclass.npc and $target.pilot.assignedcontrolled == $target))
+            and $target != player.ship and $target != player.occupiedship and $target != player.controlled and $target != player.container">
       <do_if value="@$target.sector.isclass.sector and not $target.isinternallystored and ($mode == 'map' or (($mode == 'hud' or $mode == 'hudmap') and $target.sector == player.sector and $target.attention ge attention.visible and $target.isphysicsready))">
        <set_value name="$withinradar" exact="$mode != 'hudmap' or (@player.controlled.currentradarrange gt 0m and $target.distanceto.{player.controlled} le player.controlled.currentradarrange)"/>
        <set_value name="$registered" exact="@md.X4AuthorityShipRegistry.State.$byship.{$target}"/>

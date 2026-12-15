@@ -91,3 +91,45 @@ the load marker, and the launcher leaves `exact_loaded_file_proven` false.
 Windows, simultaneous independent game simulations and disconnect during
 the passenger wait still require separate evidence. Private client result
 SHA-256: `0888628af4e3215a4abb261162c16c01149e2c80c053c546ac5c6d3cc2960898`.
+
+## Captain still in the chair after resume, 15 December
+
+The private Linux menu on `4365e1e7` admitted one passenger to EST-929
+(1078) at UPV-940 in Black Hole Sun V. The Fedora GOG provider on
+`bfad7293` offered `ae415f6d685e47d1a3fcf06d4bfbe4f3`. Its saved captain
+PWC-396 occupied the seat with the default Wait order. The Bazzite client
+still had no control after 243 game seconds. Its private save directory
+rejected a diagnostic quicksave as read-only. The pilot returned to the
+title. The launcher recorded a participant guard error during the return
+and then exited normally. The last departure save
+`ef00371ff49447a291665b9b76788d02` still held 160 Cr and zero Water
+on EST-929. The ledger had zero purchases, challenges and sales.
+Station Water stock changed from 4,040 to 2,354 during this run. The
+stock difference alone cannot establish a player transaction.
+
+Two fresh local clients loaded the same offered bytes through the direct
+seat launcher. A loopback host simulated the world callbacks. A disposable
+observer logged the native seat reply, occupant, captain status, pilot
+and game time. Only the second diagnostic delayed the Get Up request.
+
+| X4 game time (approximate) | Immediate request | Delayed request |
+| --- | --- | --- |
+| 10.013 s | Passenger aboard | Passenger aboard |
+| 10.05 s | Get Up dispatched | Waiting for the game clock |
+| 10.32 s | Captain busy, no longer the active pilot, still seated | Waiting |
+| 13.08–13.09 s | Still seated | Get Up dispatched |
+| 13.35–13.36 s | Still seated | Empty chair, X4 asked to give the player control |
+| 13.63 s | Still seated | Player in the chair, control confirmed |
+
+The immediate case still reported the seated captain at 126.913 s.
+While exploring on foot the passenger lost the aboard condition at
+127.188 s. The session stopped with `CAPTAIN_CONTEXT`. The delayed client
+displayed the stock Docked menu and exited normally. The comparison
+identifies a timing dependency on this save. It does not establish a
+minimum delay or explain why X4 kept the chair occupied.
+
+In `fed5b60f` the passenger waits for three **elapsed game seconds**
+starting with the first running tick after admission. The client checks
+the passenger context again before requesting relief. An occupied seat,
+a changed captain or a protected order still blocks takeover. Selecting
+an empty ship incurs no extra wait. The direct tests used no trade driver.

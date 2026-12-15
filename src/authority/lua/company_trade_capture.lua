@@ -105,7 +105,7 @@ function M.install(o)
         end
         local attempt, orders = {}, data.orders
         active_attempt, phase = attempt, 'dispatching'
-        local sale_id, answered, early_receipt
+        local sale_id, answered, early_receipt, show_dock_balance
         local function settle(receipt)
             if active_attempt ~= attempt then return end
             if phase == 'dispatching' then
@@ -122,6 +122,7 @@ function M.install(o)
                     and exact_cents(receipt.company_balance_cents) and exact_cents(receipt.cargo_units)
                     and receipt.cargo_units <= max_integer then
                 phase = 'ready'
+                if show_dock_balance then show_dock_balance(receipt.company_balance_cents) end
                 o.notice('sale_confirmed', receipt.credited_cents, {company_balance_cents = receipt.company_balance_cents,
                     ship_code = receipt.ship_code, ware = intent.ware, cargo_units = receipt.cargo_units})
             elseif receipt.outcome == 'refused' then
@@ -141,7 +142,7 @@ function M.install(o)
             quantity = intent.quantity, price_cents = intent.price_cents, ship_code = o.ship_code,
         }, settle, displayed_total)
         completed_contexts[data], completed_orders[orders] = true, true
-        o.market_ui:consume(data)
+        show_dock_balance = o.market_ui:consume(data)
         if sent and accepted == true and type(id) == 'string' and #id == 32 and id:match('^[0-9a-f]+$') then
             sale_id, phase = id, 'pending'
             if answered then settle(early_receipt) else o.notice('sale_pending') end
@@ -157,6 +158,7 @@ function M.install(o)
     end
 
     local function confirm(...)
+        if phase == 'retired' then return end
         local data = menu.contextMenuData
         if type(data) ~= 'table' then
             if dynamic_station then o.notice('stale_identity'); return end
@@ -225,7 +227,7 @@ function M.install(o)
         local attempt = {}
         local submitted_orders = data.orders
         active_attempt, price_retry, phase = attempt, nil, 'dispatching'
-        local answered, early_receipt, awaiting_statement
+        local answered, early_receipt, awaiting_statement, show_dock_balance
         local displayed_total = market_total
             or (dynamic_station and cents(data.totalsellcost, max_exact_lua_integer)) or nil
         local function settle(receipt)
@@ -255,6 +257,7 @@ function M.install(o)
                     completed_contexts[data], completed_orders[submitted_orders] = true, true
                 end
                 if snapshot then
+                    if show_dock_balance then show_dock_balance(snapshot.company_balance_cents) end
                     o.notice('confirmed', receipt.settled_total_cents, snapshot)
                 else
                     o.notice('confirmed', receipt.settled_total_cents)
@@ -295,7 +298,7 @@ function M.install(o)
             quantity = intent.quantity, price_cents = intent.price_cents,
         }, settle, displayed_total)
         if sent and accepted == true then
-            if o.market_ui then o.market_ui:consume(data) end
+            if o.market_ui then show_dock_balance = o.market_ui:consume(data) end
             phase = 'pending'
             if answered then settle(early_receipt) else o.notice('pending') end
         else
@@ -305,13 +308,22 @@ function M.install(o)
     end
 
     menu.buttonConfirmTrade = confirm
+    local function retire()
+        -- Discard the local callback only. A sent order may already be booked.
+        -- The statement journal belongs to the original server and seat.
+        phase, active_attempt, price_retry = 'retired', nil, nil
+        local owned = menu.buttonConfirmTrade == confirm
+        if owned then menu.buttonConfirmTrade = original end
+        if o.market_ui and o.market_ui.detach and not o.market_ui:detach() then return false end
+        return owned
+    end
     return {
         market_ui = o.market_ui,
+        retire = retire,
         detach = function()
             if phase == 'dispatching' or phase == 'pending' or phase == 'reporting_price_change'
                     or menu.buttonConfirmTrade ~= confirm then return false end
-            menu.buttonConfirmTrade = original
-            return true
+            return retire()
         end,
     }
 end
@@ -447,12 +459,13 @@ function M.install_x4(o)
     local market_ui
     if o.market then
         market_ui = X4LAN_COMPANY_TRADE_VIEW_UI.install({
-            menu = o.menu, ship = ship, identity = id, read_dock = live_dock, market = o.market,
+            menu = o.menu, docked_menu = o.docked_menu, ship = ship, identity = id,
+            read_dock = live_dock, market = o.market,
             request_sale = dynamic_station and o.request_sale,
         })
         if not market_ui then return nil, 'unavailable' end
     end
-    return M.install({
+    local capture, reason = M.install({
         enabled = true, menu = o.menu, ship = ship, station = expected_station, sector = o.sector,
         market_ui = market_ui,
         dynamic_station = dynamic_station,
@@ -464,6 +477,8 @@ function M.install_x4(o)
             return type(data) == 'table' and id(data.station)
         end,
     })
+    if not capture and market_ui then market_ui:detach() end
+    return capture, reason
 end
 
 X4LAN_COMPANY_TRADE_CAPTURE = M

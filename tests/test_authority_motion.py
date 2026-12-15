@@ -1,4 +1,5 @@
 """Pure Lua motion reconstruction, without game state or network transport."""
+import csv
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ class MotionTests(unittest.TestCase):
         result = subprocess.run([LUAJIT, '-'], input=script, text=True, cwd=ROOT,
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
     def test_three_dimensional_unrelated_clocks_hold_without_prediction(self):
         self.lua(r'''
@@ -176,6 +178,148 @@ local too=M.new({delay=.05,clock_leak=0})
 assert(too:push(s(1,1,0),2));assert(too:push(s(2,1.000001,1),2.000001))
 assert(too:render(2.000001))
 local q=too:render(2.0500005);assert(q.phase=='interpolated' and q.linear_velocity==nil)
+''')
+
+    def test_native_turn_history_retains_positions_at_measured_capture_times(self):
+        fixture = ROOT / 'tests' / 'fixtures' / 'company_flight_history_turn.tsv'
+        with fixture.open(newline='') as stream:
+            native = list(csv.reader(stream, delimiter='\t'))
+        # Buffer compact order places game seconds before capture seconds.
+        points = [
+            '{' + ','.join(row[i] for i in (0, 2, 1, 3, 4, 5, 6, 7, 8)) + '}'
+            for row in native[1:]
+        ]
+        output = self.lua('local rows={' + ','.join(points) + '}\n' + r'''
+local identity = {epoch=string.rep('a',32), index=2, generation=string.rep('b',32)}
+local function live(row)
+ return {version=3, frame='sector_a', sequence=row[1], source_time=row[2], capture_time=row[3],
+         pose={row[4],row[5],row[6]}, real_rate={row[7],row[8],row[9]}}
+end
+local function run(use_history)
+ local m=M.new({clock_basis='capture_time',dimensions=3,delay=.6,clock_leak=0,
+                 history_identity=use_history and identity or nil})
+ local a,b=live(rows[1]),live(rows[5])
+ local bracket={trusted=true,epoch=identity.epoch,index=identity.index,generation=identity.generation,
+                frame=a.frame,version=3,previous_sequence=a.sequence,current_sequence=b.sequence,
+                points={rows[2],rows[3],rows[4]}}
+ assert(m:push(a,a.capture_time))
+ assert(m:push(b,b.capture_time,bracket))
+ local errors={}
+ for index=2,4 do
+  local row=rows[index]
+  local display=m:render(row[3]+.6)
+  assert(display.source_sequence==b.sequence and display.phase=='interpolated')
+  local sum=0
+  for axis=1,3 do sum=sum+(display.pose[axis]-row[axis+3])^2 end
+  errors[#errors+1]=math.sqrt(sum)
+ end
+ print(unpack(errors))
+end
+run(false)
+run(true)
+''')
+        ordinary, with_history = [list(map(float, line.split())) for line in output.splitlines()]
+        self.assertGreater(min(ordinary), 25)
+        self.assertGreater(max(ordinary), 50)
+        self.assertLess(max(with_history), 1e-7)
+
+    def test_history_changes_xyz_only_and_is_detached_after_push(self):
+        self.lua(r'''
+local identity={epoch=string.rep('a',32),index=2,generation=string.rep('b',32)}
+local function live(seq,capture,x,yaw)
+ return {version=4,frame='sector_a',sequence=seq,source_time=capture,capture_time=capture,
+         pose={x,0,0},real_rate={200,0,0},attitude={yaw=yaw,pitch=.1,roll=.2}}
+end
+local a,b=live(1,10,0,.0),live(3,10.5,100,2)
+local bracket={trusted=true,epoch=identity.epoch,index=2,generation=identity.generation,
+               version=4,frame='sector_a',previous_sequence=1,current_sequence=3,
+               points={{2,10.25,10.25,50,20,0,200,0,0}}}
+local base=M.new({clock_basis='capture_time',dimensions=3,delay=.75,horizon=5})
+local trial=M.new({clock_basis='capture_time',dimensions=3,delay=.75,horizon=5,history_identity=identity})
+identity.index=91 -- The opted-in track has a fixed, detached identity.
+for _,m in ipairs({base,trial}) do
+ assert(m:push(a,20))
+ assert(m:push(b,20.5,bracket))
+end
+bracket.points[1][5]=9000
+bracket.points[1][3]=10.49
+bracket.points={}
+local function compare(t)
+ local ordinary,improved=base:render(t),trial:render(t)
+ assert(ordinary.phase==improved.phase and ordinary.source_sequence==improved.source_sequence)
+ for _,axis in ipairs({'yaw','pitch','roll'}) do
+  assert(ordinary.attitude[axis]==improved.attitude[axis])
+ end
+ return ordinary,improved
+end
+local _,first=compare(20.75)
+assert(first.measured_velocity[1]==200 and first.velocity_sequence==1)
+local ordinary,improved=compare(20.875)
+assert(ordinary.pose[2]==0 and improved.pose[2]==10 and improved.source_sequence==3)
+ordinary,improved=compare(21)
+assert(ordinary.pose[2]==0 and improved.pose[2]==20 and improved.linear_velocity==nil)
+assert(ordinary.measured_velocity==nil and improved.velocity_sequence==2 and improved.measured_velocity[1]==200)
+improved.measured_velocity[1]=999
+local _,repeated=compare(21)
+assert(repeated.measured_velocity[1]==200)
+ordinary,improved=compare(21.125)
+assert(improved.pose[2]==10 and improved.linear_velocity[2]==-80)
+assert(not trial:push(b,22,bracket)) -- Repeating a bracket cannot refresh the newest sample.
+ordinary,improved=compare(21.5)
+assert(improved.phase=='extrapolated' and ordinary.pose[1]==improved.pose[1] and improved.pose[2]==0)
+ordinary,improved=compare(26.25)
+assert(improved.phase=='frozen' and ordinary.pose[1]==improved.pose[1])
+''')
+
+    def test_untrusted_incomplete_or_discontinuous_history_falls_back(self):
+        self.lua(r'''
+local identity={epoch=string.rep('a',32),index=2,generation=string.rep('b',32)}
+local a={version=3,frame='sector_a',sequence=1,source_time=8,capture_time=10,
+         pose={0,0,0},real_rate={200,0,0}}
+local b={version=3,frame='sector_a',sequence=4,source_time=9,capture_time=10.5,
+         pose={100,0,0},real_rate={200,0,0}}
+local function fresh()
+ return {trusted=true,epoch=identity.epoch,index=2,generation=identity.generation,
+         version=3,frame='sector_a',previous_sequence=1,current_sequence=4,
+         points={{2,8.25,10.125,25,20,0,200,0,0},{3,8.75,10.375,75,20,0,200,0,0}}}
+end
+local function run(change, missing_rate)
+ local m=M.new({clock_basis='capture_time',dimensions=3,delay=.75,teleport_distance=150,
+                 history_identity=identity})
+ local first,last={},{}
+ for k,v in pairs(a) do first[k]=v end
+ for k,v in pairs(b) do last[k]=v end
+ if missing_rate=='first' then first.real_rate=nil end
+ if missing_rate=='last' then last.real_rate=nil end
+ local candidate=fresh()
+ if change then change(candidate) end
+ assert(m:push(first,20))
+ local ok,why=m:push(last,20.5,candidate)
+ assert(ok and why=='append')
+ return m:render(21).pose[2]
+end
+assert(run()==20)
+for _,change in ipairs({
+ function(h) h.trusted=false end,
+ function(h) h.epoch=string.rep('c',32) end,
+ function(h) h.generation=string.rep('c',32) end,
+ function(h) h.index=3 end,
+ function(h) h.version=4 end,
+ function(h) h.frame='sector_b' end,
+ function(h) h.previous_sequence=2 end,
+ function(h) h.current_sequence=5 end,
+ function(h) table.remove(h.points) end,
+ function(h) h.points[2][1]=4 end,
+ function(h) h.points[2][3]=h.points[1][3] end,
+ function(h) h.points[1][3]=10 end,
+ function(h) h.points[2][3]=10.6 end,
+ function(h) h.points[2][2]=8.1 end,
+ function(h) h.points[2][2]=9.1 end,
+ function(h) h.points[1][7]=nil end,
+ function(h) h.points[1][5]=400 end,
+ function(h) h.points[1].attitude={yaw=1} end,
+}) do assert(run(change)==0) end
+assert(run(nil,'first')==0 and run(nil,'last')==0)
 ''')
 
 

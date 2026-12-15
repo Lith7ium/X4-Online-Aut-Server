@@ -27,12 +27,13 @@ from authority.checkpoints import CheckpointStore
 from authority.save_transfer import SaveOffers, receive
 from authority.world import WorldCoordinator
 from lockstep.launcher import extension, joinfiles
+from authority.load_observations import LOAD_TAG, load_receipt_payload
 import authority_load_live as base
 import linux_gate_live as live
 import linux_snapshot_capture as snapshot
 
 FIELDS=('world_epoch','connection_handle','baseline_id','load_generation','checkpoint_id','sha256','attempt_id','slot')
-TAG=b'[X4LAN] AUTH_DOWNLOAD_LOAD '
+TAG=LOAD_TAG
 
 class ReceiptWatch(base.LoadWatch):
     def __init__(self,path,ticket):
@@ -56,7 +57,7 @@ class ReceiptWatch(base.LoadWatch):
                 for line in lines:
                     if len(line)>self.MAX_LINE: raise ValueError('receipt line too long')
                     if TAG not in line: continue
-                    row=line.split(TAG,1)[1].strip()
+                    row=load_receipt_payload(line)
                     if self.stage>=2 or row!=self.expected[self.stage]:
                         raise ValueError('unexpected, duplicate, or mismatched receipt')
                     self.stage+=1
@@ -118,7 +119,7 @@ def game_identity(proc,started,game):
 def _discover_game_identity(proc,started,game):
     if proc.poll() is not None or live.start_ticks(proc.pid)!=started: raise RuntimeError('owned launcher changed')
     identities=[]
-    for pid in snapshot.owned_group_members(proc.pid,started):
+    for pid in snapshot.live_group_members(proc.pid,started):
         try:
             if os.path.samefile(f'/proc/{pid}/exe',game/'X4'): identities.append((pid,live.start_ticks(pid)))
         except (OSError,ValueError): continue

@@ -83,7 +83,8 @@ class JobDescriptorTest(unittest.TestCase):
                          ['$ship.velocity', '$ship.relativerotation.{$ship.sector}',
                           '$ship.relativeposition.{$ship.sector}'])
         message = diagnostic.find('debug_text').get('text')
-        for label in ('seq=', 'age_s=', 'local_mps=', 'right=', 'up=', 'forward=', 'sector_m='):
+        for label in ('seq=', 'age_s=', 'local_mps=', 'right=', 'up=', 'forward=', 'sector_m=',
+                      'actor=', 'sector=', 'sector_macro='):
             self.assertIn(label, message)
         for field in ('request_id', 'lease', 'nonce'):
             self.assertNotIn(field, message)

@@ -17,6 +17,7 @@ from .company_ships import CompanyShip, CompanyShipCatalogue, read_company_ship_
 from .experimental_load_session import ExperimentalLoadSession
 from .experimental_client_load import HonestClientLoadClaim
 from .load_messages import MAX_INTEGER, Offer, Receipt
+from .local_control_bridge import LocalControlBridge
 from .marker_evidence import verify_saved_marker
 
 _MARKER = re.compile(r'[0-9a-f]{32}\Z')
@@ -66,7 +67,7 @@ class TrustedMarkerLoadSession:
     operations and retire or safely settle the coordinator and offer service.
     """
     def __init__(self, world, *, enabled=False, marker_script='X4AuthorityCheckpointMarker',
-                 company_ship_reader=None, require_company_ship=False):
+                 company_ship_reader=None, require_company_ship=False, pilot_ship_filter=None):
         if enabled is not True:
             raise ValueError('trusted marker session requires explicit opt-in')
         if marker_script not in ('X4AuthorityCheckpointMarker', 'X4AuthorityPlayerFixtureMarker'):
@@ -79,11 +80,18 @@ class TrustedMarkerLoadSession:
         self._next_peer = 1
         self._failed = False
         self._marker_script = marker_script
+        # The provider wraps the engine in a process guard after construction.
+        # Keep the original local publisher solely for checking its XML proof.
+        publisher = getattr(world, '_engine', None)
+        self._local_publisher = publisher if type(publisher) is LocalControlBridge else None
         self._verified_marker_checkpoint = None
         if company_ship_reader is not None and not callable(company_ship_reader):
             raise ValueError('company ship reader must be callable')
         if type(require_company_ship) is not bool:
             raise ValueError('invalid company ship admission policy')
+        if pilot_ship_filter is not None and (not require_company_ship or not callable(pilot_ship_filter)):
+            raise ValueError('pilot ship filter requires company ship admission and a callable')
+        self._pilot_ship_filter = pilot_ship_filter
         self._require_company_ship = require_company_ship
         self._company_ship_reader = company_ship_reader
         self._ship_catalog = None
@@ -150,7 +158,13 @@ class TrustedMarkerLoadSession:
                 # latest_marked_confirmed() has just re-hashed the saved bytes.
                 # Reuse the XML marker proof only for that exact generation.
                 if checkpoint != self._verified_marker_checkpoint:
-                    if verify_saved_marker(checkpoint, checkpoint.marker,
+                    # Only our local publisher performs this exact check before
+                    # acknowledging the save. Other engines still parse the XML.
+                    verified = (
+                        self._local_publisher is not None
+                        and self._local_publisher.verified_publication_marker(checkpoint, self._marker_script)
+                    )
+                    if not verified and verify_saved_marker(checkpoint, checkpoint.marker,
                             script_name=self._marker_script, cue_name='MarkerState') is not True:
                         raise ValueError('checkpoint marker not verified')
                     self._verified_marker_checkpoint = checkpoint
@@ -210,10 +224,14 @@ class TrustedMarkerLoadSession:
         occupied = self._reserved_ships(checkpoint, except_peer=peer)
         occupied_indices = {ship.ship_index for ship in occupied}
         occupied_components = {ship.component_ref for ship in occupied}
-        _, ships, indices, _ = self._ship_catalog
+        _, ships, indices, epoch = self._ship_catalog
         admitted = self._admitted_ships.get(peer)
         for offset in range(bisect_right(indices, after_index), len(ships)):
             ship = ships[offset]
+            # Apply the same rule to pages and direct reservations. Fleet
+            # orders and the simulation still use the full saved catalogue.
+            if self._pilot_ship_filter is not None and not self._pilot_ship_filter(epoch, ship):
+                continue
             if admitted is not None and (ship.ship_index, ship.component_ref) != (
                     admitted.ship_index, admitted.component_ref):
                 continue

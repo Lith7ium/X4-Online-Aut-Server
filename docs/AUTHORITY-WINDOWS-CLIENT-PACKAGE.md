@@ -5,14 +5,15 @@ server. A run observes the join, checkpoint, and participant control. Company
 ship selection requires a matching server and client revision. The package is
 for internal diagnostic trials.
 
-## Start from a fresh clone
+## Prepare the Windows source checkout
 
-Use Git, Python 3.11 or later, and Zig 0.15.2. In PowerShell, clone the
-active branch and run the offline native-builder checks.
+Use Git, Python 3.11 or later, and Zig 0.15.2. Open PowerShell in the
+organizer-supplied checkout for this trial. Compare the commit printed below
+with the organizer's revision, then run the offline native-builder checks.
+The menu revision contains `X4 Multiplayer.cmd` at the repository root.
 
 ```powershell
-git clone --branch test/base-game-two-pilots-20261124 https://github.com/Lith7ium/X4-Online-Aut-Server.git
-Set-Location X4-Online-Aut-Server
+git rev-parse HEAD
 python -m unittest discover -s tests -p test_native_build_output.py
 ```
 
@@ -38,21 +39,122 @@ two corresponding source digests. Otherwise the operator supplies a verified
 current-source build when running the package. The ZIP reads committed Git
 blobs, so checkout line-ending conversion does not change its inputs. The ZIP
 records the source commit and the DLL provenance when bundled. Share the
-printed ZIP SHA-256 and the server's private `connection.json` with the tester
-through a trusted channel. The connection file is an external input.
+printed ZIP SHA-256 with the tester. For the in-game menu, supply the host,
+port and expected certificate fingerprint. Invitation-based diagnostics also
+require the server's private `connection.json` through a trusted channel.
 The package uses the tester's installed X4, Steam, and Python.
 
 ## Run on Windows
 
+For the base-game Multiplayer menu, double-click **X4 Multiplayer.cmd**
+in the extracted internal kit that includes the verified network DLL.
+Follow [START-HERE.txt](../START-HERE.txt). The PowerShell commands below
+remain available for invitation-based and other diagnostics.
+
+In this checkout, `Join-Pilot.ps1` accepts `-MenuCockpitFlight`,
+`-MenuMapMarker` and `-MenuCombat` for the corresponding internal menu
+trials. With a compatible provider, `-MenuCombat` enables PvP gun reports
+and incoming shield and hull updates in the cockpit. Native Windows
+verification of cockpit damage readback is pending. The native two-pilot
+menu flight has been verified on Linux.
+[Menu trial options](AUTHORITY-NATIVE-CLIENT.md#start-from-the-multiplayer-menu)
+
+For the internal radar trial, add `-CompanyRadarPlacement` to
+`-MenuCockpitFlight`. It allows a first visible position correction after
+a verified sector crossing. The provider needs the radar-contact,
+Company-position and flight-trail options described in the
+[Linux menu guide](AUTHORITY-NATIVE-CLIENT.md#start-from-the-multiplayer-menu).
+Native Windows verification of this gate crossing is pending.
+
+With `-MenuCockpitFlight`, a visible pilot can also jump to a fresh server
+position when playback starts or resumes in the same zone. The client
+checks the pilot, radar range and resulting position before following
+the reported velocity. This recovery still needs an in-game Windows test.
+
+For a round trip on the development checkout, use
+`.\Join-Pilot.ps1 -TrialMenuTravel`. This includes the radar trial and
+renews the observed route when a pilot returns to a sector. It requires
+a compatible [travel server](AUTHORITY-NATIVE-CLIENT.md#start-from-the-multiplayer-menu).
+Earlier Windows kits may lack this switch. The Linux rejoin used this
+configuration. A native Windows round trip is pending.
+
+On a private server running `--trial-coalesced-return`, the matching
+development launcher also accepts
+`.\Join-Pilot.ps1 -TrialMenuTravel -TrialCoalescedReturn`. Use both
+switches to test a return when the pilot observed a short visit to
+another sector but its positions never reached the server.
+
+For [shared Company controls](AUTHORITY-NATIVE-CLIENT.md#shared-company-controls-on-a-private-test-world),
+add `-TrialMenuCompany` to the menu launcher. This requests server-backed
+trade, sales, fleet orders and confirmed undocking in one session.
+Use a matching private provider and test save. Windows gameplay with
+this combination still needs verification.
+
+### Join the two-pilot flight and shield trial on Steam build 27093066
+
+Extract the organizer's matching kit with its bundled, verified network DLL.
+Start Steam, close X4 and open PowerShell in the folder containing
+`Join-Pilot.ps1`. Run
+
+```powershell
+.\Join-Pilot.ps1 -StockSteamBuild 27093066 -MenuCockpitFlight -CompanyRadarPlacement -MenuCombat -TrialShieldPreview
+```
+
+Open **Multiplayer** in X4. Enter the server address and port and supply
+the password if the host set one. Compare the fingerprint with the one
+from the organizer before trusting the server. Choose a free Company ship.
+
+For a saved server, choose **Open**, enter the password again and choose
+**Connect**. To remove an address, choose **Open**, **Delete Server**, then
+**Confirm Delete**. The client keeps the certificate fingerprint so it can
+still warn if the server identity changes.
+
+If **Multiplayer disconnected** appears, stop playing that local copy.
+Choose **Return to Start Menu** and rejoin through **Multiplayer**.
+While a sync or connection check is pending, keep X4 visible. The client
+can only display the warning when X4 is processing interface updates.
+
+The host must enable radar contact and position writing for arrivals, flight
+trails for cockpit playback, and the two-pilot shield-burst and shield-preview
+trials for provisional shield feedback. A Windows operator still needs to
+verify the complete sequence over the internet. Use **Return to Start Menu**
+to leave and **Exit to Desktop** to close X4. The launch report records the
+verified executable hash and the number of admitted sessions.
+
+### Other internal trials
+
+For the isolated one-pilot NPC salvo trial, run
+`.\Join-Pilot.ps1 -MenuCombat -TrialPveTargetIndex 943`. Use the registry
+index supplied by the host for that world. In the MFQ-419 test save it is
+943. Select the corresponding visible ship in the cockpit and fire the stock
+Bolt Repeater. The provider must have the ordered-hit and NPC shield-salvo
+trials enabled for that ship. A native Windows firing test is still pending.
+
+For an internal Windows timing comparison, run
+`.\Join-Pilot.ps1 -MenuCockpitFlight -TrialMotionWake` against a provider
+started with `--flight-trail-trial`. The optional switch lets motion
+traffic wake the client between its regular polls. Omit it for the
+100 ms polling baseline.
+The private `-TrialNativeMotionWake` switch additionally wakes on the
+verified cockpit's local movement socket. Use it independently of
+`-TrialMotionWake` in an in-game menu session with Company motion.
+
 Extract the ZIP and open PowerShell in `x4-authority-windows-diagnostic`.
-Use Python 3.11+, running Steam, the pinned Windows X4 9.00 build, and the
-server's private `connection.json`. Close X4 first. The launcher checks the
-game executable and requires the actual `Documents\Egosoft\X4` root to exist.
+Use Python 3.11+, running Steam, the pinned Windows executable from Steam
+build 23660954, and the server's private `connection.json`. Close X4 first.
+The 9.00 version label alone is insufficient. If the launcher rejects
+`X4.exe`, give the installed size and SHA-256 it reports to the test organizer
+so they can identify a matching kit. The actual `Documents\Egosoft\X4` root
+must already exist.
 By default it creates profile `45841` and stops if that path already exists.
 
-For a Company pilot with an existing test profile, invoke the packaged
-`tools\run_authority_windows_client.ps1` directly. Add `-FreshCompanyProfile`
-to your normal Company flight command. It creates the first unused launcher
+If X4 reports `checkpoint_extensions_unavailable` after the download, check
+which DLCs the hosted world requires. The base-game flight uses the bundled
+four-fighter checkpoint. A world saved with required DLCs can have the same
+9.00 version and still be unavailable to a base-game pilot.
+
+For a Company pilot using the advanced launcher, add `-FreshCompanyProfile`
+to the flight command. It creates the first unused launcher
 profile, starting with `45841` and then checking the reserved Company test
 IDs. Occupied profiles can stay in place. The run report records the selected
 `profile_id`. If every reserved slot is occupied, setup stops before joining.
@@ -82,7 +184,20 @@ a datagram with the expected prefix, an X4-owned sender, and a valid pose
 for the selected ship. `first_own_sample_acknowledged` records the server's first
 acknowledgment of a local movement sample. `first_remote_pose_received`
 records an incoming pose for another ship in the selected view. The final
-JSON includes `confirmed_stages` on success and on failure.
+console JSON includes `confirmed_stages` on success and on failure.
+
+If a Windows session ends with an exception or a handled Ctrl+C, look for
+`result.json` in the private run directory. When counters are available,
+the launcher tries to save them after closing the workspace. A partial
+report has `status: failed`, `success: false`, an error type and selected
+counts for movement, observation, combat or cockpit health. A missing
+count means it was unavailable. The report excludes raw log lines,
+exception messages, credentials, ship positions and hit details.
+
+An early startup failure, forced termination or unavailable run directory
+can leave no report. A handled disconnect that brings the player back to
+the menu does not by itself end the launcher. Each new menu join clears
+the previous attempt's diagnostic counters.
 
 Without `-Game`, the launcher checks Steam's configured libraries for
 X4 Foundations. Pass `-Game 'D:\SteamLibrary\steamapps\common\X4 Foundations'`
@@ -129,6 +244,29 @@ A confirmation identifies the remote pilot's sample and the local hull that
 X4 matched. Native Windows flight and visible playback require separate
 gameplay verification. The temporary motion credential stays
 in memory.
+
+For an internal flight tracking active pilots automatically, the development
+branch supports `-CompanyMotion -CompanyCockpitPlayback -CompanyCockpitContinuousPlayback`.
+The [continuous cockpit playback guide](AUTHORITY-SERVER-PACKAGE.md#continuous-cockpit-playback-on-the-development-branch)
+covers acquisition, travel speed and the five-second prediction deadline.
+
+### Try native velocity in the receiving cockpit
+
+For an organizer-led comparison on a matching build, use the advanced launcher.
+
+```powershell
+.\tools\run_authority_windows_client.ps1 `
+  -ConnectionFile 'C:\X4Test\connection.json' `
+  -BaseGameOnly -FreshCompanyProfile -CompanyMotion -CompanyCockpitPlayback `
+  -CompanyCockpitContinuousPlayback -CompanyCockpitNativeVelocity
+```
+
+The velocity switch applies X4's native velocity to visible remote ships in
+the receiving cockpit. It requires automatic Company cockpit playback and a
+fresh Company profile, and is off unless requested. Continuous playback
+reproduces the setup used in the isolated Windows trial with a scripted
+sender. The launcher leaves the optional flight-trail and radar-placement
+experiments off unless requested separately.
 
 ### Try an opt-in Company purchase
 

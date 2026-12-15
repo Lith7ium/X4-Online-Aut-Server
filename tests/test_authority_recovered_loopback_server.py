@@ -20,6 +20,8 @@ SPEC = importlib.util.spec_from_file_location('authority_recovered_loopback_serv
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 from authority.checkpoints import CheckpointStore
+from authority.company_combat_frames import encode_frame
+from authority.company_combat_service import CompanyCombatService, derive_combat_ticket
 import authority.checkpoints as checkpoints
 from authority.experimental_local_host import ExperimentalLocalHost
 from authority.experimental_tcp_control import ExperimentalTCPControl, offer_request
@@ -297,7 +299,7 @@ class WitnessJoinModeTests(unittest.TestCase):
         final_checks = source.index('verify_final_recovery(watch)')
         protected = source.index("raise ValueError('final protected recovery inputs changed')", final_checks)
         pair = source.index('record_local_pair_result(result, profile, source_index, remaining)', protected)
-        lock = source.index('finish_recovery_lock(lockbox, remaining, services_stopped, errors)', pair)
+        lock = source.index('finish_recovery_lock(', pair)
         self.assertLess(final_checks, protected)
         self.assertLess(protected, pair)
         self.assertLess(pair, lock)
@@ -553,6 +555,103 @@ class PoseWakeTests(unittest.TestCase):
                     should_stop=lambda: len(wakes) == 6, tick_interval=.125,
                     motion_service=service, pose_trial=trial)
         self.assertEqual(wakes, [None, channel.socket, None, channel.socket, channel.socket, None])
+
+
+class CombatOwnerWakeTests(unittest.TestCase):
+    def test_confirmed_combat_wake_rechecks_control_and_never_chains(self):
+        for scenario, expected_ticks, expected_shooters in (
+            ('enabled', [.1, .1, 0, .1, .1], [1077, 1078]),
+            ('disabled', [.1, .1, .1, .1, .1], [1077, 1078]),
+            ('revoked', [.1, .1, 0, .1, .1], [1077]),
+            ('disconnect', [.1, .1, 0, .1, .1], [1077]),
+            ('pause', [.1, .1, 0, 0, .1], [1077]),
+            ('idle', [.1, .1, .1, .1, .1], [1077]),
+            ('blocked_reply', [.1, .1, .1, .1, .1], [1077, 1078]),
+        ):
+            with self.subTest(scenario=scenario):
+                self.run_wake_case(scenario, expected_ticks, expected_shooters)
+
+    def run_wake_case(self, scenario, expected_ticks, expected_shooters):
+        ticks, dispatches, pass_order, pose_wakes = [], [], [], []
+        channel = SimpleNamespace(pending=None, socket=object())
+        session = SimpleNamespace(pending=None, state='running')
+        first, second = 1077, 1078
+        epoch = 'a' * 32
+        tickets = {index: derive_combat_ticket(f'{index:064x}') for index in (first, second)}
+        grants = {ticket: (f'{index:032x}', epoch, index) for index, ticket in tickets.items()}
+
+        def attack(binding, target, amount):
+            dispatches.append((binding[2], target, amount, len(ticks), pass_order[-3:]))
+            return SimpleNamespace(poll=lambda: (2340, 3600))
+
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            def lookup(ticket):
+                return grants.get(ticket) if session.state == 'running' else None
+
+            service = CompanyCombatService(lookup, attack)
+            self.addCleanup(service.close)
+            first_peer = socket.create_connection(('127.0.0.1', service.port), timeout=.5)
+            self.addCleanup(first_peer.close)
+            peers = {first: first_peer}
+            if scenario != 'idle':
+                peers[second] = socket.create_connection(('127.0.0.1', service.port), timeout=.5)
+                self.addCleanup(peers[second].close)
+            for index, client in peers.items():
+                generation, _, _ = grants[tickets[index]]
+                client.sendall(encode_frame(dict(kind='combat_impacts', ticket=tickets[index], generation=generation,
+                    registry_epoch=epoch, shooter_index=index,
+                    impacts=[{'id': 1, 'target_index': second if index == first else first, 'amount': 26}])))
+
+            original_write = service._write
+
+            def write(peer, now):
+                if scenario != 'blocked_reply' or len(ticks) != 2:
+                    original_write(peer, now)
+
+            def tick(timeout, *, defer_world=False, wake_reader=None):
+                ticks.append(timeout)
+                pose_wakes.append(wake_reader)
+                pass_order.append('control')
+                if len(ticks) == 3:
+                    if scenario != 'blocked_reply':
+                        receipt = json.loads(first_peer.recv(4096))
+                        self.assertEqual(receipt['receipts'][0]['order'], 1)
+                        self.assertEqual(receipt['receipts'][0]['status'], 'confirmed')
+                    if scenario in ('revoked', 'disconnect'):
+                        del grants[tickets[second]]
+                    if scenario == 'disconnect':
+                        peers[second].close()
+                    if scenario == 'pause':
+                        session.pending = object()
+                if not defer_world and session.pending is not None:
+                    session.pending = None
+                    session.state = 'paused'
+
+            host = SimpleNamespace(tick=tick, _world=SimpleNamespace(session=session),
+                                   _control=SimpleNamespace(_peers={1: {'stage': 'admitted', 'handle': 1}}))
+            purchases = SimpleNamespace(step=lambda: pass_order.append('purchases'),
+                                        before_world_transition=lambda: True)
+            motion = SimpleNamespace(running=True, poll=lambda: pass_order.append('motion'))
+            def poll_pose(_motion):
+                if scenario == 'enabled' and len(ticks) == 2:
+                    channel.pending = object()
+
+            pose = SimpleNamespace(channel=channel, poll=poll_pose)
+            with patch.object(service, '_write', side_effect=write):
+                MODULE.serve(listener, host, deadline=None, check=lambda: None,
+                             should_stop=lambda: len(ticks) >= len(expected_ticks), motion_service=motion,
+                             pose_trial=pose, purchases=purchases, combat_service=service,
+                             trial_combat_owner_wake=scenario != 'disabled')
+        self.assertEqual(ticks, expected_ticks)
+        self.assertEqual(pose_wakes[:4], [None, None, None, channel.socket if scenario == 'enabled' else None])
+        self.assertEqual([index for index, *_ in dispatches], expected_shooters)
+        self.assertEqual(len({entry[3] for entry in dispatches}), len(dispatches))
+        for index, target, amount, _, order in dispatches:
+            self.assertEqual(target, second if index == first else first)
+            self.assertEqual(amount, 26)
+            self.assertEqual(order, ['control', 'purchases', 'motion'])
 
 
 class OwnedCleanupTests(unittest.TestCase):

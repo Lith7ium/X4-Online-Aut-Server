@@ -1,4 +1,4 @@
-local ffi=require('ffi');ffi.cdef[[void test_context(bool);int test_pose_reads(void);]]
+local ffi=require('ffi');ffi.cdef[[void test_context(bool);void test_drop_after_read(bool);int test_pose_reads(void);]]
 local fake=ffi.load(assert(arg[1]),true);fake.test_context(true)
 local epoch,rid=string.rep('a',32),string.rep('b',32)
 local issued={};local t=1
@@ -74,6 +74,48 @@ for sequence = 1, iterations do
 end
 assert(fake.test_pose_reads() - previous_reads == iterations)
 cfg.request_id, cfg.include_capture_time, cfg.capture_clock = rid, nil, nil
+
+-- The existing MD ordinal joins a single local FFI diagnostic to its exact
+-- checked request. Missing sector before the getter must remain a refusal.
+local traces={}
+function DebugError(message) traces[#traces+1]=message end
+cfg.include_capture_time=true
+cfg.capture_clock=GetCurRealTime
+local function check_trace(sequence, phase, result, before, xyz)
+ local expected=('[X4LAN] AUTH_REGISTERED_NPC_FFI|seq=%d|index=2|request=%s|actor=0x20000000000001|sector=0x2|sector_macro=sector_a|stage=%s|result=%s|game_s=%s|capture_before=%s|capture_after=47|sector_m=%s'):format(
+  sequence,rid,phase,result,before=='-' and '-' or '10',before,xyz)
+ assert(#traces==1 and traces[1]==expected,traces[1])
+ traces={}
+end
+t=47
+cfg.registered_npc_velocity_sequence=1
+app=M.new_x4(cfg);assert(app:start())
+assert(issued[#issued].registered_npc_velocity_sequence==1 and issued[#issued].request_id==rid)
+ok,row=app:response(response('0x20000000000001'))
+assert(ok and row.x==1 and row.y==2 and row.z==3)
+check_trace(1,'after','sampled','47','1,2,3')
+cfg.registered_npc_velocity_sequence=2
+fake.test_context(false)
+previous_reads=fake.test_pose_reads()
+app=M.new_x4(cfg);assert(app:start())
+ok,row=app:response(response('0x20000000000001'))
+assert(not ok and row=='snapshot_sector_missing' and fake.test_pose_reads()==previous_reads)
+check_trace(2,'before','snapshot_sector_missing','-','-')
+cfg.registered_npc_velocity_sequence=48
+fake.test_context(true)
+fake.test_drop_after_read(true)
+app=M.new_x4(cfg);assert(app:start())
+ok,row=app:response(response('0x20000000000001'))
+assert(not ok and row=='snapshot_sector_missing' and fake.test_pose_reads()==previous_reads+1)
+check_trace(48,'after','snapshot_sector_missing','47','-')
+fake.test_drop_after_read(false)
+fake.test_context(true)
+cfg.registered_npc_velocity_sequence=49
+assert(not pcall(M.new_x4,cfg))
+cfg.registered_npc_velocity_sequence=nil
+app=M.new_x4(cfg);assert(app:start());assert(app:response(response('0x20000000000001')))
+assert(#traces==0 and issued[#issued].registered_npc_velocity_sequence==nil)
+cfg.include_capture_time,cfg.capture_clock=nil,nil
 
 -- Exact roundtrip remains mandatory; rounded Lua numbers and wrong refs fail.
 issued={};function ConvertIDTo64Bit(ref)assert(ref==opaque);return id+ffi.new('uint64_t',1) end

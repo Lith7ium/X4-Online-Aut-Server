@@ -233,9 +233,10 @@ class WindowsMotionPeerTests(unittest.TestCase):
         def interrupt(_pid):
             raise KeyboardInterrupt()
         self.owner.owns_running_pid = interrupt
+        validator = subject.WindowsMotionPeer(self.owner, self.destination)
         with patch.object(subject, '_windows_runtime', return_value=True), \
              self.assertRaises(KeyboardInterrupt):
-            self.subject(self.peer)
+            validator(self.peer)
 
 
 if __name__ == '__main__':

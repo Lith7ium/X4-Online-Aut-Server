@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Private, read-only trial. Install explicitly. A candidate is a local
+     snapshot for inspection, with no authority to move a ship. -->
+<mdscript name="X4AuthorityCompanyRadarContactResolver" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+ <cues>
+  <cue name="Read" instantiate="true">
+   <conditions>
+    <event_ui_triggered screen="'X4AuthorityCompanyRadarContactResolver'" control="'Read'"/>
+   </conditions>
+   <actions>
+    <set_value name="$request" exact="event.param3"/>
+    <do_if value="typeof $request == datatype.table and typeof @$request.$request_id == datatype.string and $request.$request_id">
+     <set_value name="$receipt" exact="'%s|UNAVAILABLE'.[$request.$request_id]"/>
+     <set_value name="$verifying" exact="false"/>
+     <include_actions ref="CheckContact"/>
+     <do_if value="$eligible">
+      <set_value name="$receipt" exact="'%s|CANDIDATE'.[$request.$request_id]"/>
+      <include_actions ref="AppendContact"/>
+     </do_if>
+     <raise_lua_event name="'X4AuthorityCompanyRadarContactResolver.Result'" param="$receipt"/>
+    </do_if>
+   </actions>
+  </cue>
+  <library name="CheckContact" purpose="include_actions">
+   <actions>
+    <set_value name="$eligible" exact="false"/>
+    <do_if value="md.X4AuthorityShipRegistry.State.$faulted? and not md.X4AuthorityShipRegistry.State.$faulted
+         and md.X4AuthorityShipRegistry.State.$epoch? and md.X4AuthorityShipRegistry.State.$ships?
+         and md.X4AuthorityShipRegistry.State.$byship? and md.X4AuthorityShipRegistry.State.$last?
+         and @$request.$epoch == md.X4AuthorityShipRegistry.State.$epoch
+         and $request.$count? and $request.$count ge 1 and $request.$count le 200000
+         and $request.$count == ($request.$count)i and $request.$count le md.X4AuthorityShipRegistry.State.$last
+         and $request.$own? and $request.$own ge 1 and $request.$own le $request.$count and $request.$own == ($request.$own)i
+         and $request.$target? and $request.$target ge 1 and $request.$target le $request.$count
+         and $request.$target == ($request.$target)i and $request.$target != $request.$own
+         and typeof @$request.$target_code == datatype.string
+         and (not $request.$source? or typeof $request.$source == datatype.string)
+         and typeof @$request.$destination == datatype.string
+         and $request.$x? and $request.$x ge -10000000 and $request.$x le 10000000
+         and $request.$y? and $request.$y ge -10000000 and $request.$y le 10000000
+         and $request.$z? and $request.$z ge -10000000 and $request.$z le 10000000">
+     <set_value name="$seat" exact="@md.X4AuthorityShipRegistry.State.$ships.{$request.$own}"/>
+     <set_value name="$ship" exact="@md.X4AuthorityShipRegistry.State.$ships.{$request.$target}"/>
+     <set_value name="$destination" exact="@player.sector"/>
+     <do_if value="@$seat.isclass.ship and $seat.isoperational and $seat.owner == faction.player and $seat.trueowner == faction.player
+          and @md.X4AuthorityShipRegistry.State.$byship.{$seat} == $request.$own
+          and $seat == player.controlled and $seat == player.occupiedship and $seat == player.container and $seat.pilot == player.entity
+          and @$destination.isclass.sector and $seat.sector == $destination and $destination.macro.id == $request.$destination
+          and @$seat.parent.isclass.zone and not @$seat.zone.islocalhighway and not @$seat.zone.issuperhighway
+          and not @$seat.dock.exists and not @$seat.assigneddock.exists and not @$seat.parkedat.exists
+          and not $seat.isinternallystored and $seat.isphysicsready and @$seat.currentradarrange gt 0m
+          and @$ship.isclass.ship and $ship.isoperational and $ship.owner == faction.player and $ship.trueowner == faction.player
+          and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == $request.$target and $ship.idcode == $request.$target_code
+          and $ship != player.ship and $ship != player.controlled and $ship != player.occupiedship and $ship != player.container
+          and not @player.entity.hascontext.{$ship}
+          and (if @$transit then ($ship == $transit.$ship and $ship.sector == null
+                 and @$ship.zone.issuperhighway and $ship.zone == $transit.$zone)
+               else (@$ship.sector.isclass.sector and @$ship.parent.isclass.zone
+                 and not @$ship.zone.islocalhighway and not @$ship.zone.issuperhighway
+                 and (if $verifying then ($ship.sector == $destination and $ship.distanceto.{$seat} le $seat.currentradarrange)
+                      else ((not $request.$source? or $ship.sector.macro.id == $request.$source)
+                       and ($ship.sector != $destination or $ship.distanceto.{$seat} gt $seat.currentradarrange)))))
+          and not @$ship.dock.exists and not @$ship.assigneddock.exists and not @$ship.parkedat.exists
+          and not $ship.isinternallystored and not @$ship.pilot.exists and not @$ship.assignedpilot.exists
+          and not @$ship.assignedaipilot.exists and not @$ship.commander.exists and not @$ship.order.exists
+          and not $ship.orders.count and not $ship.tradeorders.count">
+      <set_value name="$radar" exact="$seat.currentradarrange / 1m"/>
+      <create_position name="$observer_pose" space="$destination" object="$seat"/>
+      <set_value name="$dx" exact="$request.$x - $observer_pose.x / 1m"/>
+      <set_value name="$dy" exact="$request.$y - $observer_pose.y / 1m"/>
+      <set_value name="$dz" exact="$request.$z - $observer_pose.z / 1m"/>
+      <do_if value="$dx * $dx + $dy * $dy + $dz * $dz le $radar * $radar">
+       <set_value name="$source" exact="if @$transit then $ship.zone else $ship.sector"/>
+       <set_value name="$target_pose" exact="null"/>
+       <do_if value="not @$transit">
+        <create_position name="$target_pose" space="$source" object="$ship"/>
+       </do_if>
+       <set_value name="$eligible" exact="true"/>
+      </do_if>
+     </do_if>
+    </do_if>
+   </actions>
+  </library>
+
+  <library name="AppendContact" purpose="include_actions">
+   <actions>
+    <set_value name="$receipt" exact="$receipt + '|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s'.[
+         $request.$epoch,$request.$own,$seat,$destination,$destination.macro.id,
+         $observer_pose.x / 1m,$observer_pose.y / 1m,$observer_pose.z / 1m,$radar,
+         $request.$target,$ship,$ship.idcode,$source,$source.macro.id,
+         $target_pose.x / 1m,$target_pose.y / 1m,$target_pose.z / 1m,player.age / 1s]"/>
+   </actions>
+  </library>
+ </cues>
+</mdscript>

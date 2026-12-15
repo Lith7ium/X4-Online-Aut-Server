@@ -3594,7 +3594,24 @@ def desktop_display(display):
     return display, Path(authorization).resolve(strict=True)
 
 
-def namespace_command(case, game, dlc_binds, lock, env, program, user, shm=None):
+def private_game_view(game, view, extensions):
+    # A tmpfs mount provides mountpoints for private extensions and hides the
+    # installed root only inside this namespace. Installed contents stay ro-bind sources.
+    command = ['--tmpfs', str(view)]
+    for source in sorted(game.iterdir()):
+        destination = str(view / source.name)
+        if source.is_symlink():
+            command += ['--symlink', os.readlink(source), destination]
+        elif source.is_file() or source.is_dir():
+            command += ['--ro-bind', str(source), destination]
+        else:
+            raise ValueError(f'unsupported entry in installed game directory: {source.name}')
+    return command + ['--ro-bind', str(extensions), str(view / 'extensions'),
+                      '--remount-ro', str(view)]
+
+
+def namespace_command(case, game, dlc_binds, lock, env, program, user, shm=None, *,
+                      allow_missing_extensions=False):
     """bwrap view as tools/dev/linux_native_admission_run.py: read-only host, private case,
     game read-only at case/game, extension directory replaced by this case's allowlist.
     shm (run --shm): a directory bound over /dev/shm, where a confined Steam client keeps its
@@ -3603,12 +3620,20 @@ def namespace_command(case, game, dlc_binds, lock, env, program, user, shm=None)
     command = user_command(['bwrap', '--ro-bind', '/', '/', '--proc', '/proc', '--dev-bind', '/dev', '/dev'], user)
     if shm:
         command += ['--bind', str(shm), '/dev/shm']
-    command += ['--bind', str(case), str(case), '--ro-bind', str(game), str(case / 'game')]
-    for source, view in dlc_binds:
-        command += ['--ro-bind', str(source), str(view)]
-    command += ['--ro-bind', str(case / 'extensions'), str(case / 'game/extensions'),
-                '--ro-bind', str(case / 'extensions'), str(game / 'extensions'), '--bind', str(lock), '/tmp/EGOSOFT_X4.lock',
-                '--die-with-parent', '--chdir', str(case / 'game'), '--clearenv']
+    command += ['--bind', str(case), str(case)]
+    installed_extensions = game / 'extensions'
+    private_extensions = case / 'extensions'
+    if allow_missing_extensions and not (installed_extensions.exists() or installed_extensions.is_symlink()):
+        command += private_game_view(game, case / 'game', private_extensions)
+        command += private_game_view(game, game, private_extensions)
+    else:
+        command += ['--ro-bind', str(game), str(case / 'game')]
+        for source, view in dlc_binds:
+            command += ['--ro-bind', str(source), str(view)]
+        command += ['--ro-bind', str(private_extensions), str(case / 'game/extensions'),
+                    '--ro-bind', str(private_extensions), str(installed_extensions)]
+    command += ['--bind', str(lock), '/tmp/EGOSOFT_X4.lock', '--die-with-parent',
+                '--chdir', str(case / 'game'), '--clearenv']
     for key, value in env.items():
         command += ['--setenv', key, value]
     return command + ['--', *program]

@@ -63,3 +63,33 @@ or temporary host lock remained. The original checkpoint
 | HVC native engine log | `70fb2a80ad38ede9fe3967e8839349afcb066505bf9a240ac8c831d89ab981da` |
 | Provider result | `35951b700364cfec0ee2817af55b35c22fed067e26e34de8ad0e732efd5fd06d` |
 | Independent save verification | `f76ad9d8cc8e7245e6d59eabc63d9dc6081f704c26995989c853e70973932f5e` |
+
+## Separate marker on Linux Steam build 27093066, 2 December
+
+One isolated stock Linux client loaded a copy of the archived observer
+world. HVC-420 remained in Black Hole Sun V. KHI-630 was selected and
+present in X4's rendered map list for Black Hole Sun IV. The production
+marker module first received archived KHI position 18 locally. Its cyan
+arrow overlapped the stock selected icon there.
+
+To separate the symbols, the fixture supplied two positions 100 m to
+either side of that recorded point on the same plane. With a fixed camera
+their projected centers were 60 pixels apart. Two window captures at
+each endpoint contained 53–57 cyan pixels on the left or 50–55 on the
+right, with zero at the opposite endpoint. After withdrawal, two further
+captures contained no cyan pixels in either rectangle. The stock icon
+kept the same bounds and 42 green pixels throughout those disjoint and
+cleared captures. Some earlier captures still showed the previous state.
+The observations came from X11 window readback at separate times.
+No qualifying X Present event was recorded. The two offsets were
+supplied by the fixture and no second pilot flew during this run.
+The SHA-256 of the eight-capture pixel summary was
+`99046e6d5646e70b056d1fd81e9d915a705249d515b3413419d7da745b348272`.
+X4 logged missing faction definitions from the older save's extension
+set. It exited through the game menu with status 0 and both save copies
+retained their original digest.
+
+A separate stream regression kept the ship selected while the pointer
+left the map temporarily. Returning before the one-second receive
+deadline now repaints the last accepted sample. The original expiry
+still clears the marker even if it reappeared just before the deadline.

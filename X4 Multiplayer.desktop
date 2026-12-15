@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=X4 Multiplayer
+Comment=Open X4 with the private multiplayer profile
+Exec=/bin/sh -c "exec /usr/bin/python3 \\"\\$(dirname \\"\\$1\\")/tools/run_authority_pilot.py\\"" sh %k
+Icon=applications-games
+Terminal=true
+Categories=Game;

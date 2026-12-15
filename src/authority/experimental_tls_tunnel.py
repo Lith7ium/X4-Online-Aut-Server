@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
+import json
 import math
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import secrets
 import socket
 import ssl
 import struct
+import time
 
 
 _MAGIC = b'X4TUN02\0'
@@ -25,10 +27,64 @@ _CONNECT_TIMEOUT = 10.0
 _CLOSE_TIMEOUT = 2.0
 _HEADER = struct.Struct('!BI')
 _DATA, _EOF, _PING, _PONG = 1, 2, 3, 4
-_CONTROL, _FILE, _MOTION, _COMBAT = 1, 2, 3, 4
+_CONTROL, _FILE, _MOTION, _COMBAT, _CONTROL_WITH_FILE_AUTH = 1, 2, 3, 4, 5
 _MOTION_AUTH_DOMAIN = _MAGIC + b'motion'
 _COMBAT_AUTH_DOMAIN = _MAGIC + b'combat'
 _SERVER_HANDSHAKE_HEADROOM = 8
+
+
+_MAX_FILE_AUTHORIZATION = 192
+_FILE_TOKEN = re.compile(r'[0-9a-f]{32}')
+
+
+def _file_authorization_frame(token):
+    if type(token) is not str or _FILE_TOKEN.fullmatch(token) is None:
+        raise ValueError('invalid current file-service credential')
+    data = json.dumps({'version': 2, 'kind': 'file_authorization', 'file_token': token,
+                       'file_slot': 1}, separators=(',', ':')).encode('ascii') + b'\n'
+    return _HEADER.pack(_DATA, len(data)) + data
+
+
+def _unique_file_authorization_fields(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('duplicate file authorization field')
+    return value
+
+
+def read_file_authorization(conn, timeout):
+    """Read one credential before making a join request on the same connection."""
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('invalid file authorization timeout')
+    deadline = time.monotonic() + timeout
+    original = conn.gettimeout()
+    data = bytearray()
+    try:
+        while len(data) < _MAX_FILE_AUTHORIZATION:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('file authorization timed out')
+            conn.settimeout(remaining)
+            byte = conn.recv(1)
+            if byte == b'\n':
+                break
+            if not byte:
+                raise ConnectionError('file authorization unavailable')
+            data.extend(byte)
+        else:
+            raise ValueError('file authorization exceeds limit')
+    finally:
+        conn.settimeout(original)
+    try:
+        value = json.loads(data.decode('ascii'), object_pairs_hook=_unique_file_authorization_fields)
+    except (UnicodeError, ValueError, RecursionError):
+        raise ValueError('invalid file authorization') from None
+    if (type(value) is not dict or set(value) != {'version', 'kind', 'file_token', 'file_slot'} or
+            type(value['version']) is not int or value['version'] != 2 or value['kind'] != 'file_authorization' or
+            type(value['file_slot']) is not int or value['file_slot'] != 1 or
+            type(value['file_token']) is not str or _FILE_TOKEN.fullmatch(value['file_token']) is None):
+        raise ValueError('invalid file authorization')
+    return value['file_token'], value['file_slot']
 
 
 def _validate_listener(listener, *, loopback):
@@ -395,13 +451,16 @@ async def relay_connected_client(*, raw_socket, tls_socket, server_hostname,
 
 async def start_server(*, listener, ssl_context, shared_key, control_port, file_port,
                        max_connections=8, idle_timeout=300, motion_port=None,
-                       max_motion_connections=8, combat_port=None, max_combat_connections=4):
+                       max_motion_connections=8, combat_port=None, max_combat_connections=4,
+                       file_authorization=None):
     """Start an authenticated gateway to fixed server-local TCP ports.
 
     Takes ownership of the listening socket.  The TLS context must contain the
     operator's certificate and private key; callers distribute its fingerprint.
     Optional motion and combat services have separate authenticated relay capacity. All
     incoming streams share bounded TLS/authentication headroom on the listener.
+    The optional file authorization is the file service credential for this run.
+    Opted-in control clients receive it after TLS authentication, before joining.
     """
     _validate_options(shared_key, max_connections, idle_timeout)
     _validate_server_context(ssl_context)
@@ -421,9 +480,13 @@ async def start_server(*, listener, ssl_context, shared_key, control_port, file_
             raise ValueError(f'{name} service requires a separate local backend')
         destinations[service] = port
         service_limits[service] = capacity
+    authorization_frame = b''
+    if file_authorization is not None:
+        authorization_frame = _file_authorization_frame(file_authorization)
+        destinations[_CONTROL_WITH_FILE_AUTH] = destinations[_CONTROL]
     if service_limits:
         reliable_slots = asyncio.Semaphore(max_connections)
-        relay_slots = {_CONTROL: reliable_slots, _FILE: reliable_slots}
+        relay_slots = dict.fromkeys((_CONTROL, _CONTROL_WITH_FILE_AUTH, _FILE), reliable_slots)
         relay_slots.update((service, asyncio.Semaphore(capacity)) for service, capacity in service_limits.items())
         limit += sum(service_limits.values()) + _SERVER_HANDSHAKE_HEADROOM
     _validate_listener(listener, loopback=False)
@@ -445,6 +508,8 @@ async def start_server(*, listener, ssl_context, shared_key, control_port, file_
             raw_reader, raw_writer = await asyncio.wait_for(
                 asyncio.open_connection('127.0.0.1', destinations[service]), _CONNECT_TIMEOUT)
             tls_writer.write(b'\x01')
+            if service == _CONTROL_WITH_FILE_AUTH:
+                tls_writer.write(authorization_frame)
             await asyncio.wait_for(tls_writer.drain(), _CONNECT_TIMEOUT)
             await _relay(raw_reader, raw_writer, tls_reader, tls_writer, idle_timeout)
         finally:
@@ -464,12 +529,15 @@ async def start_server(*, listener, ssl_context, shared_key, control_port, file_
 async def start_client(*, control_listener, file_listener, server_host, server_port,
                        server_fingerprint, shared_key, max_connections=8, idle_timeout=300,
                        motion_listener=None, max_motion_connections=1,
-                       combat_listener=None, max_combat_connections=1):
+                       combat_listener=None, max_combat_connections=1, fresh_file_authorization=False):
     """Start local endpoints using pinned TLS to one remote gateway."""
     _validate_options(shared_key, max_connections, idle_timeout)
     _port(server_port)
     _validate_server_identity(server_host, server_fingerprint)
-    service_listeners = {_CONTROL: control_listener, _FILE: file_listener}
+    if type(fresh_file_authorization) is not bool:
+        raise ValueError('invalid file authorization option')
+    control_service = _CONTROL_WITH_FILE_AUTH if fresh_file_authorization else _CONTROL
+    service_listeners = {control_service: control_listener, _FILE: file_listener}
     service_limits = {}
     for service, listener, capacity in (
         (_MOTION, motion_listener, max_motion_connections),
@@ -497,8 +565,10 @@ async def start_client(*, control_listener, file_listener, server_host, server_p
             await _client_authenticate(tls_reader, tls_writer, server_fingerprint, shared_key, service)
             await _relay(raw_reader, raw_writer, tls_reader, tls_writer, idle_timeout)
         finally:
-            await _close_writer(raw_writer)
-            await _close_writer(tls_writer)
+            try:
+                await _close_writer(raw_writer)
+            finally:
+                await _close_writer(tls_writer)
 
     for service, listener in service_listeners.items():
         slots = asyncio.Semaphore(service_limits[service]) if service in service_limits else None
@@ -507,35 +577,46 @@ async def start_client(*, control_listener, file_listener, server_host, server_p
     return tunnel
 
 
-async def check_services(*, server_host, server_port, server_fingerprint, shared_key):
-    """Return the connection phase reached by each gateway service.
-
-    The gateway acknowledges only after authenticating and connecting to the
-    backend. The probe sends a tunnel EOF without any application data.
-    """
+async def _probe_service(service, *, server_host, server_port, server_fingerprint, shared_key):
+    """Authenticate and confirm the backend without sending application data."""
     _validate_options(shared_key, 1, _CONNECT_TIMEOUT)
     _port(server_port)
     _validate_server_identity(server_host, server_fingerprint)
-    context = _client_context()
-    results = {}
-    for name, service in (('control', _CONTROL), ('file', _FILE)):
-        writer = None
-        phase = 'tcp_or_tls_failed'
-        try:
-            reader, writer = await _open_client_stream(server_host, server_port, context)
-            phase = 'authentication_or_backend_failed'
-            await _client_authenticate(reader, writer, server_fingerprint, shared_key, service)
-            phase = 'tunnel_close_failed'
-            writer.write(_HEADER.pack(_EOF, 0))
-            await asyncio.wait_for(writer.drain(), _CONNECT_TIMEOUT)
-            results[name] = 'ready'
-        except _ServerFingerprintMismatch:
-            results[name] = 'certificate_fingerprint_mismatch'
-        except (OSError, ValueError, asyncio.IncompleteReadError):
-            results[name] = phase
-        finally:
-            await _close_writer(writer)
-    return results
+    writer = None
+    phase = 'tcp_or_tls_failed'
+    try:
+        reader, writer = await _open_client_stream(server_host, server_port, _client_context())
+        phase = 'authentication_or_backend_failed'
+        await _client_authenticate(reader, writer, server_fingerprint, shared_key, service)
+        phase = 'tunnel_close_failed'
+        writer.write(_HEADER.pack(_EOF, 0))
+        await asyncio.wait_for(writer.drain(), _CONNECT_TIMEOUT)
+        return 'ready'
+    except _ServerFingerprintMismatch:
+        return 'certificate_fingerprint_mismatch'
+    except (OSError, ValueError, asyncio.IncompleteReadError):
+        return phase
+    finally:
+        await _close_writer(writer)
+
+
+async def check_services(*, server_host, server_port, server_fingerprint, shared_key):
+    """Return the connection phase reached by the control and file services."""
+    return {name: await _probe_service(service, server_host=server_host, server_port=server_port,
+                server_fingerprint=server_fingerprint, shared_key=shared_key)
+            for name, service in (('control', _CONTROL), ('file', _FILE))}
+
+
+async def check_motion_service(*, server_host, server_port, server_fingerprint, shared_key):
+    """Return the connection phase reached by the optional motion service."""
+    return await _probe_service(_MOTION, server_host=server_host, server_port=server_port,
+                                server_fingerprint=server_fingerprint, shared_key=shared_key)
+
+
+async def check_combat_service(*, server_host, server_port, server_fingerprint, shared_key):
+    """Return the connection phase reached by the optional combat service."""
+    return await _probe_service(_COMBAT, server_host=server_host, server_port=server_port,
+                                server_fingerprint=server_fingerprint, shared_key=shared_key)
 
 
 def _bind_listener(host, port):

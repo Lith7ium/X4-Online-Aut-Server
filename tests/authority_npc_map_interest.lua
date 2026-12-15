@@ -32,7 +32,9 @@ DebugError = function(row) status[#status + 1] = row end
 
 ConvertStringToLuaID = function(id) return by_decimal[id] end
 ConvertIDTo64Bit = function(id) return id end
+local health = {5700, 5750, 6400, 6400}
 GetComponentData = function(id, field)
+    if field == 'shield' then assert(id == npc); return unpack(health) end
     if field == 'macro' then return frame[key(id)] end
     if field == 'maxradarrange' and id == own then return 10000 end
     if field == 'isknown' then return known, radar_visible end
@@ -82,17 +84,24 @@ local pinned = {epoch=('a'):rep(32), nonce=('b'):rep(32), issued_count=50}
 local function make(mode)
     return assert(observer.new_x4(pinned, 1, function() return true end, {
         enabled=true, target_index=20, target_code='NPC-021', clock=function() return now end, mode=mode,
+        observe_health=mode == 'radar',
     }))
 end
 local radar, map = make('radar'), make('map')
-local published = {}
+local published, serial, response, pending_packet = {}
 local stream = stream_module.new({cockpit=radar, map=map}, pinned.epoch, {
     send=function(_, packet)
         local slot, index = packet:match('^VIEW|([^|]+)|[^|]+|[^|]+|[^|]+|(%d+)|')
         if slot then published[slot] = tonumber(index) end
+        if slot == 'cockpit' then serial = packet:match('^VIEW|cockpit|(%d+)|') end
+        if packet:sub(1,4) == 'SEEN' then response = packet end
         return true
     end,
-    receive=function() return nil end,
+    receive=function()
+        local packet = pending_packet
+        pending_packet = nil
+        return packet
+    end,
 }, '', function() return now end)
 
 local function reply(mode, actor)
@@ -112,6 +121,19 @@ local function step()
 end
 
 step() -- A closed map cannot use stale selections.
+local function local_receipt(sequence)
+    response = nil
+    pending_packet = table.concat({'REMOTE', 'cockpit', serial, pinned.epoch, 20, ('f'):rep(32), sequence,
+        'cluster_01_sector001_macro', 1, 2, 3, '-', '-', '-', '80', '120'}, '|')
+    stream:tick(true)
+    return assert(response)
+end
+assert(not map.read_health)
+local seen = local_receipt(1)
+assert(seen:match('^SEENHP|cockpit|') and seen:match('|5700|5750|6400|6400$'))
+health[1] = 5800
+assert(local_receipt(2):match('^SEEN|cockpit|'))
+health[1] = 5700
 assert(requests.map == 0 and published.map == 0)
 assert(#status == 1 and status[1]:find('VISIBLE|radar|20|NPC-021|verified|cluster_01_sector001_macro|distance=1000|range=10000', 1, true))
 menu.shown, selected = true, {}

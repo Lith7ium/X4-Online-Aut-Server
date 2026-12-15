@@ -1,6 +1,12 @@
 -- One guarded, read-only source in the recovered provider's existing update.
 local M = {}
 local VELOCITY_TRACE_LIMIT = 48
+local INITIAL_SEND_TRACE_LIMIT = 6
+
+local function valid_level(value, maximum)
+    return type(value) == 'number' and type(maximum) == 'number'
+        and value >= 0 and value <= maximum and maximum <= 1e12
+end
 
 function M.new_x4(cfg, net, clock, registry_ready)
     local ffi = require('ffi')
@@ -17,6 +23,7 @@ function M.new_x4(cfg, net, clock, registry_ready)
     local stopped, lookup, sampler = false, nil, nil
     local ticking = false
     local wanted, runtime_ref
+    local pause_count = 0
     local reported_rate = false
     local cadence = {updates=0}
     local velocity_requests = 0
@@ -104,6 +111,16 @@ function M.new_x4(cfg, net, clock, registry_ready)
         return accepted
     end
 
+    local function read_health()
+        if not X4LAN_COMBAT_OBSERVER then return end
+        local h = X4LAN_COMBAT_OBSERVER.read_lua_health(wanted)
+        if type(h) == 'table' and h.ok == true and h.owner == cfg.owner
+                and valid_level(h.shield, h.shieldmax)
+                and valid_level(h.hull, h.hullmax) and h.hull > 0 then
+            return ('%.17g|%.17g|%.17g|%.17g'):format(h.shield, h.shieldmax, h.hull, h.hullmax)
+        end
+    end
+
     local function deliver(sample, reply_at)
         local velocity, format = sample.real_velocity, string.format
         local fields = {'SAMPLE3', sample.epoch, tostring(sample.index), format('%.0f', sample.sequence),
@@ -111,15 +128,25 @@ function M.new_x4(cfg, net, clock, registry_ready)
             format('%.17g', sample.capture_time), format('%.17g', sample.x), format('%.17g', sample.y),
             format('%.17g', sample.z), velocity and format('%.17g', velocity.x) or '-',
             velocity and format('%.17g', velocity.y) or '-', velocity and format('%.17g', velocity.z) or '-'}
+        if cfg.observe_health == true then
+            -- The sampler has just verified the binding. Only attach a fresh read for this pose.
+            local ok, health = pcall(read_health)
+            if ok and health then
+                fields[1] = 'SAMPLE3H'
+                fields[#fields + 1] = health
+            end
+        end
         if net:send(prefix .. table.concat(fields, '|')) ~= true then
             stop('source_send_failed')
             return
         end
-        if sample.sequence <= 2 or (velocity and not reported_rate) then
+        if sample.sequence <= INITIAL_SEND_TRACE_LIMIT or (velocity and not reported_rate) then
             reported_rate = reported_rate or velocity ~= nil
             pcall(function()
-                DebugError(('[X4LAN] AUTH_REGISTERED_NPC_SOURCE SENT|seq=%s|capture=%s|velocity=%s%s'):format(
-                    fields[4], fields[10], velocity and 'present' or 'absent', trace_capture(sample, reply_at)))
+                local sent_at = trace_time()
+                DebugError(('[X4LAN] AUTH_REGISTERED_NPC_SOURCE SENT|seq=%s|capture=%s|velocity=%s%s|send_return=%s'):format(
+                    fields[4], fields[10], velocity and 'present' or 'absent', trace_capture(sample, reply_at),
+                    sent_at and format('%.17g', sent_at) or '-'))
             end)
         end
     end
@@ -145,8 +172,28 @@ function M.new_x4(cfg, net, clock, registry_ready)
         end
     end
 
+    -- Both readers derive request IDs from the first 16 digits. Change that
+    -- prefix before starting fresh readers so delayed replies cannot match.
+    local function reader_nonce(nonce)
+        if pause_count == 0 then return nonce end
+        local suffix = (tonumber(nonce:sub(13, 16), 16) + pause_count) % 65536
+        return nonce:sub(1, 12) .. ('%04x'):format(suffix) .. nonce:sub(17)
+    end
+
+    local function suspend_if_paused()
+        if cfg.observe_health ~= true or not C.IsGamePaused() then return false end
+        if lookup or sampler then
+            pause_count = pause_count + 1
+            if pause_count >= 65536 then stop('reader_id_exhausted') end
+            lookup, sampler, wanted, runtime_ref = nil, nil, nil, nil
+            cadence = nil
+        end
+        return true
+    end
+
     assert(RegisterEvent('X4AuthorityJobDescriptorProbe.Result', function(_, reply)
         if stopped or type(reply) ~= 'string' then return end
+        if suspend_if_paused() then return end
         local request = lookup and lookup:expected_request()
         if request and reply:sub(1, #request + 1) == request .. '|' then
             local actor, owner = reply:match('^[^|]+|[^|]+|[^|]+|ok|(0[xX][0-9a-fA-F]+)|[^|]+|([^|]+)|')
@@ -176,6 +223,7 @@ function M.new_x4(cfg, net, clock, registry_ready)
     end) ~= false)
 
     local function advance()
+        if stopped or suspend_if_paused() then return end
         local running, reason = guard()
         if not running then
             -- The confirmed join save is paused until the pilot is admitted.
@@ -185,7 +233,7 @@ function M.new_x4(cfg, net, clock, registry_ready)
         if not runtime_ref then
             if not lookup then
                 lookup = assert(X4LAN_SAVED_BASELINE_SOURCE_BOOTSTRAP.new_x4({
-                    enabled=true, epoch=cfg.epoch, nonce=cfg.lookup_nonce, baseline=cfg.count, timeout=1.5,
+                    enabled=true, epoch=cfg.epoch, nonce=reader_nonce(cfg.lookup_nonce), baseline=cfg.count, timeout=1.5,
                     guard=guard, expected_save_path=save_path, resolve=resolve,
                     baseline_guard=function(epoch, count) return epoch == cfg.epoch and count == cfg.count end,
                     complete=function(index, actor)
@@ -204,7 +252,7 @@ function M.new_x4(cfg, net, clock, registry_ready)
         end
         if not sampler then
             sampler = assert(X4LAN_AUTHORITY_SOURCE_MOTION_SAMPLER.new_x4({
-                enabled=true, epoch=cfg.epoch, generation=cfg.generation, nonce=cfg.nonce,
+                enabled=true, epoch=cfg.epoch, generation=cfg.generation, nonce=reader_nonce(cfg.nonce),
                 max_tracks=1, scan_budget=1, interval=.10, timeout=1.5, min_dt=.02, max_dt=1,
                 interval_from_start=true, real_time_motion=true, capture_clock=clock, expected_save_path=save_path,
                 guard=guard, binding_guard=function() return false end,

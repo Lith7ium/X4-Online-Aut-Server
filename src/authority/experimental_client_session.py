@@ -12,11 +12,15 @@ import time
 
 from .experimental_client_connection import _listener
 from .experimental_client_owner import ExperimentalClientOwner
-from .experimental_tls_tunnel import start_client
+from .experimental_tls_tunnel import read_file_authorization, start_client
 
 
 class ClientConnectionError(RuntimeError):
     """Fixed credential-free lifecycle failure."""
+
+
+class FileAuthorizationUnavailable(ClientConnectionError):
+    """The connection did not provide a valid grant to download the current world."""
 
 
 class _TLSBridgeThread:
@@ -97,9 +101,14 @@ def client_connection(*, server_host, server_port, server_fingerprint, shared_ke
         raise ValueError('invalid_motion_option')
     if type(combat_enabled) is not bool:
         raise ValueError('invalid_combat_option')
-    bridge = _TLSBridgeThread(dict(server_host=server_host, server_port=server_port,
-        server_fingerprint=server_fingerprint, shared_key=shared_key),
-        motion_enabled=motion_enabled, combat_enabled=combat_enabled)
+    if (file_token is None) != (file_slot is None):
+        raise ValueError('incomplete_file_authorization')
+    fresh_file_authorization = file_token is None
+    options = dict(server_host=server_host, server_port=server_port,
+                   server_fingerprint=server_fingerprint, shared_key=shared_key)
+    if fresh_file_authorization:
+        options['fresh_file_authorization'] = True
+    bridge = _TLSBridgeThread(options, motion_enabled=motion_enabled, combat_enabled=combat_enabled)
     connection = owner = None
     original_error = None
     try:
@@ -112,6 +121,14 @@ def client_connection(*, server_host, server_port, server_fingerprint, shared_ke
         if remaining <= 0:
             raise TimeoutError('client_deadline')
         connection = socket.create_connection(('127.0.0.1', bridge.ports['control']), timeout=min(io_timeout, remaining))
+        if fresh_file_authorization:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('client_deadline')
+            try:
+                file_token, file_slot = read_file_authorization(connection, min(io_timeout, remaining))
+            except (OSError, ValueError):
+                raise FileAuthorizationUnavailable('file_authorization_failed') from None
         owner = ExperimentalClientOwner(connection, enabled=True, file_host='127.0.0.1',
             file_port=bridge.ports['file'], file_token=file_token, file_slot=file_slot,
             deadline=deadline, io_timeout=io_timeout, keepalive_interval=keepalive_interval,

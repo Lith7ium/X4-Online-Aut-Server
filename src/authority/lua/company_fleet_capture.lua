@@ -25,11 +25,12 @@ function M.install(o)
 
     -- The MapMenu handler serves the modifier shortcut. The normal context row
     -- instead calls InteractMenu.buttonMoveWait and must be handled separately.
-    map.orderMoveWait = function()
-        o.notice('unsupported')
+    local map_order, interact_order, button = map.orderMoveWait, interact.orderMoveWait, interact.buttonMoveWait
+    local function unsupported()
+        if o then o.notice('unsupported') end
     end
-    interact.orderMoveWait = map.orderMoveWait
-    interact.buttonMoveWait = function(clear)
+    local function move_wait(clear)
+        if not o then return end
         if map.shown ~= true then
             o.notice('unsupported')
             return
@@ -42,7 +43,19 @@ function M.install(o)
         end
         interact.onCloseElement('close')
     end
-    return true
+    map.orderMoveWait, interact.orderMoveWait, interact.buttonMoveWait = unsupported, unsupported, move_wait
+    local function detach()
+        -- Another extension may retain our functions or wrap just one of them.
+        o = nil
+        local owned = map.orderMoveWait == unsupported and interact.orderMoveWait == unsupported
+            and interact.buttonMoveWait == move_wait
+        if map.orderMoveWait == unsupported then map.orderMoveWait = map_order end
+        if interact.orderMoveWait == unsupported then interact.orderMoveWait = interact_order end
+        if interact.buttonMoveWait == move_wait then interact.buttonMoveWait = button end
+        map, interact = nil, nil
+        return owned
+    end
+    return true, detach
 end
 
 local function finite_coordinate(value)

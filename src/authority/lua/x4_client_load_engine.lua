@@ -15,9 +15,20 @@ function M.new(cfg)
   save_available=function(slot)
    if not C.IsStartmenu() or not C.IsSaveListLoadingComplete() then return false end
    local entries=get({[slot]=true});if type(entries)~='table' then return false end
-   local count=0
-   for _,v in pairs(entries) do if v.filename==slot then count=count+1 end end
-   return count==1
+   local selected
+   for _,entry in pairs(entries) do
+    if entry.filename==slot then
+     if selected then return false end
+     selected=entry
+    end
+   end
+   if not selected then return false end
+   -- These are the incompatibilities reported by X4's stock Load Game menu.
+   if selected.error then return false,'checkpoint_unreadable' end
+   if selected.invalidgameid then return false,'checkpoint_game_incompatible' end
+   if selected.invalidversion then return false,'checkpoint_version_unsupported' end
+   if selected.invalidpatches then return false,'checkpoint_extensions_unavailable' end
+   return true
   end,
   load=function(slot) load(slot) end,
   player_valid=function() return C.IsPlayerValid() end,

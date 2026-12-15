@@ -2,6 +2,7 @@
 local M = {}
 local screen = 'X4AuthorityMarketSurvey'
 local max_packet, max_rows, max_page = 768, 512, 16
+local receive_budget = 16
 local max_integer, max_exact = 2147483647, 9007199254740991
 local component_pattern = '^[A-Z0-9][A-Z0-9][A-Z0-9]%-[A-Z0-9][A-Z0-9][A-Z0-9]$'
 
@@ -229,6 +230,7 @@ function M.new(lease, net, monotonic)
         if (not ok or sent == false) and not active.rows and not active.reason then
             reject('invalid_observation')
         end
+        return true
     end
 
     local function read(packet)
@@ -252,10 +254,26 @@ function M.new(lease, net, monotonic)
             net:send('MARKET_HELLO|' .. lease)
             next_hello = now + .5
         end
-        if paused or not net:pending() then return end
-        local packet = net:receive()
-        if type(packet) ~= 'string' or #packet > max_packet then return end
-        if packet:sub(1, 12) == 'MARKET_OPEN|' then open(packet) else read(packet) end
+        if paused then return end
+        -- The local sender retries every 250 ms. A slower X4 frame can
+        -- otherwise spend its only read on a retry of an obsolete page.
+        -- Coalesce only identical packets within this update. Leave any
+        -- later survey queued once a new native read has started.
+        local seen
+        for _ = 1, receive_budget do
+            if not net:pending() then break end
+            local packet = net:receive()
+            if type(packet) ~= 'string' then break end
+            if #packet <= max_packet and not (seen and seen[packet]) then
+                seen = seen or {}
+                seen[packet] = true
+                if packet:sub(1, 12) == 'MARKET_OPEN|' then
+                    if open(packet) then break end
+                else
+                    read(packet)
+                end
+            end
+        end
     end
 end
 

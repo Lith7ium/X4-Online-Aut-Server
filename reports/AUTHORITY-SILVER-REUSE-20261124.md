@@ -145,3 +145,202 @@ to the earlier package. This revision has no Windows Internet playtest yet.
 | --- | ---: | --- |
 | X4-Windows-Player.zip | 2,595,632 | `2cf7d999f579300e1632b334208e5c5a32e82a9dd0dcbc7b4dff1ddc7bfca399` |
 | X4-Linux-Provider-and-Player.tar.gz | 1,409,000 | `217a548b59aaa2363f5d33e896c767eb73c7379feb2d582787aa58ec5cb46ec0` |
+
+## 29 November follow-up on rk20
+
+The public upstream main branch reached `c39d1369` (rk20). The newer
+menu supports host start selection, ready status and join progress. The
+launcher can load a session of the same release into a running X4 Online
+instance. Silver also fixed a second pilot walking onto a dock. The public
+GitHub release list on 29 November still offered the Windows playtest
+installer tagged 25 November at `61d7ed6b`. The upstream playtest log
+records an earlier two-PC Windows internet run through 18,361 ticks and a
+save at tick 18,000, with zero mismatches. Both pilots remained seated
+through that run. [rk20](https://github.com/Unofficially-Online/X4-Online/commit/c39d13696bd52d73439266f6a92104c244ee5f4e)
+· [Public installer](https://github.com/Unofficially-Online/X4-Online/releases/tag/playtest-2026-11-25)
+· [Two-PC run](https://github.com/Unofficially-Online/X4-Online/blob/c39d13696bd52d73439266f6a92104c244ee5f4e/docs/PLAYTEST.md#L230-L239)
+
+The rk20 public CI run passed the Windows gate build and all three Windows
+launcher link checks. Its Linux Python/Lua suite failed. The cited test
+results and build candidate are upstream evidence. We reviewed the
+revision and did not playtest its installer. [rk20 CI](https://github.com/Unofficially-Online/X4-Online/actions/runs/45921449283)
+
+**Shared world and attention.** With two players in separate sectors, the
+symmetric control stayed in sync for 10,841 ticks. Switching one region
+per client to low attention at tick 400 split runtime IDs on tick 401.
+At the first subsequent census, 8,752 objects outside the two player
+sectors differed across 138 sectors. The observed saving for one client
+was approximately 1 ms per tick with multiple X4 instances sharing
+the machine. The second client had no measurable saving. For this
+fork, compare ships by server registry identity, generation and sector
+before applying outcomes. A pilot's local object handle cannot identify
+the same object on the server. A global script or spawn could mutate
+the pilot's local copy during flight, even far outside the observed
+sector. Shared persistence and authoritative writes need independent
+verification. This experiment used two full simulation clients on one
+machine. A rented GPU-free provider still needs its own load measurement.
+[Attention study and controls](https://github.com/Unofficially-Online/X4-Online/blob/c39d13696bd52d73439266f6a92104c244ee5f4e/docs/ATTENTION-PER-PLAYER.md)
+
+**Direct impact evidence.** Silver's hit-H2 pair applied 39 incoming and
+two outgoing claims. An outgoing claim used an additional collision
+query and a later application of the accepted hit. That path establishes
+the identity and outcome of the claim it processes. We still need a
+read-only observation of an ordinary X4 hit on the firing client, with
+the projectile, shooter and actual target bound to the same collision.
+The relevant hit-handling source is identical between rk18 and rk20.
+Our recorded MFQ-419 case contains 36 projectile launches, one direct
+shooter notification naming the weapon, and 17 shield debits. No row
+joins the launched projectile to a processed impact. Two reciprocal
+shooters recorded 30 launches each and nine and five shield debits. Their
+direct contacts likewise identify the weapon. An occupied victim's
+`player_ship_hit` is valuable independent evidence and identifies the
+incoming projectile on that client. It cannot certify what the shooter
+observed in a different simulation. [Upstream native runs](https://github.com/Unofficially-Online/X4-Online/blob/c39d13696bd52d73439266f6a92104c244ee5f4e/reports/LOCKSTEP-CENSUS-20261028.txt#L344-L360)
+· [Local two-cockpit evidence](AUTHORITY-TWO-COCKPIT-COMBAT-20261126.md)
+
+**A flight check adopted from Silver.** We applied his steady-speed
+tolerance to the independent stock target-speed readings in the four
+Linux travel runs. For an expected 650 m/s, deviations over 2% occurred
+in two of 17 readings before Cobalt's correction and one of 17 with the
+correction on the short-gap route. All 17 long-gap readings were 400 m/s
+in both variants, the last transmitted speed before the missing
+acceleration. This measures X4's target-speed getter. The pixel display
+and the human internet session still need verification. [Upstream release check](https://github.com/Unofficially-Online/X4-Online/blob/c39d13696bd52d73439266f6a92104c244ee5f4e/tools/dev/release_check.py#L1316-L1356)
+· [Four-arm native flight report](AUTHORITY-COBALT-TRAVEL-BRAKE-NATIVE-20261129.md)
+
+## 2 December review of Silver's 0.23.0 release
+
+Silver published a Windows Steam installer for X4 9.00 on 1 December at
+`83177619`, seventeen commits after the rk20 review. Its release notes
+describe improved player hits, turret timing, camera and map behaviour,
+per-player mission progress and optional separate companies. The listed
+two-player acceptance covers missions, colours, death messages and performance.
+Three players and separate companies were outside that release run. The notes
+also identify undocking desyncs and the inability of a disconnected pilot to
+rejoin. [Release notes](https://github.com/Unofficially-Online/X4-Online/releases/tag/v0.23.0)
+
+The combat change retains an early shooter claim until its matching victim
+claim arrives. Silver reports 490 of 490 applied in one live PvP run. On the
+authority fork, maintain separate counters for shooter observations, server
+writes, receipts and the target's cockpit health. A receiver cannot recover a
+contact that the shooter's mod never emitted. Our internal experiment uses a
+direct Bolt hit followed by actual shield debits observed on the shooter.
+The server checks the two current pilot admissions and processes each accepted
+damage event once. A silent third-party hit can still be attributed to the
+wrong pilot during this short window. [Silver's PvP change](https://github.com/Unofficially-Online/X4-Online/commit/796afed3)
+
+The upstream development line at `6360466a` also describes separate flight
+modes, smoothing near superhighways and keeping travel drive engaged while the
+pilot opens the map. Include opening the map during travel and checking the
+other pilot's speed and direction in our flight test. The same upstream line
+disabled the host's drop-in option after a first-step divergence in a manual
+test. These later changes were outside the published 0.23.0 installer.
+[Development commit](https://github.com/Unofficially-Online/X4-Online/commit/57af792e)
+
+## 4 December 2026 comparison with other multiplayer engines
+
+### Silver's 0.25.2 and radar timing
+
+Silver released 0.25.2 for Windows on 4 December. His team measured an
+X4 radar camera that sometimes used a different heading from the drawn
+ship. In their two-client yaw test the share of frames using the older
+heading fell from 74% to zero after they accounted for the camera's
+actual heading. Vertical pitch still had exceptions. They also found
+that hitting a pilot could cancel another pilot's travel drive in a
+different sector. Their regression checks which pilot's travel ends.
+That is a directly reusable gameplay check for our independent-sector
+sessions. Their Windows renderer runs between shared lockstep simulation
+steps. Applying it to independently timed Linux and Windows clients would
+require separate X4 integration. [Release](https://github.com/Unofficially-Online/X4-Online/releases/tag/v0.25.2) · [Radar comparison](https://github.com/Unofficially-Online/X4-Online/blob/4836ed3c5a10315d5c57c120846d4b25bdfb67fc/docs/PLAYTEST.md#L113-L132) · [Combat and travel regression](https://github.com/Unofficially-Online/X4-Online/blob/4836ed3c5a10315d5c57c120846d4b25bdfb67fc/docs/PLAYTEST.md#L150-L163)
+
+### Neresco X4MP and X4 Shard
+
+Neresco X4MP can suspend local activity on a host-driven ship and pin
+the bound X4 object to a smoothed position. Its ordinary position rule
+moves from the preceding received target towards the latest one. It
+shortens the smoothing time as the estimated speed rises. Its published
+kill path identifies a victim for the host. It does not supply the
+per-projectile evidence needed by our shared shield calculation.
+[Replica movement](https://github.com/Neresco/X4Native_Linux/blob/0acec0f8bb50dee5814bbd6a1728cb90254f4b53/examples/x4mp_stream/x4mp_stream.cpp#L1465-L1506) · [Object placement](https://github.com/Neresco/X4Native_Linux/blob/0acec0f8bb50dee5814bbd6a1728cb90254f4b53/examples/x4mp_stream/x4mp_stream.cpp#L1565-L1616) · [Kill handling](https://github.com/Neresco/X4Native_Linux/blob/0acec0f8bb50dee5814bbd6a1728cb90254f4b53/examples/x4mp_stream/x4mp_stream.cpp#L1881-L1905)
+
+We evaluated that XYZ rule offline at each recorded render time using
+only the accepted positions already available to our observer. Each
+new message advances the previous target. The estimate uses its age
+since arrival, a 120 ms time constant, and the published 300 m parameter.
+Both methods were scored against the same sender positions interpolated
+between captures at most 250 ms apart. The runs used different inputs,
+so compare the two columns within each row.
+
+| Fast travel, above 1,000 m/s | Recorded renderer median position error | Neresco rule on our inputs |
+| --- | ---: | ---: |
+| 150 ms flight, 201 renders | 226.5 m | 316.6 m |
+| 125 ms flight, 223 renders | 186.9 m | 292.4 m |
+
+Using the slightly later local acceptance time gives 325.2 m and
+303.1 m respectively. The experiment covers unbroken contact. It measures
+numerical position targets and excludes AI suspension, sector entry,
+rendering and native physics in Neresco's own game. Our velocity-assisted
+path remains the better fit on these two inputs. [Native flight and trace provenance](AUTHORITY-TRAVEL-TURN-20261204.md)
+
+X4 Shard reads the actual ship position one frame after writing it and
+counts consecutive placement failures. It buffers snapshots, looks ahead
+for a bounded time and then holds. It uses a custom one-sector scenario.
+Its readback is a useful diagnostic precedent. For our moving ships the
+comparison must account for distance flown since the write. [Shard scenario](https://github.com/VolkMicro/x4-shard/tree/ed5fa192014929ffddffe1861fa6b10c7a1accd2) · [Position and readback](https://github.com/VolkMicro/x4-shard/blob/ed5fa192014929ffddffe1861fa6b10c7a1accd2/extension/x4shard/ui/x4shard_net.lua#L648-L707)
+
+### Flight and hit handling in other games
+
+FreeSpace 2 Open interpolates between timed poses and uses native physics
+after it exhausts the available samples. We checked the transition back to
+interpolation in our two fast flights. The largest native movement
+discrepancy on the 125 ms run occurred during continuous extrapolation.
+The next return to interpolation was 106 ms later. The 150 ms run's peak
+occurred during continuous interpolation. A change limited to the first
+frame after a gap would miss both peaks. [FreeSpace implementation](https://github.com/scp-fs2open/fs2open.github.com/blob/6f38ce6869cfdcec85e4e011a775688125d974c9/code/network/multi_interpolate.cpp#L16-L135)
+
+We also estimated one step of free flight on pairs where the underlying
+render stayed in extrapolation, the source sequence was unchanged, and
+the game clock advanced. The estimate starts from the measured native
+position on every pair and applies the previously credited velocity for
+the recorded X4 game-time interval. On the 150 ms recording the 95th
+percentile displacement error fell from 3.60 to 3.08 m over 101 pairs.
+On the 125 ms recording it fell from 5.63 to 3.21 m over 137 pairs.
+The maximum on the latter fell from 24.80 to 10.64 m. One separate pair
+with zero game-time advance became slightly worse, from 13.59 to 14.16 m.
+These are independent one-step estimates. Real physics and subsequent
+writes could change the result. A subsequent native flight retained all 55
+position writes during the braking interval. The estimate still needs a
+native measurement in which the observer actually skips a write.
+[One-step experiment](AUTHORITY-TRAVEL-TURN-20261204.md#one-step-native-coasting-experiment)
+
+LibreLancer, an open reimplementation of Freelancer, passes the struck
+object, projectile owner and munition to the server's damage handling at
+the point of collision. Its renderer can show the impact independently.
+That separation fits our shooter-confirmed hit rule. The missing input
+for contested X4 fights is the identity of the shooter for each charge
+to the target's shield. Sending a larger packet solves transport
+overhead once those hits have been attributed. [Projectile contacts](https://github.com/Librelancer/Librelancer/blob/68cc540ee41ed296a6bb6f99e1cfb0b055b21c10/src/LibreLancer/World/ProjectileManager.cs#L26-L49) · [Our native NPC test](AUTHORITY-NPC-SHIELD-SALVO-20261204.md)
+
+LibreLancer also groups the guns that fired into a visual launch message.
+We checked whether our X4 trace contains a comparable input. It contains
+36 distinct projectile handles from six gun components, six shots each
+over 0.367 game seconds, with 15 distinct logged firing times. The
+freighter took 18 shield hits. These data could drive an experiment
+showing the salvo to an observer while keeping the agreed damage rule.
+Cross-machine muzzle identity and flight direction still need proving.
+[LibreLancer's fire queue](https://github.com/Librelancer/Librelancer/blob/68cc540ee41ed296a6bb6f99e1cfb0b055b21c10/src/LibreLancer/World/ProjectileManager.cs#L119-L169)
+
+Frontier documents both direct player connections and server connections
+for Elite Dangerous. Its public networking guide provides diagnostics.
+It leaves projectile authority unspecified. For a concrete way to
+separate visible corrections from physics, Glenn Fiedler's published
+example applies a decaying offset only when drawing the object. Our
+current writer sets the position of the X4 ship used by radar and
+collisions. A separately drawable ship pose has yet to be verified on
+our fork. [Frontier's network guide](https://customersupport.frontier.co.uk/hc/en-us/articles/4405945325970-Network-Options-Configuration) · [Rendering an independent offset](https://gafferongames.com/post/state_synchronization/#visual-smoothing) · [Our ship writer](../src/authority/lua/company_hull_playback_x4.lua)
+
+TES3MP supplies a precedent for one client simulating NPCs in a loaded
+area. Its server checks which client owns the cell before relaying actor
+positions to observers. That ownership check fits our agreed area handover.
+In X4 the central server must also keep the universe and its save current
+when nobody is in that area. [TES3MP authority check](https://github.com/TES3MP/TES3MP/blob/49be5b6405d6ab427e06ed350cf76c715a1f3bdd/apps/openmw-mp/processors/actor/ProcessorActorPosition.hpp#L16-L25)

@@ -24,6 +24,46 @@ local function credits(cents)
     return string.format('%.0f.%02d Cr', (cents - remainder) / 100, remainder)
 end
 
+-- Change only the text of each owned balance cell. The native wallet
+-- and the stock refresh check still see local funds.
+local function release_balance_cell(context)
+    local header = context and context.header
+    if not header then return end
+    if header.properties.text == header.render then
+        header.properties.text = header.original
+    end
+    context.header = nil
+end
+
+local function bind_balance_cell(menu, context, balance_cents)
+    local panel = menu.playerinfotable
+    local row = panel and panel.rows and panel.rows[1]
+    local cell = row and row[2]
+    local properties = cell and cell.type == 'text' and cell.properties
+    if context.header and context.header.properties == properties then return end
+    release_balance_cell(context)
+    if not properties or type(properties.text) ~= 'function' then return end
+    local original = properties.text
+    local helper = getfenv(original).Helper
+    if not helper or type(helper.playerInfoConfigInfoText) ~= 'function' then return end
+
+    local function account_balance() return balance_cents(context) / 100 end
+    local function info_text(...)
+        return call_with_environment(helper.playerInfoConfigInfoText, {GetPlayerMoney = account_balance}, ...)
+    end
+    local scoped_helper = setmetatable({playerInfoConfigInfoText = info_text}, {__index = helper})
+    local function render(current, ...)
+        if current == cell and menu.playerinfotable == panel
+                and properties.text == render and context.header and context.header.render == render
+                and balance_cents(context) then
+            return call_with_environment(original, {Helper = scoped_helper}, current, ...)
+        end
+        return original(current, ...)
+    end
+    context.header = {properties = properties, original = original, render = render}
+    properties.text = render
+end
+
 local function quote_cents(total)
     local rounded = math.floor(total * 100 + 0.5)
     if rounded >= 1 and rounded <= 9007199254740991 then return rounded end
@@ -62,10 +102,12 @@ function TradeViewUI.install(options)
         stock[name] = menu[name]
         if type(stock[name]) ~= 'function' then return end
     end
-    local active_context
+    local active_context, dock_snapshot
+    local docked_menu = options.docked_menu
     local api = {}
 
     local function clear()
+        release_balance_cell(active_context)
         if active_context then market:close(); active_context = nil end
     end
 
@@ -82,6 +124,44 @@ function TradeViewUI.install(options)
     local function same_dock(expected, current)
         return expected and current and expected.ship == current.ship and expected.station == current.station
             and expected.sector == current.sector and expected.station_code == current.station_code
+    end
+
+    local function map_balance(context)
+        if owns_trade_context(context) and context.status == 'observed' and not context.used then
+            return context.view.balance
+        end
+    end
+
+    -- Keep the last observed balance for DockedMenu without retaining
+    -- any offers or orders when the map closes.
+    local function forget_dock_balance()
+        release_balance_cell(dock_snapshot)
+        dock_snapshot = nil
+    end
+
+    local function dock_balance(snapshot)
+        if snapshot == dock_snapshot and docked_menu.mode == 'docked'
+                and options.identity(docked_menu.currentplayership) == snapshot.dock.ship
+                and options.identity(docked_menu.currentcontainer) == snapshot.dock.station then
+            return snapshot.cents
+        end
+    end
+
+    local function update_dock_header()
+        local snapshot = dock_snapshot
+        if not snapshot then return end
+        local now = market.clock()
+        if now >= snapshot.next_check then
+            snapshot.next_check = now + 0.25
+            local dock = snapshot.dock
+            local ok, current = pcall(options.read_dock, dock.ship, dock.station)
+            if not ok or not same_dock(dock, current) then forget_dock_balance(); return end
+        end
+        if dock_balance(snapshot) then
+            bind_balance_cell(docked_menu, snapshot, dock_balance)
+        else
+            release_balance_cell(snapshot)
+        end
     end
 
     local function redraw()
@@ -211,6 +291,13 @@ function TradeViewUI.install(options)
         scale.max = maximum_purchase_quantity(context, offer)
         scale.maxselect = scale.max
         scale.start = math.min(scale.max, math.max(scale.min, scale.start))
+        -- X4 9.00 combines both directions in one row. The station's bid
+        -- adds a missing-cargo warning in slot 4 even for a valid purchase.
+        local bid, warnings = waredata.buy, result[8]
+        if warnings and scale.max > 0 and scale.start >= 0 and bid
+                and bid.ware == offer.ware and bid.cargo_units == 0 then
+            warnings[4] = nil
+        end
         return result
     end
 
@@ -300,6 +387,7 @@ function TradeViewUI.install(options)
         if not dock then clear(); return stock.initTradeContextData(...) end
         if not owns_trade_context(active_context) or not same_dock(dock, active_context.dock) then
             clear()
+            forget_dock_balance()
             data.orders = {}
             local view = market:open(dock)
             if view then view.get_ammo_type = menu.getAmmoTypeNameByWare end
@@ -374,13 +462,26 @@ function TradeViewUI.install(options)
 
     function api:consume(data)
         if owns_trade_context(active_context) and active_context.data == data then
+            local dock = active_context.dock
+            local observed_cents = map_balance(active_context)
             active_context.used = true
             self:stop()
+            if not docked_menu or not observed_cents then return end
+            -- A validated receipt can arrive after the map closes. A newer
+            -- view, changed dock or stopped session invalidates this callback.
+            -- Until then keep the observed amount without predicting payment.
+            local pending = {dock = dock, cents = observed_cents, next_check = 0}
+            dock_snapshot = pending
+            return function(cents)
+                if dock_snapshot == pending then pending.cents = cents end
+            end
         end
     end
 
     function api:stop()
+        forget_dock_balance()
         if active_context then
+            release_balance_cell(active_context)
             market:close()
             active_context.status, active_context.data.orders = 'unavailable', {}
             if owns_trade_context(active_context) then refresh(active_context) end
@@ -389,6 +490,7 @@ function TradeViewUI.install(options)
 
     function api:tick()
         local context = active_context
+        if not context or context.used then update_dock_header() end
         if not context then return end
         if not owns_trade_context(context) then clear(); return end
         if context.used or context.status == 'unavailable' then return end
@@ -403,13 +505,40 @@ function TradeViewUI.install(options)
                 if quantity > 0 then context.data.orders[id] = nil end
             end
         end
+        if docked_menu and context.view.status == 'observed' and context.status ~= 'observed' then
+            dock_snapshot = {dock = context.dock, cents = context.view.balance, next_check = 0}
+        end
         if context.view.status ~= context.status or sales_available ~= context.sales_available then
             context.sales_available = sales_available
             context.status = context.view.status
             refresh(context)
         end
+        if context.status == 'observed' then
+            bind_balance_cell(menu, context, map_balance)
+        else
+            release_balance_cell(context)
+        end
     end
 
+    -- One Lua state can return to the title and load another Company's save.
+    -- Restore only the functions this particular window still owns.
+    local installed = {}
+    for name, original in pairs(stock) do
+        if menu[name] ~= original then installed[name] = menu[name] end
+    end
+    function api:detach()
+        forget_dock_balance()
+        clear()
+        local intact = true
+        for name, handler in pairs(installed) do
+            if menu[name] == handler then
+                menu[name] = stock[name]
+            elseif menu[name] ~= stock[name] then
+                intact = false
+            end
+        end
+        return intact
+    end
     return api
 end
 X4LAN_COMPANY_TRADE_VIEW_UI = TradeViewUI

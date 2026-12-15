@@ -5,6 +5,16 @@
   <cue name="State">
    <actions>
     <create_group groupname="State.$sources"/>
+    <create_group groupname="State.$burst_guns"/>
+    <create_group groupname="State.$burst_target"/>
+    <set_value name="State.$burst_enabled" exact="false"/>
+    <set_value name="State.$pve_target_index" exact="0"/>
+    <set_value name="State.$allow_target_component" exact="false"/>
+    <set_value name="State.$burst_open" exact="false"/>
+    <set_value name="State.$component_witness" exact="null"/>
+    <set_value name="State.$request" exact="0"/>
+    <set_value name="State.$nonce" exact="'legacy'"/>
+    <set_value name="State.$burst_window" exact="0"/>
     <set_value name="State.$epoch" exact="''"/>
     <set_value name="State.$index" exact="0"/>
    </actions>
@@ -29,31 +39,141 @@
         and @md.X4AuthorityShipRegistry.State.$byship.{$ship} == State.$index"/>
      </actions>
     </library>
+    <library name="EndBurst" purpose="include_actions">
+     <actions>
+      <set_value name="State.$burst_open" exact="false"/>
+      <set_value name="State.$component_witness" exact="null"/>
+      <clear_group group="State.$burst_target"/>
+      <set_value name="$summary" exact="'%s:%s|%s|%s|%s|%s|%s|%s'.[State.$nonce,State.$request,$burst_result,
+           ((player.age - State.$armed_time) / 1ms)i,State.$burst_observed,
+           if $burst_result == 'complete' then $target.shield else 0,
+           if $burst_result == 'complete' then $target.hull else 0,State.$burst_window]"/>
+      <do_if value="$burst_result == 'complete' and @State.$paired_components gt 0">
+       <raise_lua_event name="'X4AuthorityCompanyGunSource.BurstComponentEnd'"
+                        param="'%s|%s'.[$summary,State.$paired_components]"/>
+      </do_if>
+      <do_else>
+       <raise_lua_event name="'X4AuthorityCompanyGunSource.BurstEnd'" param="$summary"/>
+      </do_else>
+     </actions>
+    </library>
+    <library name="MatchBurstRole" purpose="include_actions">
+     <actions>
+      <set_value name="$eligible_burst_role" exact="$target.owner == faction.player and $target.trueowner == faction.player"/>
+      <do_if value="State.$pve_target_index gt 0">
+       <set_value name="$eligible_burst_role" exact="$targetindex == State.$pve_target_index
+          and $target.owner != null and $target.owner != faction.player and $target.trueowner != faction.player
+          and @$target.pilot.isclass.npc and $target.pilot.assignedcontrolled == $target
+          and not $target.isinternallystored and $target.attention ge attention.visible
+          and @$target.sector.isclass.sector and $target == @player.target and @$ship.currentradarrange gt 0m
+          and $target.distanceto.{$ship} le $ship.currentradarrange"/>
+      </do_if>
+     </actions>
+    </library>
+    <library name="MatchBurstTarget" purpose="include_actions">
+     <actions>
+      <set_value name="$ship" exact="@player.controlled"/>
+      <include_actions ref="MatchSeat"/>
+      <set_value name="$target" exact="State.$burst_victim"/>
+      <set_value name="$targetindex" exact="State.$burst_index"/>
+      <set_value name="$valid_target" exact="$matched and @$target.isclass.ship and $target.isoperational
+          and $target.sector == $ship.sector and $target.isphysicsready"/>
+      <do_if value="$valid_target">
+       <include_actions ref="MatchBurstRole"/>
+       <set_value name="$valid_target" exact="$eligible_burst_role
+          and (State.$pve_target_index == 0 or $target.sector == State.$burst_sector)"/>
+      </do_if>
+      <set_value name="$valid_target" exact="$valid_target
+          and @md.X4AuthorityShipRegistry.State.$ships.{State.$burst_index} == $target
+          and @md.X4AuthorityShipRegistry.State.$byship.{$target} == State.$burst_index"/>
+     </actions>
+    </library>
     <cue name="Arm" instantiate="true" namespace="this">
      <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunSource'" control="'Arm'"/></conditions>
      <actions>
       <clear_group group="State.$sources"/>
+      <clear_group group="State.$burst_guns"/>
+      <clear_group group="State.$burst_target"/>
+      <set_value name="State.$burst_open" exact="false"/>
+      <set_value name="State.$component_witness" exact="null"/>
       <set_value name="$args" exact="event.param3"/>
       <set_value name="State.$epoch" exact="@$args.$epoch"/>
       <set_value name="State.$index" exact="@$args.$index"/>
+      <set_value name="State.$request" exact="@$args.$request"/>
+      <set_value name="State.$nonce" exact="@$args.$nonce"/>
+      <set_value name="State.$armed_time" exact="player.age"/>
+      <set_value name="State.$burst_enabled" exact="@$args.$shield_burst == true"/>
+      <set_value name="$pve_target_index" exact="@$args.$pve_target_index"/>
+      <set_value name="State.$pve_target_index" exact="0"/>
+      <do_if value="State.$burst_enabled and (typeof $pve_target_index).isnumeric
+          and $pve_target_index ge 1 and $pve_target_index le 200000
+          and $pve_target_index == ($pve_target_index)i and $pve_target_index != State.$index">
+       <set_value name="State.$pve_target_index" exact="$pve_target_index"/>
+      </do_if>
+      <set_value name="State.$allow_target_component" exact="State.$burst_enabled and @$args.$allow_target_component == true"/>
+      <do_if value="State.$pve_target_index gt 0">
+       <set_value name="State.$allow_target_component" exact="false"/>
+      </do_if>
       <set_value name="$ship" exact="@player.controlled"/>
       <include_actions ref="MatchSeat"/>
       <do_if value="$matched">
        <add_to_group groupname="State.$sources" object="$ship"/>
+       <do_if value="State.$burst_enabled">
+        <add_to_group groupname="State.$burst_guns" list="$ship.weapons.operational.list"/>
+       </do_if>
        <raise_lua_event name="'X4AuthorityCompanyGunSource.Ready'"
-                        param="'%s|%s|%s'.[$args.$request,State.$epoch,State.$index]"/>
+                        param="'%s:%s|%s|%s'.[State.$nonce,$args.$request,State.$epoch,State.$index]"/>
       </do_if>
      </actions>
     </cue>
     <cue name="Disarm" instantiate="true" namespace="this">
      <conditions><event_ui_triggered screen="'X4AuthorityCompanyGunSource'" control="'Disarm'"/></conditions>
-     <actions><clear_group group="State.$sources"/></actions>
+     <actions>
+      <set_value name="$args" exact="event.param3"/>
+      <do_if value="@$args.$nonce == State.$nonce and @$args.$request == State.$request">
+       <set_value name="State.$burst_enabled" exact="false"/>
+       <clear_group group="State.$sources"/>
+       <clear_group group="State.$burst_guns"/>
+       <clear_group group="State.$burst_target"/>
+       <set_value name="State.$burst_open" exact="false"/>
+       <set_value name="State.$component_witness" exact="null"/>
+      </do_if>
+     </actions>
     </cue>
     <cue name="Contact" instantiate="true" namespace="this">
      <conditions>
       <event_object_attacked_object group="State.$sources" method="killmethod.hitbybullet"/>
      </conditions>
      <actions>
+      <set_value name="$interrupted" exact="State.$burst_open"/>
+      <do_if value="$interrupted">
+       <set_value name="$paired" exact="false"/>
+       <do_if value="@State.$allow_target_component">
+        <set_value name="$component" exact="@event.param3.{1}"/>
+        <set_value name="$gun" exact="@event.param3.{2}"/>
+        <include_actions ref="MatchBurstTarget"/>
+        <set_value name="$same_component" exact="$component and @State.$component_witness.{1} == State.$burst_window
+           and @State.$component_witness.{2} == player.age and @State.$component_witness.{3} == $component"/>
+        <set_value name="$paired" exact="$valid_target and event.object == $ship and event.param == $target
+           and $same_component and $component != $target and @$component.parent == $target and @$component.object == $target
+           and @$gun.object == $ship and @$gun.macro.id == 'weapon_gen_s_gatling_01_mk2_macro'
+           and State.$paired_components lt 64"/>
+        <debug_text text="'AUTH_PVP_SHIELD_DIRECT_OVERLAP window=%s debits=%s local_shooter=%s same_victim=%s root_component=%s parent_is_victim=%s object_is_victim=%s gun_on_shooter=%s bolt_mk2=%s same_observed_component_and_tick=%s'.[
+          State.$burst_window,State.$burst_observed,event.object == player.controlled,event.param == State.$burst_victim,
+          $component == State.$burst_victim,@$component.parent == State.$burst_victim,@$component.object == State.$burst_victim,
+          @$gun.object == event.object,@$gun.macro.id == 'weapon_gen_s_gatling_01_mk2_macro',$same_component]"/>
+       </do_if>
+       <do_if value="$paired">
+        <!-- The component is not a root contact. Lua checks this mount before accepting any ship shield loss. -->
+        <set_value name="State.$component_witness" exact="null"/>
+        <set_value name="State.$paired_components" operation="add" exact="1"/>
+        <raise_lua_event name="'X4AuthorityCompanyGunSource.BurstComponent'"
+                         param="'%s:%s|%s|%s|%s'.[State.$nonce,State.$request,State.$burst_window,State.$paired_components,$gun]"/>
+       </do_if>
+       <do_else>
+        <set_value name="$burst_result" exact="'direct_overlap'"/><include_actions ref="EndBurst"/>
+       </do_else>
+      </do_if>
       <set_value name="$ship" exact="event.object"/>
       <include_actions ref="MatchSeat"/>
       <do_if value="$matched">
@@ -69,10 +189,138 @@
           and $targetindex le md.X4AuthorityShipRegistry.State.$last and $targetindex == ($targetindex)i
           and @md.X4AuthorityShipRegistry.State.$ships.{$targetindex} == $target">
          <raise_lua_event name="'X4AuthorityCompanyGunSource.Contact'"
-                          param="'%s|%s|%s|%s|%s|%s'.[State.$epoch,State.$index,$targetindex,$ship,$weapon,$weaponmacro]"/>
+                          param="'%s:%s|%s|%s|%s|%s|%s|%s'.[State.$nonce,State.$request,State.$epoch,State.$index,$targetindex,$ship,$weapon,$weaponmacro]"/>
+         <include_actions ref="MatchBurstRole"/>
+         <do_if value="State.$burst_enabled and not $interrupted
+             and $weaponmacro == 'weapon_gen_s_gatling_01_mk2_macro'
+             and $eligible_burst_role
+             and $target.sector == $ship.sector and $target.isphysicsready and $target.shield gt 26">
+          <set_value name="State.$burst_open" exact="true"/>
+          <set_value name="State.$paired_components" exact="0"/>
+          <set_value name="State.$burst_victim" exact="$target"/>
+          <set_value name="State.$burst_index" exact="$targetindex"/>
+          <set_value name="State.$burst_sector" exact="$target.sector"/>
+          <set_value name="State.$burst_started" exact="player.age"/>
+          <set_value name="State.$burst_seq" exact="0"/>
+          <set_value name="State.$burst_observed" exact="0"/>
+          <set_value name="State.$burst_window" operation="add" exact="1"/>
+          <add_to_group groupname="State.$burst_target" object="$target"/>
+          <raise_lua_event name="'X4AuthorityCompanyGunSource.BurstOpen'"
+                           param="'%s:%s|%s|%s|%s|%s|%s|%s'.[State.$nonce,State.$request,$targetindex,$target,((player.age - State.$armed_time) / 1ms)i,$target.shield,$target.hull,State.$burst_window]"/>
+         </do_if>
         </do_if>
        </do_if>
       </do_if>
+     </actions>
+    </cue>
+    <cue name="BurstFired" instantiate="true" namespace="this">
+     <conditions><event_weapon_fired group="State.$burst_guns"/></conditions>
+     <actions>
+      <set_value name="$weapon" exact="event.object"/>
+      <set_value name="$source" exact="@$weapon.object"/>
+      <set_value name="$projectile" exact="@event.param"/>
+      <raise_lua_event name="'X4AuthorityCompanyGunSource.BurstFired'"
+                       param="'%s:%s|%s|%s|%s|%s|%s|%s'.[State.$nonce,State.$request,((player.age - State.$armed_time) / 1ms)i,$source,$weapon,@$weapon.macro.id,$projectile,@$projectile.macro.id]"/>
+     </actions>
+    </cue>
+    <cue name="BurstShield" instantiate="true" namespace="this">
+     <conditions>
+      <event_object_shield_damaged group="State.$burst_target"/>
+      <check_value value="State.$burst_open"/>
+     </conditions>
+     <actions>
+      <set_value name="State.$burst_observed" operation="add" exact="1"/>
+      <include_actions ref="MatchBurstTarget"/>
+      <do_if value="$valid_target and event.object == $target and event.param == $target
+          and @$target.lastattacker == $ship and @event.param3 == 26 and @event.param2 == $target.shield
+          and State.$burst_seq lt 64">
+       <set_value name="State.$burst_seq" operation="add" exact="1"/>
+       <raise_lua_event name="'X4AuthorityCompanyGunSource.BurstShield'"
+                        param="'%s:%s|%s|%s|%s|%s|%s'.[State.$nonce,State.$request,State.$burst_seq,((player.age - State.$armed_time) / 1ms)i,$target.shield,$target.hull,State.$burst_window]"/>
+      </do_if>
+      <do_else>
+       <set_value name="$burst_result" exact="if $valid_target then 'shield_invalid' else 'target_changed'"/>
+       <include_actions ref="EndBurst"/>
+      </do_else>
+     </actions>
+    </cue>
+    <cue name="BurstAttacked" instantiate="true" namespace="this">
+     <conditions>
+      <event_object_attacked group="State.$burst_target"/>
+      <check_value value="State.$burst_open"/>
+     </conditions>
+     <actions>
+      <do_if value="event.param != player.controlled or @event.param2 != killmethod.hitbybullet
+                    or (@event.param3 != event.object and not (State.$allow_target_component
+                       and event.object == State.$burst_victim and @event.param3.parent == event.object
+                       and @event.param3.object == event.object))">
+       <debug_text text="'AUTH_PVP_SHIELD_COMPETING_ATTACK cue=BurstAttacked window=%s elapsed_ms=%s debits=%s attacker_is_local=%s method_is_bullet=%s payload_matches_victim=%s payload_first_matches_victim=%s attacker_role=%s victim_is_burst_target=%s payload_parent_is_victim=%s payload_object_is_victim=%s'.[
+         State.$burst_window,((player.age - State.$armed_time) / 1ms)i,State.$burst_observed,
+         event.param == player.controlled,@event.param2 == killmethod.hitbybullet,
+         @event.param3 == event.object,@event.param3.{1} == event.object,
+         if not @event.param then 'missing' else if event.param == player.controlled then 'local' else if event.param == event.object then 'victim' else 'other',
+         event.object == State.$burst_victim,@event.param3.parent == event.object,@event.param3.object == event.object]"/>
+       <set_value name="$burst_result" exact="'competing_attack'"/><include_actions ref="EndBurst"/>
+      </do_if>
+      <do_elseif value="@event.param3 != event.object">
+       <!-- The notification identifies an attached component. Only BurstShield counts shield debits. -->
+       <set_value name="State.$component_witness" exact="[State.$burst_window,player.age,event.param3]"/>
+       <debug_text text="'AUTH_PVP_SHIELD_TARGET_COMPONENT window=%s debits=%s'.[State.$burst_window,State.$burst_observed]"/>
+      </do_elseif>
+     </actions>
+    </cue>
+    <cue name="BurstOtherWeapon" instantiate="true" namespace="this">
+     <conditions>
+      <event_object_attacked_object group="State.$sources"/>
+      <check_value value="State.$burst_open and @event.param2 != killmethod.hitbybullet"/>
+     </conditions>
+     <actions>
+      <debug_text text="'AUTH_PVP_SHIELD_COMPETING_ATTACK cue=BurstOtherWeapon window=%s elapsed_ms=%s debits=%s attacker_is_local=%s method_is_bullet=%s payload_matches_victim=%s payload_first_matches_victim=%s victim_role=%s'.[
+        State.$burst_window,((player.age - State.$armed_time) / 1ms)i,State.$burst_observed,
+        event.object == player.controlled,@event.param2 == killmethod.hitbybullet,
+        @event.param and @event.param3 == event.param,@event.param and @event.param3.{1} == event.param,
+        if not @event.param then 'missing' else if event.param == event.object then 'attacker' else if event.param == player.controlled then 'local' else if event.param == State.$burst_victim then 'burst_target' else 'other']"/>
+      <set_value name="$burst_result" exact="'competing_attack'"/><include_actions ref="EndBurst"/>
+     </actions>
+    </cue>
+    <cue name="BurstHull" instantiate="true" namespace="this">
+     <conditions>
+      <event_object_hull_damaged group="State.$burst_target"/>
+      <check_value value="State.$burst_open"/>
+     </conditions>
+     <actions><set_value name="$burst_result" exact="'hull_damage'"/><include_actions ref="EndBurst"/></actions>
+    </cue>
+    <cue name="BurstCollision" instantiate="true" namespace="this">
+     <conditions>
+      <event_object_collided group="State.$burst_target"/>
+      <check_value value="State.$burst_open"/>
+     </conditions>
+     <actions><set_value name="$burst_result" exact="'collision'"/><include_actions ref="EndBurst"/></actions>
+    </cue>
+    <cue name="BurstSourceCollision" instantiate="true" namespace="this">
+     <conditions>
+      <event_object_collided group="State.$sources"/>
+      <check_value value="State.$burst_open"/>
+     </conditions>
+     <actions><set_value name="$burst_result" exact="'collision'"/><include_actions ref="EndBurst"/></actions>
+    </cue>
+    <cue name="BurstDeath" instantiate="true" namespace="this">
+     <conditions>
+      <event_object_destroyed group="State.$burst_target"/>
+      <check_value value="State.$burst_open"/>
+     </conditions>
+     <actions><set_value name="$burst_result" exact="'target_changed'"/><include_actions ref="EndBurst"/></actions>
+    </cue>
+    <cue name="BurstWindow" instantiate="true" namespace="this" checkinterval="0.05s">
+     <conditions><check_value value="State.$burst_open"/></conditions>
+     <actions>
+      <include_actions ref="MatchBurstTarget"/>
+      <do_if value="not $valid_target or player.age - State.$burst_started gt 0.85s">
+       <set_value name="$burst_result" exact="if $valid_target then 'timer_late' else 'target_changed'"/><include_actions ref="EndBurst"/>
+      </do_if>
+      <do_elseif value="player.age - State.$burst_started ge 0.70s">
+       <set_value name="$burst_result" exact="'complete'"/><include_actions ref="EndBurst"/>
+      </do_elseif>
      </actions>
     </cue>
    </cues>

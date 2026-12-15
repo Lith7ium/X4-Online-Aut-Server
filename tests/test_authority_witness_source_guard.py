@@ -32,15 +32,30 @@ class GuardTests(unittest.TestCase):
         self.guard=subject.WitnessSourceGuard(self.store,self.cp)
 
     def test_initial_full_validation_and_cached_repeat_checks_hash_without_parsing(self):
-        with mock.patch.object(checkpoints,'_validate_save',wraps=checkpoints._validate_save) as validation:
+        with mock.patch.object(checkpoints,'_validate_save',wraps=checkpoints._validate_save) as validation, \
+             mock.patch.object(checkpoints,'_file_digest',wraps=checkpoints._file_digest) as digest:
             another=subject.WitnessSourceGuard(self.store,self.cp)
-            self.assertGreaterEqual(validation.call_count,2)
+            validation.assert_called_once_with(self.cp.path)
+            # Both CONFIRMED and CURRENT are checked before and after the snapshot.
+            self.assertEqual(digest.call_args_list,[mock.call(self.cp.path)]*4)
         with mock.patch.object(checkpoints,'_validate_save',side_effect=AssertionError('unexpected parse')), \
              mock.patch.object(subject.registry,'saved_status',side_effect=AssertionError('unexpected status parse')), \
              mock.patch.object(subject.witness,'verify',side_effect=AssertionError('unexpected witness parse')), \
              mock.patch.object(subject.hashlib,'sha256',wraps=subject.hashlib.sha256) as sha:
             self.assertTrue(another.check());self.assertTrue(another.check())
             self.assertGreaterEqual(sha.call_count,2)
+
+    def test_initialization_rechecks_save_digest_after_snapshot(self):
+        capture=subject.WitnessSourceGuard._capture
+        def mutate_after_snapshot(guard):
+            baseline=capture(guard)
+            data=bytearray(self.cp.path.read_bytes())
+            data[4]^=1
+            self.cp.path.write_bytes(data)
+            return baseline
+        with mock.patch.object(subject.WitnessSourceGuard,'_capture',mutate_after_snapshot):
+            with self.assertRaisesRegex(checkpoints.CheckpointError,'checkpoint content does not match manifest'):
+                subject.WitnessSourceGuard(self.store,self.cp)
 
     def test_metadata_check_never_reads_compressed_save(self):
         original_read=os.read

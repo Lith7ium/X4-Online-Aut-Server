@@ -180,10 +180,11 @@ probe.row.index=1;probe.row.sequence=1;assert(not pcall(descriptor.new,probe))
 ffi.cdef[[
  void TestMotionContext(uint64_t sector,uint64_t zone,uint64_t highway,uint64_t controlled,bool enter);
  int TestPoseReads(void);
+ void TestShipValid(bool valid);
 ]]
 local old_sector='ok|0x29|ship_a|argon|0x2b|sector_a'
 local boundary='superhighway_boundary_recheck'
-local function crossing(opt_in)
+local function crossing(opt_in, capture_clock)
  ffi.C.TestMotionContext(43,0,0,41,false)
  ffi.C.TestReset();ffi.C.TestUnpause()
  baseline_ok=true;now=10
@@ -192,7 +193,7 @@ local function crossing(opt_in)
  opts.recheck_superhighway_boundary=opt_in
  opts.real_time_motion=true
  opts.recover_expired_pending=true
- opts.capture_clock=function()return now end
+ opts.capture_clock=capture_clock or function()return now end
  opts.diagnostics=true
  opts.fault=function(reason)failures[#failures+1]=reason end
  local source=assert(sampler.new_x4(opts))
@@ -233,19 +234,87 @@ for _,inside_pose in ipairs({false,true}) do
  assert(success and not gap and pose.sequence==3 and not pose.real_velocity and #failures==0)
 end
 
+-- A stale MD sector can disagree with the live context on either side
+-- of the pose read. Recheck once, then require a fresh MD descriptor.
+local destination_sector='ok|0x29|ship_a|argon|0x2f|sector_b'
+for _,change in ipairs({'before','during','exit_highway','return_to_source'}) do
+ local armed=false
+ local destination=change=='return_to_source' and 43 or 47
+ local source,failures=crossing(true,function()
+  if armed then ffi.C.TestMotionContext(destination,0,0,41,false) end
+  return now
+ end)
+ assert(respond(source,request(source)))
+ local _,moving=respond(source,request(source))
+ assert(moving.real_velocity)
+ local rid=request(source)
+ local reads=ffi.C.TestPoseReads()
+ if change=='before' then
+  ffi.C.TestMotionContext(destination,0,0,41,false)
+ elseif change~='during' then
+  ffi.C.TestMotionContext(0,45,45,41,false)
+ end
+ armed=true
+ local accepted,pose,gap=respond(source,rid)
+ assert(accepted and not pose and gap==boundary,change)
+ assert(ffi.C.TestPoseReads()==reads+(change=='during' and 1 or 0))
+ local fresh=request(source)
+ assert(fresh~=rid)
+ accepted,pose,gap=respond(source,fresh,destination==43 and old_sector or destination_sector)
+ assert(accepted and not gap and pose.sequence==3 and not pose.real_velocity and #failures==0)
+ assert(pose.sector_macro==(destination==43 and 'sector_a' or 'sector_b'))
+end
+
+-- A suspension ends the outstanding boundary proof. Revalidate the
+-- binding on reset before allowing one more read in the new window.
+do
+ local source,failures=crossing(true)
+ assert(respond(source,request(source)))
+ local rid=request(source)
+ ffi.C.TestMotionContext(0,45,45,41,false)
+ local accepted,_,gap=respond(source,rid)
+ assert(accepted and gap==boundary and source:reset_baseline(1))
+ accepted,_,gap=respond(source,request(source))
+ assert(accepted and gap==boundary and #failures==0)
+end
+
 for _,context in ipairs({
- {false,0,45,45,41}, -- disabled
- {true,99,45,45,41}, -- a different nonzero sector
- {true,0,0,0,41},   -- no zone
- {true,0,45,46,41}, -- different native zone and highway
- {true,0,45,45,42}, -- player now controls another ship
+ {false,0,45,45,41,'snapshot_sector_missing'}, -- no gap opt-in
+ {true,99,45,45,41,'snapshot_sector_changed'}, -- nonexistent sector
+ {true,41,0,0,41,'snapshot_sector_changed'}, -- valid ship, not a sector
+ {true,47,0,0,42,'snapshot_sector_changed'}, -- lost control of the original ship
+ {false,47,0,0,41,'snapshot_sector_changed'}, -- no gap opt-in
+ {true,0,0,0,41,'snapshot_highway_unconfirmed'},
+ {true,0,45,46,41,'snapshot_highway_unconfirmed'},
+ {true,0,45,45,42,'snapshot_highway_unconfirmed'}, -- another controlled ship
 }) do
  local source,failures=crossing(context[1])
  local rid=request(source)
+ local reads=ffi.C.TestPoseReads()
  ffi.C.TestMotionContext(context[2],context[3],context[4],context[5],false)
- assert(not respond(source,rid) and source:state()=='failed')
- assert(failures[1]=='sample_reader_response_snapshot_callback')
+ local accepted,pose=respond(source,rid)
+ assert(not accepted and not pose and source:state()=='failed' and ffi.C.TestPoseReads()==reads)
+ assert(failures[1]=='sample_reader_response_'..context[6])
 end
+
+local function rejected_snapshot(reason, change, body, capture_clock)
+ local source,failures=crossing(false,capture_clock)
+ local rid=request(source)
+ local reads=ffi.C.TestPoseReads()
+ if change then change() end
+ local accepted,pose=respond(source,rid,body)
+ assert(not accepted and not pose and source:state()=='failed')
+ assert(failures[1]=='sample_reader_response_'..reason)
+ return ffi.C.TestPoseReads()-reads
+end
+
+assert(rejected_snapshot('snapshot_ship_invalid',function() ffi.C.TestShipValid(false) end)==0)
+ffi.C.TestShipValid(true)
+assert(rejected_snapshot('snapshot_sector_invalid',nil,'ok|0x29|ship_a|argon|0x63|sector_a')==0)
+assert(rejected_snapshot('snapshot_sector_missing',function()
+ ffi.C.TestMotionContext(43,45,45,41,true)
+end)==1) -- Context lost after reading XYZ still yields no sample.
+assert(rejected_snapshot('snapshot_callback',nil,nil,function() error('raw engine error') end)==0)
 
 for _,failure in ipairs({
  {old_sector,'sample_boundary_recheck_exhausted'},

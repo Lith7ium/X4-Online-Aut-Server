@@ -9,7 +9,7 @@ import stat
 import sys
 from threading import Thread
 
-from authority.company_npc_measurement import NPC_CODE, NPC_INDEX, PILOT_INDEX, validate_measurement_trial
+from authority.company_npc_measurement import NPC_CODE, NPC_INDEX, PILOT_INDEX, SHIELD_PILOTS, validate_measurement_trial
 from authority.company_ship_selection import CompanyShipSelector
 from authority.file_fingerprints import same_path_and_descriptor
 
@@ -17,10 +17,16 @@ _MAX_CONNECTION_BYTES = 4096
 
 
 def company_channel_options(args: Namespace) -> dict[str, bool]:
+    if getattr(args, 'trial_motion_wake', False) and not args.company_motion:
+        raise ValueError('--trial-motion-wake requires --company-motion')
     if getattr(args, 'company_combat', False) and not args.company_motion:
         raise ValueError('--company-combat requires --company-motion')
+    if getattr(args, 'company_pvp_shield_burst', False) and (
+            not getattr(args, 'company_combat', False) or not getattr(args, 'company_cockpit_playback', False)):
+        raise ValueError('--company-pvp-shield-burst requires --company-combat and automatic --company-cockpit-playback')
     return {
-        name: True for name in ('company_motion', 'company_combat', 'combat_capture')
+        name: True for name in ('company_motion', 'company_combat', 'combat_capture', 'company_pvp_shield_burst',
+                                'trial_motion_wake')
         if getattr(args, name, False)
     }
 
@@ -48,14 +54,36 @@ def company_trade_options(args: Namespace) -> dict[str, bool]:
     }
 
 
+def validate_npc_shield_sync(enabled, *, shooter=False, base_game_only, pilot_index, observed_npc, observe_npc_health,
+                             company_combat, combat_capture, other_npc_trial, other_shooter_trial=False):
+    if enabled is False and shooter is False:
+        return {}
+    if type(enabled) is not bool or type(shooter) is not bool or (enabled and shooter):
+        raise ValueError('choose exactly one NPC shield sync trial')
+    flag = '--trial-npc-shooter-sync' if shooter else '--trial-npc-shield-sync'
+    if (base_game_only is not True or observe_npc_health is not True
+            or type(pilot_index) is not int or pilot_index not in SHIELD_PILOTS or observed_npc != (NPC_INDEX, NPC_CODE)):
+        raise ValueError(f'{flag} requires --base-game-only, --trial-npc-health, '
+                         '--company-ship-index 1073 or 1074 and --observe-registered-npc 943 MFQ-419')
+    if company_combat is not shooter:
+        raise ValueError(f'{flag} {"requires" if shooter else "excludes"} --company-combat')
+    if shooter and other_shooter_trial:
+        raise ValueError(f'{flag} excludes PvP bursts, motion wake and undock trials')
+    if combat_capture or other_npc_trial:
+        raise ValueError(f'{flag} excludes combat capture and other NPC trials')
+    return {'sync_npc_shooter': True} if shooter else {'sync_npc_shield': True}
+
+
 def company_view_options(args: Namespace, *, hold_npc: bool = False) -> dict[str, bool | int | tuple[int, str]]:
-    from authority.company_motion_source import validate_npc_observation, validate_playback_index
+    from authority.company_motion_source import validate_map_marker, validate_npc_observation, validate_playback_index
 
     cockpit_index = args.company_cockpit_playback_index
     radar_playback = getattr(args, 'company_cockpit_playback', False) or cockpit_index is not None
     playback_index = cockpit_index if cockpit_index is not None else args.company_hull_playback_index
     observed_npc = validate_npc_observation(getattr(args, 'observe_registered_npc', None),
                                             company_motion=args.company_motion, own_index=args.company_ship_index)
+    map_marker = getattr(args, 'company_map_marker', False)
+    validate_map_marker(map_marker, company_motion=args.company_motion, observed_npc=observed_npc)
     measurement = getattr(args, 'trial_registered_npc_measurement', False)
     base_game_only = getattr(args, 'base_game_only', False)
     validate_measurement_trial(measurement, base_game_only=base_game_only,
@@ -63,18 +91,53 @@ def company_view_options(args: Namespace, *, hold_npc: bool = False) -> dict[str
     if hold_npc and (not base_game_only or args.company_ship_index != PILOT_INDEX
                      or observed_npc != (NPC_INDEX, NPC_CODE)):
         raise ValueError('NPC hold trial requires the vanilla HVC-420 pilot and observation of MFQ-419')
+    native_velocity = getattr(args, 'company_cockpit_native_velocity', False)
+    if native_velocity and (not radar_playback or playback_index is not None or not args.company_motion):
+        raise ValueError('--company-cockpit-native-velocity requires --company-motion and automatic --company-cockpit-playback')
     validate_playback_index(playback_index, company_motion=args.company_motion,
                             own_index=args.company_ship_index, cockpit_radar_playback=radar_playback)
+
+    continuous_playback = getattr(args, 'company_cockpit_continuous_playback', False)
+    if continuous_playback and (not radar_playback or playback_index is not None or not args.company_motion):
+        raise ValueError('--company-cockpit-continuous-playback requires --company-motion and --company-cockpit-playback')
+    flight_trail = getattr(args, 'company_flight_trail', False)
+    if flight_trail and not continuous_playback:
+        raise ValueError('--company-flight-trail requires --company-cockpit-continuous-playback')
+    placement = getattr(args, 'company_radar_placement', False)
+    if placement and (not radar_playback or playback_index is not None or not args.company_motion):
+        raise ValueError('--company-radar-placement requires --company-motion and automatic --company-cockpit-playback')
 
     options: dict[str, bool | int | tuple[int, str]] = {}
     if observed_npc:
         options['observed_npc'] = observed_npc
+    if getattr(args, 'trial_npc_health', False):
+        if not base_game_only or not observed_npc:
+            raise ValueError('--trial-npc-health requires --base-game-only and --observe-registered-npc')
+        options['observe_npc_health'] = True
+    shooter = getattr(args, 'trial_npc_shooter_sync', False)
+    if getattr(args, 'trial_npc_shield_sync', False) or shooter:
+        options.update(validate_npc_shield_sync(
+            args.trial_npc_shield_sync, shooter=shooter, base_game_only=base_game_only,
+            pilot_index=args.company_ship_index, observed_npc=observed_npc,
+            observe_npc_health=args.trial_npc_health, company_combat=args.company_combat,
+            combat_capture=args.combat_capture, other_npc_trial=hold_npc or measurement,
+            other_shooter_trial=args.company_pvp_shield_burst or args.trial_motion_wake or args.company_undock_test))
+    if map_marker:
+        options['private_map_marker'] = True
     if measurement:
         options['registered_npc_local_measurement'] = True
     if playback_index is not None:
         options['company_hull_playback_index'] = playback_index
     if radar_playback:
         options['cockpit_radar_playback'] = True
+    if continuous_playback:
+        options['cockpit_continuous_playback'] = True
+    if native_velocity:
+        options['cockpit_native_velocity'] = True
+    if flight_trail:
+        options['flight_trail_trial'] = True
+    if placement:
+        options['private_radar_placement'] = True
     return options
 
 
@@ -116,22 +179,36 @@ def _read_settings(path, *, require_private=False):
 def read_connection_settings(path, *, require_private=False):
     """Read bounded credentials without putting them on the command line."""
     settings = _read_settings(path, require_private=require_private)
-    expected = {'server_host', 'server_port', 'server_fingerprint',
-                'shared_key', 'file_token', 'file_slot'}
-    if type(settings) is not dict or set(settings) != expected:
+    stable_fields = {'server_host', 'server_port', 'server_fingerprint', 'shared_key'}
+    legacy_fields = stable_fields | {'file_token', 'file_slot'}
+    if type(settings) is not dict:
+        raise ValueError('unexpected connection fields')
+    fresh = set(settings) == stable_fields | {'version'}
+    if fresh:
+        version = settings.pop('version')
+        if type(version) is not int or version != 2:
+            raise ValueError('unsupported connection version')
+    elif set(settings) != legacy_fields:
         raise ValueError('unexpected connection fields')
     host = settings['server_host']
     if (type(host) is not str or not 1 <= len(host) <= 253 or
             any(character.isspace() or ord(character) < 32 for character in host)):
         raise ValueError('invalid server host')
-    for name, maximum in (('server_port', 65535), ('file_slot', 8)):
+    numbers = [('server_port', 65535)]
+    credentials = [('server_fingerprint', 64), ('shared_key', 64)]
+    if not fresh:
+        numbers.append(('file_slot', 8))
+        credentials.append(('file_token', 32))
+    for name, maximum in numbers:
         if type(settings[name]) is not int or not 1 <= settings[name] <= maximum:
             raise ValueError('invalid connection number')
-    for name, length in (('server_fingerprint', 64), ('shared_key', 64), ('file_token', 32)):
+    for name, length in credentials:
         value = settings[name]
         if type(value) is not str or not re.fullmatch(r'[0-9a-f]{' + str(length) + r'}', value):
             raise ValueError('invalid connection credential format')
     settings['shared_key'] = bytes.fromhex(settings['shared_key'])
+    if fresh:
+        settings.update(file_token=None, file_slot=None)
     return settings
 
 

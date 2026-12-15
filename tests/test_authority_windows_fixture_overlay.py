@@ -207,6 +207,47 @@ class FixtureOverlayTest(unittest.TestCase):
         self.assertIn('undock_nonce=', settings)
         self.assertIn('undock_request=', settings)
 
+    def test_radar_placement_scene_is_only_installed_for_opted_in_automatic_cockpit(self):
+        from authority.company_motion_source import CompanyMotionSource
+
+        status = ('ready', '1' * 32, 2, '2' * 64)
+        snapshot = {
+            'format': 3, 'source_registry_checked': True, 'epoch': status[1],
+            'evidence_scope': 'saved checkpoint bytes only', 'run_id': 'e' * 32,
+            'issued_count': 2, 'mapping_sha256': status[3],
+            'availability_bits': '11', 'operational_bits': '11',
+            'available_count': 2, 'unavailable_count': 0, 'operational_count': 2,
+        }
+        action, ui = 'md/company_radar_contact_action.xml', 'ui/company_radar_placement.lua'
+        for placement, velocity in ((False, False), (True, False), (True, True)):
+            with self.subTest(placement=placement, velocity=velocity):
+                view = self.view / f'{placement}-{velocity}'
+                (view / 'extensions').mkdir(parents=True)
+                (view / '.x4ls-view').touch()
+                source = CompanyMotionSource(cockpit_radar_playback=True, cockpit_native_velocity=velocity,
+                                             private_radar_placement=placement)
+                self.addCleanup(source.close)
+                manifest = install_fixture_overlay(view, **self.options, registry_status=status,
+                                                   registry_nonce='3' * 32, registry_snapshot=snapshot,
+                                                   seat_index=2, company_motion=source)
+                target = view / 'extensions/x4_lan_lab'
+                self.assertEqual(action in manifest, placement)
+                self.assertEqual(ui in manifest, placement)
+                config = (target / 'ui/config.lua').read_text()
+                self.assertEqual('private_radar_placement=true' in config, placement)
+                self.assertEqual('cockpit_native_velocity=true' in config, velocity)
+                for asset in ('ui/company_cockpit_velocity.lua', 'md/company_cockpit_velocity.xml'):
+                    self.assertEqual(asset in manifest, velocity)
+                    self.assertEqual((target / asset).exists(), velocity)
+                if placement:
+                    rendered = (target / action).read_bytes()
+                    self.assertEqual(rendered, source.radar_placement_scene())
+                    self.assertEqual(hashlib.sha256(rendered).hexdigest(), manifest[action])
+                    scene = ET.fromstring(rendered)
+                    self.assertIsNotNone(scene.find("./cues/library[@name='CheckContact']"))
+                    paths = [item.attrib['name'] for item in ET.parse(target / 'ui.xml').iter('file')]
+                    self.assertLess(paths.index(ui), paths.index('ui/company_motion_source.lua'))
+
     def test_incomplete_registry_options_leave_no_overlay(self):
         for changes in ({'registry_nonce': '3' * 32},
                         {'registry_status': ('ready', '1' * 32, 3, '2' * 64)},

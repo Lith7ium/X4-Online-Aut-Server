@@ -32,6 +32,24 @@ class CompanyUndockTrialTests(unittest.TestCase):
         for bypass in ('undock', 'cancel_order', 'spawn_docked', 'teleport_player', 'remove_docking_request'):
             self.assertEqual(list(tree.iter(bypass)), [])
 
+    def test_only_a_witnessed_request_can_admit_a_different_departure(self):
+        tree = ET.parse(trial.ROOT / 'tools/dev' / trial.CUE)
+        refused = tree.find(".//set_value[@exact=\"'duplicate_or_attempted'\"]/..")
+        for condition in ("State.$AttemptedNonce != ''", "not $HasRequestID",
+                          "@State.$CompletedNonce != State.$AttemptedNonce",
+                          "not State.$CompletedIDs?", "State.$CompletedIDs.indexof.{$RequestID} gt 0"):
+            self.assertIn(condition, refused.get('value'))
+        success = tree.find(".//cue[@name='Readback']/actions/do_if")
+        finish = success.find("do_elseif[@value='State.$AttemptedNonce == $Nonce']")
+        append = finish.find("append_to_list[@name='State.$CompletedIDs']")
+        self.assertEqual(append.get('exact'), '$RequestID')
+        recorded = finish.find("do_if[@value='@State.$CompletedIDs.indexof.{$RequestID} gt 0']")
+        self.assertLess(list(finish).index(append), list(finish).index(recorded))
+        release, = tree.findall(".//set_value[@name='State.$CompletedNonce']")
+        self.assertIn(release, list(recorded))
+        self.assertEqual(release.get('exact'), '$Nonce')
+        self.assertEqual(recorded.find("set_value[@name='$Status']").get('exact'), "'undocked'")
+
     def test_success_requires_stock_event_and_later_physical_release(self):
         tree = ET.parse(trial.ROOT / 'tools/dev' / trial.CUE)
         event = tree.find(".//cue[@name='Undocked']/conditions/check_value").get('value')
@@ -46,7 +64,11 @@ class CompanyUndockTrialTests(unittest.TestCase):
         for guard in ('not @$Ship.parkedat.exists', 'not $Ship.isinternallystored'):
             self.assertIn(guard, ready.get('value'))
             self.assertIn(guard, receipt.get('value'))
-        self.assertEqual(receipt.find('set_value').get('exact'), "'undocked'")
+        standalone = receipt.find("do_if[@value='not $HasRequestID']/set_value[@name='$Status']")
+        self.assertEqual(standalone.get('exact'), "'undocked'")
+        successes = [node for node in tree.iter('set_value') if node.get('exact') == "'undocked'"]
+        self.assertEqual(len(successes), 2)
+        self.assertTrue(all(node in set(receipt.iter()) for node in successes))
 
     def test_settled_original_berth_may_hold_another_ship(self):
         tree = ET.parse(trial.ROOT / 'tools/dev' / trial.CUE)

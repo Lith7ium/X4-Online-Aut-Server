@@ -117,7 +117,7 @@ def _windows_runtime():
 
 class WindowsMotionPeer:
     """Callable peer validator bound to one running Windows process and socket."""
-    def __init__(self, process, destination_socket):
+    def __init__(self, process, destination_socket, *, background=False):
         if (not isinstance(process, WindowsX4Process) or type(getattr(process, 'pid', None)) is not int or
                 process.pid <= 0 or
                 type(destination_socket) is not socket.socket or
@@ -129,6 +129,7 @@ class WindowsMotionPeer:
                 type(local[1]) is not int or local[1] <= 0):
             raise ValueError('bound loopback UDP socket required')
         self._process = process
+        self._observe_pid = process.pid_observer() if background else process.owns_running_pid
         self._pid = process.pid
         self._socket = destination_socket
         self._socket_fd = destination_socket.fileno()
@@ -137,7 +138,7 @@ class WindowsMotionPeer:
 
     def _valid_owner(self):
         try:
-            return self._process.pid == self._pid and self._process.owns_running_pid(self._pid) is True
+            return self._process.pid == self._pid and self._observe_pid(self._pid) is True
         except (OSError, RuntimeError, ValueError):
             return False
 

@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as directory:
     library = root / 'test.so'
     library.write_bytes(b'synthetic library')
     participant = native.Participant()
-    source = CompanyMotionSource(playback_index=1, cockpit_radar_playback=True)
+    source = CompanyMotionSource(cockpit_radar_playback=True, private_radar_placement=True)
     try:
         native.download.install_probe(case, profile, native.ticket_for(bound))
         participant.server_library = library
@@ -61,6 +61,18 @@ with tempfile.TemporaryDirectory() as directory:
         assert {'ui/company_motion_source.lua', 'ui/company_cockpit_observer.lua',
                 'ui/company_cockpit_playback.lua'} <= modules
         assert lab / 'md/company_cockpit_observer.xml' in paths
+        action = lab / 'md/company_radar_contact_action.xml'
+        assert action in paths
+        rendered = action.read_bytes()
+        assert b'__RADAR_CONTACT_ACTION_LEASE__' not in rendered
+        scene = ET.fromstring(rendered)
+        assert scene.attrib['name'] == 'X4AuthorityCompanyRadarContactAction'
+        assert {'Read', 'Dispatch', 'Verify'} <= {cue.attrib['name'] for cue in scene.findall('./cues/cue')}
+        # The renderer merges both shared libraries from the packaged resolver.
+        assert {'CheckContact', 'AppendContact'} <= {
+            library.attrib['name'] for library in scene.findall('./cues/library[@purpose="include_actions"]')}
+        assert 'ui/company_radar_placement.lua' in modules
+        assert 'private_radar_placement=true' in (lab / 'ui/config.lua').read_text()
         assert 'cockpit_radar_playback=true' in (lab / 'ui/config.lua').read_text()
         assert all((lab / name).is_file() for name in modules)
         assert lab / 'md/client_seat.xml' in paths
@@ -196,6 +208,14 @@ class AuthorityServerPackageTest(unittest.TestCase):
                 )
                 self.assertIn('{export,restore,verify}', result.stdout)
 
+            with self.subTest(entrypoint='interactive pilot'):
+                result = subprocess.run(
+                    [sys.executable, str(extracted / 'tools/run_authority_pilot.py'), '--help'],
+                    cwd=root, env=environment, capture_output=True, text=True, check=True, timeout=10,
+                )
+                self.assertIn('--connection-file', result.stdout)
+                self.assertIn('--flight-and-combat', result.stdout)
+
             for role in ('server', 'client'):
                 with self.subTest(entrypoint=role):
                     result = subprocess.run(
@@ -207,6 +227,7 @@ class AuthorityServerPackageTest(unittest.TestCase):
                     if role == 'client':
                         self.assertIn('--combat-capture', result.stdout)
                     if role == 'server':
+                        self.assertIn('--world-directory', result.stdout)
                         self.assertIn('--park-server-avatar {prepare,verify}', result.stdout)
                         self.assertIn('--persistent', result.stdout)
                     else:

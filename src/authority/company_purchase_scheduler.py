@@ -9,6 +9,7 @@ from .company_purchase_control import (
     CompanyPurchasePeerLost, deliver_company_purchase_statement_result, poll_company_purchase,
     poll_company_sale, purchase_receipt, request_company_purchase_statement, supports_sales, supports_trade_view,
 )
+from .company_ships import SavedStationBerth
 
 from .company_trade_messages import sale_receipt
 from .company_trade_view import CompanyTradeViews
@@ -98,6 +99,7 @@ class CompanyPurchaseScheduler:
         self._undock_turn = set()
         self._undock_receipts = {}
         self._purchased_docks = {}
+        self._departed = set()
 
 
     def _check(self):
@@ -278,6 +280,7 @@ class CompanyPurchaseScheduler:
             self._undock_uncertain = True
         if receipt['outcome'] == 'confirmed':
             self._purchased_docks.pop(binding, None)
+            self._departed.add(binding)
         self._undock_receipts[binding] = receipt
         self._active_undock = None
 
@@ -293,13 +296,33 @@ class CompanyPurchaseScheduler:
         if request is not None:
             return undock_request(request)
 
+    def _has_departure_trade(self, binding, request):
+        """A current trade takes precedence. Recovery still requires live X4 clearance."""
+        current_dock = self._purchased_docks.get(binding)
+        if current_dock is not None:
+            return current_dock == (request['sector'], request['station_code'])
+        berth = getattr(binding.reservation, 'saved_berth', None)
+        if (binding in self._departed or not isinstance(berth, SavedStationBerth)
+                or not binding.ship_code or not getattr(binding.reservation, 'captain_seed', None)):
+            return False
+        if (binding.reservation.sector_macro != request['sector']
+                or berth.station_code != request['station_code']
+                or berth.dockarea_macro != request['dockarea_macro']
+                or berth.bay_macro != request['bay_macro']):
+            return False
+        # The observed external bays omit the seed in XML. Only allow the
+        # zero case through to both live checks. Never treat it as a wildcard.
+        if request['bay_seed'] != (berth.bay_seed if berth.bay_seed is not None else '0'):
+            return False
+        return self._ledger.has_confirmed_trade_at(
+            binding.ship_index, binding.ship_code, request['sector'], request['station_code'])
+
     def _begin_undock(self, binding, request):
         """Recheck the completed trade and current reservation at the front of the queue."""
-        purchased = self._purchased_docks.get(binding)
         reason = None
         if self._undock_uncertain:
             reason = 'provider_limit'
-        elif purchased != (request['sector'], request['station_code']):
+        elif not self._has_departure_trade(binding, request):
             reason = 'purchase_required'
         captain = getattr(binding.reservation, 'captain_seed', None)
         if reason is None and captain is None:
@@ -331,6 +354,7 @@ class CompanyPurchaseScheduler:
             self._fleet.advance()
             self._fleet.retain(current)
         if self._undock is not None:
+            self._departed.intersection_update(current)
             self._purchased_docks = {binding: dock for binding, dock in self._purchased_docks.items()
                                      if binding in current}
             self._undock_receipts = {binding: receipt for binding, receipt in self._undock_receipts.items()

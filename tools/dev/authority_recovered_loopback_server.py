@@ -9,6 +9,7 @@ loopback. An explicit TLS configuration can expose one pinned TLS listener.
 Actual client loading, gameplay and cross-platform operation are not proven.
 """
 import argparse
+from collections import deque
 from functools import partial
 import json
 import math
@@ -26,7 +27,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'tools/dev')]
+import authority_provider_container as container
+import authority_software_vulkan as software_vulkan
 import authority_recovery_bridge_live as bridge
+from authority_provider_net_module import read_prebuilt
 import authority_recovery_join_source as source
 import authority_recovery_live as recovery
 import authority_two_x4_live as owned
@@ -36,6 +40,7 @@ from authority_recovered_tls_gateway import RecoveredTLSGateway, gateway_setting
 import linux_gate_live as live
 import linux_snapshot_capture as snapshot
 from authority.checkpoints import CheckpointStore
+from authority.company_limits import COMPANY_PILOT_LIMIT
 from authority.company_purchase_ledger import CompanyPurchaseLedger, verify_purchase_ledger
 from authority.experimental_local_host import ExperimentalLocalHost
 from authority.experimental_tcp_control import ExperimentalTCPControl
@@ -47,6 +52,52 @@ from authority.save_transfer import SaveOffers
 from authority.trusted_marker_load_session import TrustedMarkerLoadSession
 from authority.world import WorldCoordinator
 from authority_control_cycle_evidence import read_cycle_evidence
+
+
+GOG_EXE_SHA256 = '29c0d9ba16685ab1bf813fbabc2a4806e73acd60b610e5b8887f13ab7f4fcbf1'
+_FOUR_PILOT_REGISTRY = 'e13ec258d1a1ddd2ed4a9e312987b2a6'
+_FOUR_PILOT_SHIPS = frozenset({
+    (1077, 'BBS-493'), (1078, 'EST-929'), (1079, 'OVO-739'), (1080, 'XNA-002'),
+})
+
+
+def four_pilot_roster(registry_epoch, ship):
+    """Limit pilot seats only in the four-Pulsar playtest world and its saves."""
+    # The verified registry survives a restart. Component references and
+    # current sectors can change when a pilot travels or the world saves.
+    return registry_epoch != _FOUR_PILOT_REGISTRY or (ship.ship_index, ship.code) in _FOUR_PILOT_SHIPS
+
+
+def verify_provider_installation(game):
+    """Identify an ordinary native provider by the exact installed X4 binary."""
+    digest = live.sha(game / 'X4')
+    if digest == live.EXE_SHA:
+        distribution, build = 'steam', '23660954'
+    elif digest == GOG_EXE_SHA256:
+        distribution, build = 'gog', '59740224715189014'
+    else:
+        raise ValueError(f'pinned Linux X4 installation required (unsupported executable SHA-256 {digest})')
+    extensions = game / 'extensions'
+    if (not extensions.is_dir()
+            and (distribution != 'gog' or extensions.exists() or extensions.is_symlink())):
+        raise ValueError('pinned Linux X4 installation required (extensions directory missing or invalid)')
+    return {'distribution': distribution, 'build': build, 'version': '900', 'executable_sha256': digest}
+
+
+def prepare_provider_case(out, game, home, installation, *, software_rendering, base_game_only, result):
+    """Prepare the private profile for either the native or OCI provider."""
+    setting = os.environ.get('X4_AUTHORITY_GOG_FSR1_PERFORMANCE', '0')
+    if setting not in ('0', '1'):
+        raise ValueError('X4_AUTHORITY_GOG_FSR1_PERFORMANCE must be 0 or 1')
+    requested = setting == '1'
+    steam = installation['distribution'] == 'steam'
+    if requested and (installation['distribution'] != 'gog' or not software_rendering):
+        raise ValueError('X4_AUTHORITY_GOG_FSR1_PERFORMANCE requires the CPU-only GOG provider')
+    case = snapshot.prepare_case(out, game, home, steam=steam, software_rendering=software_rendering,
+                                 base_game_only=base_game_only, provider_fsr1_performance=requested)
+    if requested:
+        result['provider_upscaling_requested'] = 'fsr_performance'
+    return case
 
 
 def record_fixture_throttle_uncertainty(result, error):
@@ -97,13 +148,16 @@ def read_evidence(path, limit=65536):
 def verify_previous_source(store, checkpoint, profile, *, registry_status=False, witness_source=False,
                            require_registry_snapshot=False, return_supervisor_result=False,
                            require_ready_registry_script=False, return_purchase_reference=False,
-                           observe_registry=None):
+                           observe_registry=None, require_saved_marker=False):
     """Accept only a compatible, cleanly ended local supervisor generation.
 
     This is local provenance, not authentication or a concurrent-writer fence.
     The caller must own the source and keep its writers and X4 processes stopped.
-    stage_confirmed_recovery has independently checked the save's marker.
+    A staged recovery checks the marker separately. Direct history and seed
+    checks require it during registry verification, before staging exists.
     """
+    if type(require_saved_marker) is not bool or (require_saved_marker and not require_registry_snapshot):
+        raise ValueError('saved marker verification requires a registry snapshot')
     origin = store.directory.parent
     if store.directory.name != 'checkpoints': raise ValueError('unsupported source store')
     path = origin/'result.json'
@@ -121,7 +175,8 @@ def verify_previous_source(store, checkpoint, profile, *, registry_status=False,
         raise ValueError('source supervisor did not end with this confirmed checkpoint')
     if store.latest_marked_confirmed() != checkpoint:
         raise ValueError('source confirmed checkpoint changed')
-    if read_evidence(store.directory/'CURRENT',4096) != read_evidence(store.directory/'CONFIRMED',4096):
+    confirmed_pointer = read_evidence(store.directory / 'CONFIRMED', 4096)
+    if read_evidence(store.directory / 'CURRENT', 4096) != confirmed_pointer:
         raise ValueError('source current checkpoint is not confirmed')
     case = origin/'case'; md = case/'extensions/x4_lan_lab/md'
     names={p.name for p in md.iterdir()}
@@ -160,8 +215,10 @@ def verify_previous_source(store, checkpoint, profile, *, registry_status=False,
         raise ValueError('source checkpoint changed during verification')
     if require_registry_snapshot:
         from authority.registry_availability_evidence import verify_join_snapshot
-        observe = {'observe_universe': observe_registry} if observe_registry is not None else {}
-        saved_evidence = verify_join_snapshot(checkpoint, **observe)
+        registry_options = {'observe_universe': observe_registry} if observe_registry is not None else {}
+        if require_saved_marker:
+            registry_options['require_saved_marker'] = True
+        saved_evidence = verify_join_snapshot(checkpoint, **registry_options)
         registry_snapshots.verify_previous_receipt(result, checkpoint, saved_evidence)
         reference = result.get('company_purchase_ledger')
         verify_purchase_ledger(checkpoint, reference, registry_epoch=saved_evidence['epoch'])
@@ -170,6 +227,13 @@ def verify_previous_source(store, checkpoint, profile, *, registry_status=False,
                 raise ValueError('source stock undock cue requires a sealed Company ledger')
             from authority_native_undock import verify_saved_undock_quiescent
             verify_saved_undock_quiescent(checkpoint)
+        if require_saved_marker:
+            # The marker used to be read after the ledger. Recheck both
+            # pointers and the save digest before handing off that generation.
+            if (store.latest_marked_confirmed() != checkpoint
+                    or read_evidence(store.directory / 'CURRENT', 4096) != confirmed_pointer
+                    or read_evidence(store.directory / 'CONFIRMED', 4096) != confirmed_pointer):
+                raise ValueError('source checkpoint changed during registry and marker verification')
         if return_purchase_reference:
             return fixture, saved_evidence, reference
         return fixture, saved_evidence
@@ -638,7 +702,7 @@ def cleanup_diagnostics(diagnostics, errors):
     return clean
 
 
-def finish_recovery_lock(lockbox, remaining, services_stopped, errors):
+def finish_recovery_lock(lockbox, remaining, services_stopped, errors, *, path=None):
     """Release the created lock only after processes and file services stop."""
     if not lockbox:
         return
@@ -648,7 +712,7 @@ def finish_recovery_lock(lockbox, remaining, services_stopped, errors):
         try: os.close(lock_fd)
         except BaseException as error: errors.append('lock descriptor: '+type(error).__name__)
     else:
-        try: live.release_lock_target(snapshot.LOCK_TARGET,lock_fd,lock_stat)
+        try: live.release_lock_target(snapshot.LOCK_TARGET if path is None else path, lock_fd, lock_stat)
         except BaseException as error: errors.append('lock cleanup: '+type(error).__name__)
 
 
@@ -689,8 +753,104 @@ class RecoveredGuardedParticipants(ExperimentalTCPParticipants):
         return result
 
 
+_LINUX_SELECT_FD_LIMIT = 1024
+
+
+class _ProviderDamageWake:
+    """Budget one early wake per native impact and control interval."""
+
+    def __init__(self, pending_reader, interval):
+        self._pending_reader = pending_reader
+        self._interval = interval
+        self._last_serial = None
+        self._next_wake = 0.0
+
+    def arm(self, tick_options, now):
+        request = self._pending_reader()
+        if request is None:
+            return
+        serial, reader = request
+        # A HELLO or stale datagram can also wake select. Rate-limit that
+        # request without delaying the first reply to the next command.
+        if serial == self._last_serial and now < self._next_wake:
+            return
+        if not 0 <= reader.fileno() < _LINUX_SELECT_FD_LIMIT:
+            return
+        self._last_serial = serial
+        self._next_wake = now + self._interval
+        pose_reader = tick_options.get('wake_reader')
+        tick_options['wake_reader'] = reader if pose_reader is None else (pose_reader, reader)
+
+
+class _ProviderInputWake:
+    """Pump motion early and optionally shorten one control wait for incoming combat data."""
+    _INTERVAL = .1
+    _PER_SHIP = 4
+    _ABSOLUTE = _PER_SHIP * COMPANY_PILOT_LIMIT
+    _COMBAT_INTERVAL = .016
+
+    def __init__(self, motion, combat=None):
+        self._motion = motion
+        self._combat = combat
+        self._combat_readers = ()
+        self._combat_ready = False
+        self.combat_shortened_waits = 0
+        self._wakes = deque()
+        self._selected = {}
+        self._motion_ready = False
+        self.early_polls = 0
+        self.eligible_passes = 0
+        self.eligible_pose_pending_passes = 0
+
+    def readers(self, control_handles):
+        expired = time.monotonic() - self._INTERVAL
+        while self._wakes and self._wakes[0][0] <= expired:
+            self._wakes.popleft()
+        self._selected = {}
+        if self._motion is not None and len(self._wakes) < self._ABSOLUTE:
+            self._selected = {
+                conn: ship for conn, ship in self._motion.bound_input_readers(control_handles).items()
+                # The motion pump can handle descriptors outside select()'s Linux fd_set.
+                if conn.fileno() < _LINUX_SELECT_FD_LIMIT
+                and sum(ship in ships for _, ships in self._wakes) < self._PER_SHIP
+            }
+        return tuple(self._selected) + self._combat_readers
+
+    def selected(self, readable, *, control_ready):
+        ships = {self._selected[conn] for conn in readable if conn in self._selected}
+        self._motion_ready = bool(ships) and not control_ready
+        self._combat_ready = not control_ready and any(conn in self._combat_readers for conn in readable)
+        if self._motion_ready:
+            self._wakes.append((time.monotonic(), ships))
+
+    def tick(self, host, cutoff, options):
+        session = host._world.session
+        if self._combat is not None:
+            self._combat_readers = tuple(conn for conn in self._combat.bound_input_readers()
+                                         if 0 <= conn.fileno() < _LINUX_SELECT_FD_LIMIT)
+        while True:
+            self._motion_ready = self._combat_ready = False
+            host.tick(max(0, cutoff - time.monotonic()), motion_wake=self, **options)
+            now = time.monotonic()
+            if (not (self._motion_ready or self._combat_ready) or now >= cutoff
+                    or session.pending is not None or session.state != 'running'):
+                return
+            if self._combat_ready:
+                # Leave the bytes for the normal authenticated pump. Disarm
+                # until then so a partial frame cannot keep waking select.
+                self._combat_readers = ()
+                if now + self._COMBAT_INTERVAL < cutoff:
+                    cutoff = now + self._COMBAT_INTERVAL
+                    self.combat_shortened_waits += 1
+            if self._motion_ready:
+                self._motion.poll()
+                self.early_polls += 1
+
+
 def serve(listener, host, *, deadline, check, should_stop=lambda: False, tick_interval=.1,
-          motion_service=None, pose_trial=None, purchases=None, npc_source=None, combat_service=None):
+          motion_service=None, pose_trial=None, purchases=None, npc_source=None, combat_service=None,
+          trial_combat_owner_wake=False, trial_provider_motion_wake=False, damage_wake=None,
+          trial_provider_combat_wake=False):
     """Accept and pump local peers until deadline, including while world is empty.
 
     Returns state observations; exceptions fence the caller's entire session.
@@ -702,12 +862,24 @@ def serve(listener, host, *, deadline, check, should_stop=lambda: False, tick_in
     if (not callable(check) or not callable(should_stop) or not 0 < tick_interval <= 1
             or (deadline is not None and not math.isfinite(deadline))):
         raise ValueError('invalid supervisor configuration')
+    if type(trial_provider_motion_wake) is not bool or (trial_provider_motion_wake and motion_service is None):
+        raise ValueError('provider input wake requires Company motion')
+    if type(trial_provider_combat_wake) is not bool or (trial_provider_combat_wake and combat_service is None):
+        raise ValueError('provider combat wake requires Company combat')
+    input_wake = None
+    if trial_provider_motion_wake or trial_provider_combat_wake:
+        input_wake = _ProviderInputWake(motion_service if trial_provider_motion_wake else None,
+                                       combat_service if trial_provider_combat_wake else None)
+    if damage_wake is not None and (not callable(damage_wake) or combat_service is None):
+        raise ValueError('damage reply wake requires a native reader and Company combat')
+    damage_replies = _ProviderDamageWake(damage_wake, tick_interval) if damage_wake is not None else None
     listener.setblocking(False)
     accepted = 0
     admitted = 0
     admitted_handles = set()
     last_pose_request = None
     next_pose_wake = 0.0
+    combat_wake = False
     while (deadline is None or time.monotonic() < deadline) and not should_stop():
         check()
         # Limit accepts per tick so connection attempts cannot starve X4 actions.
@@ -724,20 +896,39 @@ def serve(listener, host, *, deadline, check, should_stop=lambda: False, tick_in
             except BaseException:
                 conn.close()
                 raise
+        fast_combat_pass = (combat_wake and host._control._peers
+                            and host._world.session.pending is None
+                            and host._world.session.state == 'running')
+        combat_wake = False
         channel = (pose_trial.channel if pose_trial is not None and motion_service is not None
                    and motion_service.running else None)
         pending = channel.pending if channel is not None else None
         now = time.monotonic()
         defer_world = purchases is not None or combat_service is not None
         tick_options = {'defer_world': True} if defer_world else {}
-        if pending is not None and (pending is not last_pose_request or now >= next_pose_wake):
+        if (not fast_combat_pass and pending is not None
+                and (pending is not last_pose_request or now >= next_pose_wake)):
             # One early wake per request per control interval. Repeated HELLOs
             # cannot spin the loop, and a new native command can wake immediately.
             last_pose_request = pending
             next_pose_wake = now + tick_interval
             tick_options['wake_reader'] = channel.socket
-        # Defer any pause requested during socket polling until the in-flight booking is checked.
-        host.tick(tick_interval, **tick_options)
+        if (damage_replies is not None and not fast_combat_pass and combat_service.native_pending
+                and host._world.session.pending is None and host._world.session.state == 'running'):
+            damage_replies.arm(tick_options, now)
+        # Poll control normally even on the immediate pass so revocations and
+        # world transitions are seen before another native command can start.
+        # Count outer policy decisions before checking socket binding or wake budget.
+        input_window_ready = (
+            input_wake is not None and not fast_combat_pass and (motion_service is None or motion_service.running)
+            and host._world.session.pending is None and host._world.session.state == 'running'
+            and any(peer['stage'] == 'admitted' for peer in host._control._peers.values()))
+        if input_window_ready:
+            input_wake.eligible_passes += 1
+            input_wake.eligible_pose_pending_passes += pending is not None
+            input_wake.tick(host, now + tick_interval, tick_options)
+        else:
+            host.tick(0 if fast_combat_pass else tick_interval, **tick_options)
         if defer_world:
             session = host._world.session
             if session.pending is not None:
@@ -756,7 +947,10 @@ def serve(listener, host, *, deadline, check, should_stop=lambda: False, tick_in
             if pose_trial is not None and motion_service.running:
                 pose_trial.poll(motion_service)
         if combat_service is not None and host._world.session.pending is None:
-            combat_service.poll()
+            if trial_combat_owner_wake and not fast_combat_pass and host._world.session.state == 'running':
+                combat_wake = combat_service.poll(report_ready_after_confirmation=True)
+            elif not fast_combat_pass or host._world.session.state == 'running':
+                combat_service.poll()
         current_handles = {peer['handle'] for peer in host._control._peers.values() if peer['stage'] == 'admitted'}
         admitted += len(current_handles - admitted_handles)
         admitted_handles = current_handles
@@ -766,7 +960,14 @@ def serve(listener, host, *, deadline, check, should_stop=lambda: False, tick_in
             wait = tick_interval if deadline is None else min(tick_interval, max(0, deadline - time.monotonic()))
             select.select([listener], [], [], wait)
     check()
-    return {'accepted_connections': accepted, 'admitted_connections': admitted}
+    stats = {'accepted_connections': accepted, 'admitted_connections': admitted}
+    if trial_provider_motion_wake:
+        stats['provider_motion_wake_early_polls'] = input_wake.early_polls
+        stats['provider_motion_wake_eligible_passes'] = input_wake.eligible_passes
+        stats['provider_motion_wake_eligible_pose_pending_passes'] = input_wake.eligible_pose_pending_passes
+    if trial_provider_combat_wake:
+        stats['provider_combat_shortened_waits'] = input_wake.combat_shortened_waits
+    return stats
 
 
 
@@ -932,22 +1133,79 @@ def diagnostic_process_measure_seconds(args):
 
 
 def run(args):
+    software_icd = getattr(args, 'software_vulkan_icd', None)
+    container_runtime = getattr(args, 'container_runtime', False)
+    worker_count = getattr(args, 'trial_llvmpipe_workers', None)
+    no_raster = getattr(args, 'trial_llvmpipe_no_raster', False)
+    if (worker_count is not None or no_raster) and software_icd is None:
+        raise ValueError('llvmpipe trials require the software Vulkan provider')
     require_snapshot = registry_snapshots.validate_mode(args)
     require_company_ship = getattr(args, 'require_company_ship', False)
     if type(require_company_ship) is not bool or (require_company_ship and not require_snapshot):
         raise ValueError('company ship admission requires a format-3 checkpoint')
+    roster = getattr(args, 'trial_four_pilot_roster', False)
+    if type(roster) is not bool or (roster and not require_company_ship):
+        raise ValueError('--trial-four-pilot-roster requires company ship admission')
     tls = gateway_settings(args)
     company_motion = getattr(args, 'company_motion', False)
     if type(company_motion) is not bool or (company_motion and (not require_company_ship or tls is None)):
         raise ValueError('company movement requires company-ship admission and the pinned TLS gateway')
+    coalesced_return_trial = getattr(args, 'trial_coalesced_return', False)
+    if type(coalesced_return_trial) is not bool or (coalesced_return_trial and not company_motion):
+        raise ValueError('--trial-coalesced-return requires --company-motion')
+    independent_ship_receipts = getattr(args, 'trial_independent_ship_receipts', False)
+    trace_motion_transport = getattr(args, 'trace_motion_transport', False)
+    trial_provider_motion_wake = getattr(args, 'trial_provider_motion_wake', False)
+    if type(trial_provider_motion_wake) is not bool or (trial_provider_motion_wake and not company_motion):
+        raise ValueError('--trial-provider-motion-wake requires --company-motion')
+    if trace_motion_transport and not company_motion:
+        raise ValueError('--trace-motion-transport requires --company-motion')
+    if type(independent_ship_receipts) is not bool:
+        raise ValueError('invalid independent ship receipts trial setting')
+    if independent_ship_receipts and not company_motion:
+        raise ValueError('--trial-independent-ship-receipts requires --company-motion')
     company_combat = getattr(args, 'company_combat', False)
     ordered_gun_hits = getattr(args, 'trial_ordered_gun_hits', False)
     if type(company_combat) is not bool or type(ordered_gun_hits) is not bool:
         raise ValueError('invalid Company combat mode')
     company_combat = company_combat or ordered_gun_hits
+    damage_wake_trial = getattr(args, 'trial_provider_damage_wake', False)
+    if type(damage_wake_trial) is not bool or (damage_wake_trial and not company_combat):
+        raise ValueError('--trial-provider-damage-wake requires Company combat')
+    combat_wake_trial = getattr(args, 'trial_provider_combat_wake', False)
+    if type(combat_wake_trial) is not bool or (combat_wake_trial and not company_combat):
+        raise ValueError('--trial-provider-combat-wake requires Company combat')
+    pvp_shield_burst = getattr(args, 'company_pvp_shield_burst', False)
+    if type(pvp_shield_burst) is not bool or (pvp_shield_burst and not company_combat):
+        raise ValueError('Company PvP shield burst requires Company combat')
+    paired_shield_salvos = getattr(args, 'trial_paired_shield_salvos', False)
+    if type(paired_shield_salvos) is not bool or (paired_shield_salvos and not (ordered_gun_hits and pvp_shield_burst)):
+        raise ValueError('paired shield salvos require the ordered PvP shield trial')
+    opposite_directs = getattr(args, 'trial_opposite_directs', False)
+    if type(opposite_directs) is not bool or (opposite_directs and not (ordered_gun_hits and pvp_shield_burst)):
+        raise ValueError('opposite directs require ordered PvP shield bursts')
+    opposite_bursts = getattr(args, 'trial_opposite_bursts', False)
+    if type(opposite_bursts) is not bool or (opposite_bursts and not (opposite_directs and paired_shield_salvos)):
+        raise ValueError('opposite bursts require reciprocal directs and paired shield salvos')
+    capture_readback_time = getattr(args, 'trial_damage_readback_time', False)
+    if type(capture_readback_time) is not bool or (capture_readback_time and not pvp_shield_burst):
+        raise ValueError('damage readback timing requires the Company PvP shield burst trial')
     if company_combat and not company_motion:
         raise ValueError('Company gun combat requires authenticated Company movement admission')
     npc_args = getattr(args, 'observe_registered_npc', None)
+    npc_health = getattr(args, 'trial_npc_health', False)
+    if type(npc_health) is not bool or (npc_health and not (npc_args and company_combat)):
+        raise ValueError('NPC health requires one observed NPC and the Company combat reader')
+    npc_salvo = getattr(args, 'trial_npc_shield_salvo', False)
+    if type(npc_salvo) is not bool or (npc_salvo and (not npc_args or not ordered_gun_hits or pvp_shield_burst)):
+        raise ValueError('the NPC shield salvo trial requires one observed NPC, ordered hits and PvP attribution off')
+    shared_npc_salvos = getattr(args, 'trial_shared_npc_salvos', False)
+    if type(shared_npc_salvos) is not bool or (shared_npc_salvos and not (
+            npc_salvo and npc_health and tuple(npc_args or ()) == ('943', 'MFQ-419'))):
+        raise ValueError('--trial-shared-npc-salvos requires shield salvos and health for MFQ-419')
+    shield_preview = getattr(args, 'trial_shield_preview', False)
+    if type(shield_preview) is not bool or (shield_preview and not (pvp_shield_burst and not npc_salvo)):
+        raise ValueError('--trial-shield-preview requires the protected two-pilot PvP shield trial')
     npc_measurement = getattr(args, 'trial_registered_npc_measurement', False)
     if type(npc_measurement) is not bool or (npc_measurement and tuple(npc_args or ()) != ('943', 'MFQ-419')):
         raise ValueError('registered NPC measurement requires observation of index 943 MFQ-419')
@@ -970,6 +1228,9 @@ def run(args):
     company_undock = getattr(args, 'company_undock_test', False)
     if type(company_undock) is not bool or (company_undock and not company_purchases):
         raise ValueError('company undock test requires Company purchases')
+    saved_berth_undock = getattr(args, 'trial_saved_berth_undock', False)
+    if type(saved_berth_undock) is not bool or (saved_berth_undock and not (company_undock and require_snapshot)):
+        raise ValueError('saved berth trial requires Company undock and a verified registry snapshot')
     parking = getattr(args, 'park_server_avatar', None)
     trade_mode = getattr(args, 'company_trade_trial', None)
     cockpit_capture = getattr(args, 'company_cockpit_purchase', None)
@@ -1002,6 +1263,30 @@ def run(args):
                            company_ships=require_company_ship, company_motion=company_motion)
     pose_live = getattr(args, 'company_pose_trial', False)
     pose_cold = getattr(args, 'verify_company_pose', False)
+    company_map = getattr(args, 'trial_company_map', False)
+    if type(company_map) is not bool or (company_map and not (company_motion and pose_live and not pose_cold)):
+        raise ValueError('--trial-company-map requires live Company ship positions')
+    map_reader = None
+    trial_company_attitude = getattr(args, 'trial_company_attitude', False)
+    if type(trial_company_attitude) is not bool or (trial_company_attitude and (not pose_live or pose_cold)):
+        raise ValueError('--trial-company-attitude requires live Company ship positions')
+    attitude_options = {'trial_company_attitude': True} if trial_company_attitude else {}
+    stationary_successor = getattr(args, 'trial_stationary_pose_successor', False)
+    if stationary_successor and not pose_live:
+        raise ValueError('stationary position successor requires live Company ship positions')
+    pose_timing = pose_live and os.environ.get('X4_AUTHORITY_DEV_POSE_TIMING') == '1'
+    flight_trail_trial = getattr(args, 'flight_trail_trial', False)
+    if flight_trail_trial and not company_motion:
+        raise ValueError('flight trail trial requires Company motion')
+    radar_contact_trial = getattr(args, 'radar_contact_trial', False)
+    radar_pilot_placement_trial = getattr(args, 'trial_radar_pilot_placement', False)
+    live_pilot_radar_trial = getattr(args, 'trial_live_pilot_radar', False)
+    if live_pilot_radar_trial and not radar_pilot_placement_trial:
+        raise ValueError('live pilot radar requires the pilot placement trial')
+    if radar_pilot_placement_trial and not radar_contact_trial:
+        raise ValueError('pilot radar placement requires the radar contact trial')
+    if radar_contact_trial and not pose_live:
+        raise ValueError('radar contact trial requires live Company ship position confirmation')
     if pose_live or pose_cold:
         if (not require_snapshot or parking is not None or (pose_live and pose_cold)
                 or (pose_live and not company_motion)
@@ -1011,10 +1296,10 @@ def run(args):
         import authority_company_pose_trial as company_pose
     pose_channel = pose_trial = None
     motion_service = None
+    motion_trace = None
     gun_damage_provider = combat_service = None
     purchase_provider = undock_provider = market_provider = fleet_provider = purchases = purchase_ledger = None
     bootstrap_snapshot = getattr(args, 'bootstrap_registry_snapshot', False)
-    software_icd = getattr(args, 'software_vulkan_icd', None)
     # Software rendering can slow the full paused registry pass. Extend only
     # that pass and the two deadlines which enclose it before native SAVE.
     software_snapshot = software_icd is not None and (require_snapshot or bootstrap_snapshot)
@@ -1028,8 +1313,13 @@ def run(args):
     if out.resolve().is_relative_to(source_store.directory.parent) or source_store.directory.parent.is_relative_to(out.resolve()):
         raise ValueError('output and source must be separate')
     game = args.game.resolve(strict=True)
-    if live.sha(game/'X4') != live.EXE_SHA or not (game/'extensions').is_dir() or not shutil.which('bwrap'):
-        raise ValueError('pinned X4 or bubblewrap unavailable')
+    installation = verify_provider_installation(game)
+    steam_installation = installation['distribution'] == 'steam'
+    if not steam_installation and any(getattr(args, name, False) for name in (
+            'diagnostic_client', 'diagnostic_clients', 'diagnostic_overlap', 'registry_witness_join')):
+        raise ValueError('local native diagnostic clients require the pinned Steam installation')
+    if not container_runtime and not shutil.which('bwrap'):
+        raise ValueError('bubblewrap unavailable')
     if live.x4_executables(): raise ValueError('another X4 process is running')
     if not re.fullmatch(r':[0-9]+(?:\.[0-9]+)?', args.display): raise ValueError('local X11 display required')
     auth = Path(os.environ.get('XAUTHORITY', ''))
@@ -1039,12 +1329,28 @@ def run(args):
             type(args.seed) is not int or not 0 <= args.seed <= 0xffffffff):
         raise ValueError('invalid timeout or seed')
     user = pwd.getpwuid(os.geteuid()); home = Path(user.pw_dir)
-    steam = live.steam_identity(home, user.pw_uid)
+    steam = live.steam_identity(home, user.pw_uid) if steam_installation else None
+    prebuilt_net = read_prebuilt(ROOT, require_compiler_if_missing=not container_runtime)
+    if container_runtime:
+        if software_icd is None or not getattr(args, 'base_game_only', False):
+            raise ValueError('container provider requires CPU Vulkan and base-game-only mode')
+        container.verify_provider(game, installation, prebuilt_net)
+        container.require_readonly(source_store.directory.parent, 'recovery source')
+    container_files = {}
+    # OCI gives X4 its own /tmp. The game removes its own lock on exit.
+    lock_options = {'path': Path('/tmp/x4-authority-provider.lock')} if container_runtime else {}
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     operations=[]
     result = {'supervisor_version':1, 'success':False, 'scope':'isolated recovered Linux X4, loopback only; not gameplay or Internet',
               'windows_tested':False, 'internet_tested':False, 'exact_loaded_file_proven':False,
-              'engine_operations':operations}
+              'engine_operations':operations, 'native_installation':installation}
+    if no_raster:
+        result['provider_no_raster_requested'] = True
+    if container_runtime:
+        result['container_runtime'] = {
+            'original_game_and_source': 'read-only mounts',
+            'private_inputs': '0400 mode and SHA-256 checks; no individual read-only mounts',
+        }
     processes=[]; handlers={}; lockbox=[]; services=[]; sock=listener=control=clock_sock=source_sock=sample_write_sock=None
     endpoint=out/'endpoint.json'; deadline=time.monotonic()+args.timeout
     gateway = None
@@ -1144,10 +1450,9 @@ def run(args):
                 'exact_loaded_file_proven': False,
                 'metrics': fixture_save_guards.metrics,
             }
-        case_options = {'base_game_only': True} if getattr(args, 'base_game_only', False) else {}
-        if software_icd is not None:
-            case_options['software_rendering'] = True
-        case, profile, binds, lock = snapshot.prepare_case(out, game, home, **case_options)
+        case, profile, binds, lock = prepare_provider_case(
+            out, game, home, installation, software_rendering=software_icd is not None,
+            base_game_only=getattr(args, 'base_game_only', False), result=result)
         stage = out/'staged-profile'; stage.mkdir(mode=0o700)
         checkpoint, staged = stage_confirmed_recovery(source_store, stage, marker_script=marker_script)
         if fixture_mode:
@@ -1201,15 +1506,22 @@ def run(args):
                     result['company_trade_trial'].update(cockpit_purchase=cockpit_purchase,
                                                          request_id=trade_nonce, capture_sha256=capture_sha256)
             if pose_live or pose_cold:
-                pose_channel = company_pose.GamePoseChannel(saved_evidence['epoch'])
                 if pose_cold:
                     prior_pose = json.loads(read_evidence(source_store.directory.parent/'result.json', 1 << 20),
                                             object_pairs_hook=_pairs, parse_constant=_reject_constant)
+                    if company_pose.requires_attitude_readback(prior_pose):
+                        attitude_options = {'trial_company_attitude': True}
+                pose_channel = company_pose.GamePoseChannel(saved_evidence['epoch'], read_radar_range=radar_contact_trial,
+                                                            inspect_timing=pose_timing, **attitude_options)
+                if pose_cold:
                     pose_channel.read_company_catalogue(checkpoint)
                 if pose_live:
                     result['company_pose_trial'] = {'source_sha256': checkpoint.sha256}
-                    pose_trial = company_pose.CompanyPoseTrial(pose_channel, result['company_pose_trial'])
-            registry_snapshot_state = registry_snapshots.RegistrySnapshotState(checkpoint, saved_evidence)
+                    pose_trial = company_pose.CompanyPoseTrial(
+                        pose_channel, result['company_pose_trial'], stationary_successor=stationary_successor)
+            registry_snapshot_state = registry_snapshots.RegistrySnapshotState(
+                checkpoint, saved_evidence, include_captains=pose_live or company_undock,
+                include_berths=saved_berth_undock)
             result['registry_snapshot'] = registry_snapshot_state.metadata()
             if parking is not None:
                 parking_source_result = json.loads(read_evidence(source_store.directory.parent/'result.json', 1 << 20))
@@ -1225,9 +1537,16 @@ def run(args):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(('127.0.0.1', 0)); sock.settimeout(.25)
         lease, epoch = secrets.token_hex(16), secrets.token_hex(16)
+        time_witness = getattr(args, 'provider_time_witness', False)
+        if time_witness and fixture_mode:
+            raise ValueError('provider time witness requires the ordinary recovered bridge')
         protected = (fixture_helpers.install_server(case, profile, fixture_scripts, sock.getsockname()[1], lease, epoch)
                      if fixture_mode else bridge.install_probe(case, profile, sock.getsockname()[1], lease, epoch,
-                                                               early_pause=require_snapshot, marker_timeout=marker_timeout))
+                                                               early_pause=require_snapshot, marker_timeout=marker_timeout,
+                                                               time_witness=time_witness,
+                                                               net_module=prebuilt_net[0] if prebuilt_net else None))
+        if prebuilt_net is not None and not fixture_mode:
+            result['native_udp_build'] = prebuilt_net[1]
         if require_snapshot:
             protected.extend(registry_snapshot_state.install(case, reserved_tokens=(lease, epoch),
                                                              read_source=read_evidence, timeout=snapshot_timeout))
@@ -1243,9 +1562,16 @@ def run(args):
                 protected.extend(trade_probe.install(case, trade_mode, saved_evidence['epoch'], trade_nonce,
                                                      cockpit_purchase=cockpit_purchase))
             if pose_channel is not None:
+                map_nonce = None
+                if company_map:
+                    from authority.company_map_reader import CompanyMapReader
+                    map_nonce = secrets.token_hex(16)
+                    map_reader = CompanyMapReader(profile / 'engine-output.log',
+                                                  epoch=pose_channel.epoch, nonce=map_nonce)
                 protected.extend(pose_overlay.install(case, profile, port=pose_channel.port,
                                                       lease=pose_channel.lease, epoch=pose_channel.epoch,
-                                                      writable=pose_live))
+                                                      map_nonce=map_nonce,
+                                                      writable=pose_live, inspect_timing=pose_timing, **attitude_options))
             if shuttle_mode is not None:
                 shuttle_nonce = secrets.token_hex(16)
                 protected.extend(shuttle_probe.install(case, shuttle_nonce, shuttle_mode, shuttle_expected))
@@ -1382,29 +1708,46 @@ def run(args):
                 return combat_world_running() and motion_service.combat_grant_current(binding)
 
             gun_damage_provider = NativeGunDamageProvider(
-                combat_grant_current, can_fire=lambda binding: motion_service.combat_helm_current(binding))
-            protected.extend(gun_damage_provider.install(case, ordered_hits=ordered_gun_hits))
+                combat_grant_current, can_fire=lambda binding: motion_service.combat_helm_current(binding),
+                capture_readback_time=capture_readback_time)
+            protected.extend(gun_damage_provider.install(
+                case, ordered_hits=ordered_gun_hits, paired_shield_salvos=paired_shield_salvos,
+                npc_shield_salvos=npc_salvo, npc_shield_target=(npc_target.index, npc_target.code) if npc_salvo else None,
+                **({'shared_npc_salvos': True} if shared_npc_salvos else {}),
+                **({'trial_opposite_directs': True} if opposite_directs else {}),
+                **({'trial_opposite_bursts': True} if opposite_bursts else {})))
         if npc_target is not None:
-            npc_source = RegisteredNpcSource(npc_target.confirmed(saved_evidence), trial_measurement=npc_measurement)
+            npc_source = RegisteredNpcSource(npc_target.confirmed(saved_evidence), trial_measurement=npc_measurement,
+                                             observe_health=npc_health)
             protected.extend(npc_source.install(case))
         protected = list(dict.fromkeys(protected))
         expected = {path:live.sha(path) for path in protected}
         store_path = out/'checkpoints'; store_path.mkdir(mode=0o700)
         store = CheckpointStore(store_path)
-        bridge.acquire_lock_with_handlers(handlers, lockbox, user.pw_uid, user.pw_gid)
+        bridge.acquire_lock_with_handlers(handlers, lockbox, user.pw_uid, user.pw_gid, **lock_options)
         stop = [False]
         def request_stop(_number, _frame): stop[0] = True
         for number in handlers: signal.signal(number, request_stop)
-        command = load.readonly_save_command(case,game,binds,lock,args.display,auth,user.pw_name,args.seed,target)
-        pos = command.index('--die-with-parent')
-        for path in protected:
-            command[pos:pos] = ['--ro-bind',str(path),str(path)]; pos += 3
-        if software_icd is not None:
-            import authority_software_vulkan as software_vulkan
-            command = software_vulkan.constrain(command, display=args.display, authorization=auth,
-                                                icd=software_icd,
-                                                display_hostname=getattr(args, 'display_hostname', None))
-            software_vulkan.verify(command, out/'software-vulkan.log')
+        runtime_game = game
+        if container_runtime:
+            container_files = {**expected, target: checkpoint.sha256}
+            container.protect_files(container_files)
+            container.verify_protected(container_files)
+            command, runtime_game = container.prepare_command(
+                case, game, installation, args.display, auth, software_icd, user.pw_name,
+                args.seed, out/'software-vulkan.log', worker_count=worker_count, no_raster=no_raster)
+        else:
+            launch_options = {} if steam_installation else {'steam': False}
+            command = load.readonly_save_command(case, game, binds, lock, args.display, auth,
+                                                 user.pw_name, args.seed, target, **launch_options)
+            pos = command.index('--die-with-parent')
+            for path in protected:
+                command[pos:pos] = ['--ro-bind',str(path),str(path)]; pos += 3
+            if software_icd is not None:
+                command = software_vulkan.provider_command(
+                    command, display=args.display, authorization=auth, icd=software_icd,
+                    display_hostname=getattr(args, 'display_hostname', None),
+                    report=out/'software-vulkan.log', worker_count=worker_count, no_raster=no_raster)
         proc, started = owned.spawn_owned_gated(command, out/'process.log', processes)
         identity = None
         watch = recovery.RecoveryWatch(profile/'engine-output.log', checkpoint.marker)
@@ -1415,12 +1758,17 @@ def run(args):
             if stop[0] and not serving[0]: raise InterruptedError('startup cancelled')
             if proc.poll() is not None: raise RuntimeError('owned launcher exited')
             if witness_errors is not None: witness_errors.poll()
-            actual = owned.client.game_identity(proc, started, game)
+            actual = owned.client.game_identity(proc, started, runtime_game)
             if actual is not None:
                 if identity is not None and actual != identity: raise RuntimeError('owned X4 changed')
+                if identity is None and container_runtime:
+                    if live.sha(Path(f'/proc/{actual[0]}/exe')) != installation['executable_sha256']:
+                        raise RuntimeError('running container X4 executable differs from the verified installation')
+                    result['container_runtime']['running_executable_verified'] = True
                 identity = actual
             elif identity is not None: raise RuntimeError('owned X4 disappeared')
-            if live.steam_identity(home,user.pw_uid) != steam: raise RuntimeError('Steam identity changed')
+            if steam is not None and live.steam_identity(home,user.pw_uid) != steam:
+                raise RuntimeError('Steam identity changed')
             if watch.stage and identity is None: raise RuntimeError('recovery receipt without owned X4')
             if recovered[0]:
                 watch.poll()
@@ -1428,13 +1776,16 @@ def run(args):
         def verify():
             check()
             if identity is None: raise RuntimeError('recovery receipt without owned X4')
-            if playback_window is not None:
-                save_valid = playback_window.check_save(target, checkpoint.sha256)
+            if container_runtime:
+                container.verify_protected(container_files)
             else:
-                save_valid = (live.sha(target) == checkpoint.sha256 if fixture_save_guards is None else
-                              fixture_save_guards.check(target, checkpoint.sha256))
-            if not save_valid or any(live.sha(p) != h for p,h in expected.items()):
-                raise ValueError('recovery save or protected configuration changed')
+                if playback_window is not None:
+                    save_valid = playback_window.check_save(target, checkpoint.sha256)
+                else:
+                    save_valid = (live.sha(target) == checkpoint.sha256 if fixture_save_guards is None else
+                                  fixture_save_guards.check(target, checkpoint.sha256))
+                if not save_valid or any(live.sha(p) != h for p,h in expected.items()):
+                    raise ValueError('recovery save or protected configuration changed')
             if witness_check:
                 verify_witness_source(source_store,checkpoint,witness_source_guard,witness_source_scripts,
                     **({'check_source': playback_window.check_source} if playback_window is not None else {}))
@@ -1468,7 +1819,7 @@ def run(args):
                       load_marker_observed=True, pause_observed=True)
         if any(provider is not None for provider in (pose_channel, undock_provider, market_provider, fleet_provider,
                                                      gun_damage_provider, npc_source)):
-            game_stat = (game/'X4').stat()
+            game_stat = (runtime_game / 'X4').stat()
             process_identity = {'pid': identity[0], 'start_ticks': identity[1],
                                 'exe_dev': game_stat.st_dev, 'exe_ino': game_stat.st_ino}
         if undock_provider is not None:
@@ -1489,7 +1840,8 @@ def run(args):
                 raise _WitnessFinished()
         def verify_checkpoint(store_arg, checkpoint_id, save_name):
             nonlocal registry_expected
-            evidence=read_cycle_evidence(store_arg,checkpoint_id,save_name)
+            if not require_snapshot:
+                evidence = read_cycle_evidence(store_arg, checkpoint_id, save_name)
             if fixture_mode:
                 fixture_helpers.verify_checkpoint_mapping(store_arg.get(checkpoint_id))
             if bootstrap_snapshot:
@@ -1501,7 +1853,11 @@ def run(args):
                 appended = tuple(ship['index'] for ship in shuttle_pair['ships']) if shuttle_mode == 'prepare' else ()
                 candidate = npc_source.join_candidate() if npc_source is not None else None
                 observe = {'observe_registry': candidate.observe} if candidate is not None else {}
-                registry_snapshot_state.verify_save(saved, profile/'engine-output.log', appended_indices=appended, **observe)
+                # The empty world's last save can be the next pilot's baseline
+                # without another save in between.
+                evidence = registry_snapshot_state.verify_publication(
+                    saved, profile/'engine-output.log', save_name, appended_indices=appended,
+                    collect_company=require_company_ship, **observe)
                 if candidate is not None:
                     npc_source.confirm_join_checkpoint(saved, registry_snapshot_state.latest_evidence, candidate)
                 result['registry_snapshot'] = registry_snapshot_state.metadata()
@@ -1624,13 +1980,16 @@ def run(args):
         service = owned.start_owned_file_service(secrets.token_hex(16), services)
         world = WorldCoordinator(epoch, adapter, store, SaveOffers(service, store))
         company_ship_reader = None
-        if pose_live:
-            company_ship_reader = pose_channel.read_company_catalogue
-        elif company_undock:
-            from authority.company_ships import read_company_ship_catalogue
-            company_ship_reader = partial(read_company_ship_catalogue, include_captains=True)
+        if require_company_ship:
+            # The verified publication already walked the entire universe.
+            # Admission still checks the confirmed checkpoint and its digest.
+            company_ship_reader = partial(registry_snapshot_state.admission_catalogue, store=store)
+            if pose_live:
+                company_ship_reader = partial(pose_channel.read_company_catalogue,
+                                              snapshot_reader=company_ship_reader)
         session = TrustedMarkerLoadSession(world, enabled=True, marker_script=marker_script,
                                          require_company_ship=require_company_ship,
+                                         pilot_ship_filter=four_pilot_roster if roster else None,
                                          company_ship_reader=company_ship_reader)
         if company_motion:
             from authority.company_motion_service import CompanyMotionService
@@ -1638,19 +1997,23 @@ def run(args):
             if pose_trial is not None:
                 application_drops = {}
                 pose_trial.report['application_drops'] = application_drops
-            motion_service = CompanyMotionService(application_drops=application_drops)
-        if gun_damage_provider is not None:
-            from authority.company_combat_service import CompanyCombatService
-
-            def current_health_window(binding):
-                if combat_world_running() and motion_service.combat_helm_current(binding):
-                    return motion_service.window
-                return None
-
-            combat_service = CompanyCombatService(
-                motion_service.current_combat_grant, gun_damage_provider.begin_impact,
-                apply_impacts=gun_damage_provider.begin_impacts if ordered_gun_hits else None,
-                begin_health_read=gun_damage_provider.begin_health_read, health_window=current_health_window)
+            motion_options = dict(application_drops=application_drops, radar_contact_trial=radar_contact_trial,
+                                  flight_trail_trial=flight_trail_trial)
+            if map_reader is not None:
+                motion_options['company_knowledge'] = map_reader.poll
+            if radar_pilot_placement_trial:
+                motion_options.update(radar_readback_time_trial=True, radar_pilot_placement_trial=True)
+            if live_pilot_radar_trial:
+                motion_options['live_pilot_radar_trial'] = True
+            if coalesced_return_trial:
+                motion_options['coalesced_return_trial'] = True
+            if independent_ship_receipts:
+                motion_options['snapshot_credit_trial'] = True
+            if trace_motion_transport:
+                from authority.company_motion_timing import MotionTransportTrace
+                motion_trace = MotionTransportTrace()
+                motion_options['transport_trace'] = motion_trace
+            motion_service = CompanyMotionService(**motion_options)
         if npc_source is not None:
             def npc_unreserved():
                 reservations = session.running_ship_reservations()
@@ -1663,6 +2026,52 @@ def run(args):
                         and not npc_source.reserved_or_unverified(current, occupied))
 
             npc_source.attach(motion_service, npc_unreserved)
+        if gun_damage_provider is not None:
+            from authority.company_combat_service import CompanyCombatService, NpcShieldTrial
+            from authority.company_npc_measurement import REGISTRY_EPOCH, SHIELD_PILOTS
+
+            def current_health_window(binding):
+                if combat_world_running() and motion_service.combat_helm_current(binding):
+                    return motion_service.window
+                return None
+
+            def exactly_two_ready_pilots():
+                session = world.session
+                return combat_world_running() and len(session.players) == len(session.ready_players) == 2
+
+            def current_npc_encounter(binding, target_index):
+                lifecycle = world.session
+                if target_index != npc_target.index or not combat_world_running():
+                    return None
+                if shared_npc_salvos:
+                    if (binding[1] == REGISTRY_EPOCH and binding[2] in SHIELD_PILOTS
+                            and 1 <= len(lifecycle.players) == len(lifecycle.ready_players) <= len(SHIELD_PILOTS)):
+                        return motion_service.npc_combat_helm(binding, target_index)
+                    return None
+                if len(lifecycle.players) == len(lifecycle.ready_players) == 1 and npc_unreserved():
+                    return motion_service.sole_combat_helm(binding)
+                return None
+
+            npc_trial = None
+            if npc_salvo:
+                npc_trial = NpcShieldTrial(npc_target.index, current_npc_encounter,
+                                           gun_damage_provider.begin_npc_shield_salvo,
+                                           gun_damage_provider.begin_npc_shield_tail,
+                                           independent_shooters=shared_npc_salvos)
+            paired_trial = paired_shield_salvos or opposite_directs or shield_preview
+            preview = {'shield_preview_trial': True} if shield_preview else {}
+            combat_service = CompanyCombatService(
+                motion_service.current_combat_grant, gun_damage_provider.begin_impact,
+                apply_impacts=gun_damage_provider.begin_impacts if ordered_gun_hits else None,
+                apply_shield_salvo=gun_damage_provider.begin_shield_salvo if paired_shield_salvos else None,
+                npc_shield_trial=npc_trial,
+                paired_shield_session=exactly_two_ready_pilots if paired_trial else None,
+                apply_opposite_directs=gun_damage_provider.begin_opposite_directs if opposite_directs else None,
+                apply_opposite_bursts=gun_damage_provider.begin_opposite_bursts if opposite_bursts else None,
+                begin_health_read=gun_damage_provider.begin_health_read, health_window=current_health_window,
+                max_health_reads=gun_damage_provider.max_health_reads, capture_damage_timing=capture_readback_time,
+                pvp_burst_pair=motion_service.current_pvp_burst_pair if pvp_shield_burst else None,
+                **preview)
         undock_capability = {'company_undock': True} if company_undock else {}
         control = ExperimentalTCPControl(session, enabled=True, idle_timeout=300, keepalive_enabled=True,
                                          motion_service=motion_service, company_purchases=company_purchases,
@@ -2183,7 +2592,8 @@ def run(args):
             gateway = RecoveredTLSGateway(tls, out=out, control_port=listener.getsockname()[1],
                                           file_port=service.port, file_token=service.token,
                                           motion_port=motion_service.port if motion_service is not None else None,
-                                          combat_port=combat_service.port if combat_service is not None else None)
+                                          combat_port=combat_service.port if combat_service is not None else None,
+                                          publish_connection=not getattr(args, 'no_tls_connection_file', False))
             gateway.start(min(5, max(0, deadline - time.monotonic())))
         else:
             fd = os.open(endpoint, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600)
@@ -2198,6 +2608,9 @@ def run(args):
         service_deadline = None if getattr(args, 'persistent', False) else deadline
         result.update(serve(listener, host, deadline=service_deadline, check=check, motion_service=motion_service, pose_trial=pose_trial,
                             purchases=purchases, npc_source=npc_source, combat_service=combat_service,
+                            trial_provider_motion_wake=trial_provider_motion_wake,
+                            trial_provider_combat_wake=combat_wake_trial,
+                            damage_wake=gun_damage_provider.pending_impact_reader if damage_wake_trial else None,
                             should_stop=lambda: stop[0] or gateway_stopped()))
         failed_gateway = gateway_stopped()
         try:
@@ -2261,6 +2674,8 @@ def run(args):
         if combat_service is not None:
             try:
                 combat_service.close()
+                result['company_cockpit_health_reads'] = combat_service.health_read_stats()
+                result['company_combat_damage_pushes'] = combat_service.damage_push_stats()
             except OSError as error:
                 errors.append('Company combat service cleanup: ' + type(error).__name__)
         if gun_damage_provider is not None:
@@ -2270,6 +2685,8 @@ def run(args):
                 errors.append('native gun damage cleanup: ' + type(error).__name__)
         if motion_service is not None:
             result['company_motion_samples_received'] = motion_service.accepted_samples
+            if motion_trace is not None:
+                result['motion_transport_trace'] = motion_trace.report()
             result['company_motion_samples_with_velocity'] = motion_service.samples_with_velocity
             result['company_motion_last_ship'] = motion_service.last_ship_position
             result['company_motion_participants'] = motion_service.participant_traffic()
@@ -2326,6 +2743,17 @@ def run(args):
         remaining = stop_owned_processes(processes, helpers_stopped, errors)
         result['owned_processes_remaining']=remaining
         if remaining: errors.append('owned processes remain')
+        # Verify inputs before archive_cue moves files out of the stopped extension.
+        if container_files and remaining == []:
+            try:
+                container.verify_protected(container_files)
+                if (live.sha(checkpoint.path) != checkpoint.sha256 or
+                        live.sha(runtime_game / 'X4') != installation['executable_sha256'] or
+                        live.sha(game / 'X4') != installation['executable_sha256']):
+                    raise ValueError('container source checkpoint or X4 executable changed')
+                result['container_runtime']['inputs_verified_after_exit'] = True
+            except (OSError, ValueError) as error:
+                errors.append('container input seal: ' + str(error))
         if result['success'] and remaining == []:
             try:
                 verify_final_recovery(watch)
@@ -2367,7 +2795,11 @@ def run(args):
                     shuttle_result['saved'] = shuttle_probe.verify_saved(pair_checkpoint, shuttle_pair)
                     shuttle_result['cue_sha256'] = shuttle_probe.archive_cues(out, case, expected, live.sha)
                 if pose_channel is not None:
-                    pose_overlay.archive_cue(case, out)
+                    pose_overlay.archive_cue(case, out, company_map=company_map)
+                    if map_reader is not None:
+                        result['company_map'] = dict(discoveries=len(map_reader.poll()),
+                                                     reader_failed=map_reader.error is not None,
+                                                     source_errors=motion_service.company_knowledge_errors)
                 if purchase_provider is not None:
                     purchase_provider.archive_cues(case, out)
                 if gun_damage_provider is not None:
@@ -2401,9 +2833,10 @@ def run(args):
                 result.update(success=False, error='final recovery evidence invalid: '+str(error))
         if local_pair:
             record_local_pair_result(result, profile, source_index, remaining)
-        finish_recovery_lock(lockbox, remaining, services_stopped, errors)
+        finish_recovery_lock(lockbox, remaining, services_stopped, errors, **lock_options)
         try:
-            if live.steam_identity(home,user.pw_uid) != steam: errors.append('Steam identity changed')
+            if steam is not None and live.steam_identity(home,user.pw_uid) != steam:
+                errors.append('Steam identity changed')
         except BaseException as error: errors.append('Steam identity unavailable: '+type(error).__name__)
         if remaining == []:
             for diagnostic in reversed(diagnostics):
@@ -2411,6 +2844,10 @@ def run(args):
                 except BaseException as error: errors.append('diagnostic lease cleanup: '+type(error).__name__)
         config=out/'case/extensions/x4_lan_lab/ui/config.lua'
         try:
+            if config in container_files and remaining == []:
+                if config.is_symlink():
+                    raise ValueError('container server config replaced by a symlink')
+                config.chmod(0o600)
             redact_stopped_server_config(config,remaining)
         except BaseException as error: errors.append('lease cleanup: '+type(error).__name__)
         if witness_pending is not None:
@@ -2428,7 +2865,7 @@ def run(args):
     return result
 
 
-def main(argv=None, *, display_hostname=None):
+def main(argv=None, *, display_hostname=None, container_runtime=False):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game',type=Path,required=True); parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--store',type=Path,default=source.DEFAULT_STORE)
@@ -2446,17 +2883,64 @@ def main(argv=None, *, display_hostname=None):
     tls.add_argument('--tls-certificate', type=Path, help='PEM server certificate')
     tls.add_argument('--tls-private-key', type=Path, help='PEM server private key')
     tls.add_argument('--tls-shared-key-file', type=Path, help='64 lowercase hex characters from 32 random bytes')
+    tls.add_argument('--no-tls-connection-file', action='store_true',
+                     help='serve TLS without publishing the legacy per-run invitation')
     poses = parser.add_mutually_exclusive_group()
+    software_vulkan.add_renderer_options(parser)
+    parser.add_argument('--provider-time-witness', action='store_true',
+                        help='log paired native game and host-monotonic times while running')
+    parser.add_argument('--trial-coalesced-return', action='store_true',
+                        help='accept evidence of a sector visit between two delivered pilot positions')
+    parser.add_argument('--flight-trail-trial', action='store_true',
+                        help='enable negotiation of short flight histories on the Company motion channel')
+    parser.add_argument('--trial-radar-pilot-placement', action='store_true',
+                        help='use a fresh in-range pilot sample for experimental radar placement after a sector change')
+    parser.add_argument('--trial-live-pilot-radar', action='store_true',
+                        help='use two live pilot tracks for first contact during a pending sector transfer')
+    parser.add_argument('--radar-contact-trial', action='store_true',
+                        help='answer private cockpit radar queries using confirmed Company ship positions and ranges')
     poses.add_argument('--company-pose-trial', '--company-ship-positions', action='store_true',
                        help='apply admitted flight samples to available ships in their current sector')
+    parser.add_argument('--trial-company-attitude', action='store_true',
+                        help='apply ship orientation during live Company ship position updates')
+    parser.add_argument('--trial-stationary-pose-successor', action='store_true',
+                        help='allow a fresh unchanged standstill sample after a slow native position check')
     poses.add_argument('--verify-company-pose', action='store_true',
                        help='read the saved company ship positions after a cold restart')
     parser.add_argument('--company-motion', action='store_true',
                         help='enable the separate participant-bound TLS movement channel')
+    parser.add_argument('--trial-provider-motion-wake', action='store_true',
+                        help='privately wake the provider on bounded, bound Company movement input')
+    parser.add_argument('--trace-motion-transport', action='store_true',
+                        help='record bounded per-sample relay timing in the private provider result')
+    parser.add_argument('--trial-independent-ship-receipts', action='store_true',
+                        help='negotiate up to three independent ship receipts on the Company motion channel')
+    parser.add_argument('--company-pvp-shield-burst', action='store_true',
+                        help='internal trial: attribute a bounded series of observed PvP shield debits after a direct Bolt hit')
     parser.add_argument('--company-combat', action='store_true',
                         help='enable dedicated TLS delivery of confirmed Company primary-gun hits')
+    parser.add_argument('--trial-provider-damage-wake', action='store_true',
+                        help='wake the server control loop when X4 replies to a pending impact')
+    parser.add_argument('--trial-provider-combat-wake', action='store_true',
+                        help='shorten the next control wait to 16 ms when an admitted combat stream is readable')
     parser.add_argument('--trial-ordered-gun-hits', action='store_true',
                         help='enable Company combat and apply one pilot frame of gun hits in a single X4 update')
+    parser.add_argument('--trial-npc-health', action='store_true',
+                        help='attach a read-only health sample to visible registered NPC motion')
+    parser.add_argument('--trial-npc-shield-salvo', action='store_true',
+                        help='test stock Bolt shield salvos from one pilot against the observed registered NPC')
+    parser.add_argument('--trial-shared-npc-salvos', action='store_true',
+                        help='keep separate hit sequences for the two test pilots firing on MFQ-419')
+    parser.add_argument('--trial-paired-shield-salvos', action='store_true',
+                        help='combine a direct Bolt hit and its same-target shield debits in a two-pilot trial')
+    parser.add_argument('--trial-opposite-directs', action='store_true',
+                        help='test two already queued reciprocal direct Bolt hits in one X4 update')
+    parser.add_argument('--trial-opposite-bursts', action='store_true',
+                        help='test two queued reciprocal shield groups in one X4 update')
+    parser.add_argument('--trial-shield-preview', action='store_true',
+                        help='allow opted-in victims to preview a shield debit in the protected two-pilot trial')
+    parser.add_argument('--trial-damage-readback-time', action='store_true',
+                        help='time PvP cockpit updates from the verified native health read')
     parser.add_argument('--trial-registered-npc-measurement', action='store_true',
                         help='receive bounded read-only cockpit measurements for the private MFQ-419 trial')
     parser.add_argument('--observe-registered-npc', nargs=2, metavar=('INDEX', 'SHIP_CODE'),
@@ -2469,8 +2953,14 @@ def main(argv=None, *, display_hostname=None):
                         help='allow admitted pilots to sell from a confirmed Company trading berth')
     parser.add_argument('--company-undock-test', action='store_true',
                         help='allow one witnessed Company departure after an admitted purchase')
+    parser.add_argument('--trial-saved-berth-undock', action='store_true',
+                        help='also check a saved berth for a prior confirmed trade before native departure')
     parser.add_argument('--require-company-ship', action='store_true',
                         help='require every joining player to reserve a free shared-company ship')
+    parser.add_argument('--trial-company-map', action='store_true',
+                        help='share known sectors and stations with opted-in cockpit clients')
+    parser.add_argument('--trial-four-pilot-roster', action='store_true',
+                        help='offer only the four starting Pulsars in the private playtest world')
     parser.add_argument('--registry-status',action='store_true',help='check saved registry status before activation and each save')
     parser.add_argument('--base-game-only', action='store_true',
                         help='exclude official DLC from the private game view and profile')
@@ -2534,6 +3024,7 @@ def main(argv=None, *, display_hostname=None):
                         help='start two sequential private Linux diagnostic clients before serving other peers')
     args = parser.parse_args(argv)
     args.display_hostname = display_hostname
+    args.container_runtime = container_runtime
     try: result=run(args)
     except (OSError,ValueError,RuntimeError) as error: parser.exit(1,'REFUSED: '+str(error)+'\n')
     print(json.dumps(result,indent=2)); return 0 if result['success'] else 1

@@ -37,7 +37,9 @@ function M.new(cfg,engine,emit)
  function obj.begin()
   assert(state=='idle','already active')
   assert(engine.in_startmenu()==true,'load requires start menu')
-  assert(engine.save_available(ticket.slot)==true,'save unavailable')
+  local available,refusal=engine.save_available(ticket.slot)
+  if refusal then state='refused';return refusal end
+  assert(available==true,'save unavailable')
   state='load_requested'
   -- This is not a success receipt. The external supervisor must witness this
   -- before it can establish continuity across the Lua reset caused by load.

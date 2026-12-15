@@ -80,8 +80,29 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
 
 
+class _CompressedReader:
+    """Hash the exact input supplied to the gzip decoder, including its trailer."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def read(self, size):
+        block = self.stream.read(size)
+        self.size += len(block)
+        if self.size > MAX_COMPRESSED:
+            raise CheckpointError('compressed save exceeds limit')
+        self.digest.update(block)
+        return block
+
+    def result(self):
+        if not self.size:
+            raise CheckpointError('empty save')
+        return self.digest.hexdigest(), self.size
+
+
 def _validate_save(path):
-    """Read every compressed byte, validate gzip CRC/trailer and complete XML."""
+    """Validate gzip CRC/trailer and complete XML, returning compressed SHA-256 and size."""
     parser = expat.ParserCreate()
     root_name = None
 
@@ -103,7 +124,8 @@ def _validate_save(path):
         with os.fdopen(fd, 'rb') as raw:
             if not stat.S_ISREG(os.fstat(raw.fileno()).st_mode):
                 raise CheckpointError('save is not a regular file')
-            with gzip.GzipFile(fileobj=raw, mode='rb') as stream:
+            compressed = _CompressedReader(raw)
+            with gzip.GzipFile(fileobj=compressed, mode='rb') as stream:
                 while True:
                     block = stream.read(CHUNK)
                     if not block:
@@ -117,6 +139,7 @@ def _validate_save(path):
         raise CheckpointError('incomplete or invalid gzip/XML save') from exc
     if root_name != 'savegame':
         raise CheckpointError('unexpected save XML root')
+    return compressed.result()
 
 
 def _file_digest(path):
@@ -124,19 +147,10 @@ def _file_digest(path):
     with os.fdopen(fd, 'rb') as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise CheckpointError('save is not a regular file')
-        digest = hashlib.sha256()
-        size = 0
-        while True:
-            block = stream.read(CHUNK)
-            if not block:
-                break
-            size += len(block)
-            if size > MAX_COMPRESSED:
-                raise CheckpointError('compressed save exceeds limit')
-            digest.update(block)
-        if not size:
-            raise CheckpointError('empty save')
-        return digest.hexdigest(), size
+        compressed = _CompressedReader(stream)
+        while compressed.read(CHUNK):
+            pass
+        return compressed.result()
 
 
 def _sync_dir(path):
@@ -163,7 +177,7 @@ class CheckpointStore:
         if directory.is_symlink() or not directory.is_dir():
             raise CheckpointError('store must be an existing non-symlink directory')
         self.directory = directory.resolve(strict=True)
-        self._validated_publication = None
+        self._last_validated = None
 
     def publish(self, source, *, marker=None):
         """Publish a save and optionally bind the caller's marker assertion.
@@ -206,9 +220,8 @@ class CheckpointStore:
                 outgoing.flush()
                 os.fsync(outgoing.fileno())
             source_digest = digest.hexdigest()
-            if _file_digest(target) != (source_digest, size):
+            if _validate_save(target) != (source_digest, size):
                 raise CheckpointError('staged save differs from the source copy')
-            _validate_save(target)
             manifest_value = {'version': 1, 'id': checkpoint_id,
                               'sha256': source_digest, 'size': size}
             if marker is not None:
@@ -234,7 +247,7 @@ class CheckpointStore:
             _sync_dir(self.directory)
             checkpoint = Checkpoint(checkpoint_id, self.directory / checkpoint_id / 'save.xml.gz',
                                     source_digest, size, marker)
-            self._validated_publication = (checkpoint, manifest_digest)
+            self._last_validated = (checkpoint, manifest_digest)
             return checkpoint
         finally:
             if stage.exists():
@@ -270,10 +283,13 @@ class CheckpointStore:
         if (digest, size) != (value['sha256'], value['size']):
             raise CheckpointError('checkpoint content does not match manifest')
         checkpoint = Checkpoint(checkpoint_id, save, digest, size, value.get('marker'))
-        # publish() parsed this generation in private staging. A fresh digest
-        # above establishes that each pilot is receiving the same gzip bytes.
-        if (checkpoint, manifest_digest) != self._validated_publication:
-            _validate_save(save)
+        # Reuse only the last successful parse. Always hash the file above,
+        # and bind a new parse to the same bytes even if the path changed.
+        identity = (checkpoint, manifest_digest)
+        if identity != self._last_validated:
+            if _validate_save(save) != (digest, size):
+                raise CheckpointError('checkpoint content does not match manifest')
+            self._last_validated = identity
         return checkpoint
 
     def _pointed_checkpoint(self, contents):

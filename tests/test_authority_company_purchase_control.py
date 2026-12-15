@@ -60,11 +60,20 @@ class Controller:
 
 class CompanyPurchaseTests(unittest.TestCase):
     def test_departure_requires_exact_native_seed_and_one_unmodified_request(self):
-        for seed in ('-9223372036854775808', '18446744073709551615'):
+        for seed in ('0', '-9223372036854775808', '18446744073709551615'):
             self.assertEqual(undock_request(dict(DEPARTURE, bay_seed=seed))['bay_seed'], seed)
-        for seed in (-1, '0', '01', '-0', '18446744073709551616', '-9223372036854775809'):
+        for seed in (-1, 0, '00', '01', '-0', '-01', '+0', '18446744073709551616', '-9223372036854775809'):
             with self.subTest(seed=seed), self.assertRaises(ValueError):
                 undock_request(dict(DEPARTURE, bay_seed=seed))
+        with self.assertRaises(ValueError):
+            undock_request(dict(DEPARTURE, bay_seed='0', local_bay='0x4277a'))
+        zero_bay = dict(DEPARTURE, bay_seed='0')
+        departure = UndockWindow()
+        departure.advance(departure.next_request(zero_bay))
+        with self.assertRaises(ValueError):
+            departure.receipt(dict(DEPARTURE, outcome='confirmed'))
+        confirmed = dict(zero_bay, outcome='confirmed')
+        self.assertEqual(departure.receipt(confirmed), confirmed)
 
         window = UndockWindow()
         sent = window.next_request(DEPARTURE)

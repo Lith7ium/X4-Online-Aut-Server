@@ -31,3 +31,13 @@ the group because earlier participants may
 already have changed state. A supervisor must fence or settle the affected
 processes before replacing it. This mapping is local and makes no claims about
 remote identity, networking or loaded saves.
+
+The bounded Company PvP trial uses the same participant update in both client
+overlays. The gun source receives a local roster accessor after the motion
+owner has processed the frame. It returns a positive token for another ship
+only while the authenticated pilot roster lists that index, the roster is
+fresh, and motion is running in the current seat. Roster changes, gaps, and
+cockpit view teardown invalidate older tokens. The wire roster carries ship
+indices rather than admission generations. A silent re-admission at the same
+index can keep the same local token until the client observes the replacement.
+The provider verifies the target admission generation before applying a hit.

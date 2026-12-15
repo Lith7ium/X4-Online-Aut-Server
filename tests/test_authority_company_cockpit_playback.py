@@ -86,6 +86,18 @@ class CompanyCockpitObserverMdTests(unittest.TestCase):
         self.assertIn('$hud_eligible and $selected.count lt $limit', hud_fallback.get('value'))
         self.assertIsNotNone(nearby.find('find_ship'))
         self.assertIsNone(roster.find('.//find_ship'))
+        crewed = roster.find(".//do_elseif/do_else/append_to_list[@exact=\"'crewed'\"]")
+        self.assertIsNotNone(crewed)
+        idle = roster.find(".//do_elseif/do_if")
+        self.assertIsNotNone(idle)
+        self.assertEqual(idle.find('append_to_list').get('exact'), "'idle:%s'.[$cand.assignedaipilot]")
+        for check in ('@$args.$track_idle_pilots', '$cand.assignedaipilot.hascontext.{$cand}',
+                      'not $cand.assignedaipilot.isbusy', 'not $cand.orders.count', 'not $cand.tradeorders.count',
+                      'not @$cand.tradecomputer.exists', "$cand.defaultorder.id == 'Wait'",
+                      "$cand.order.id == 'Wait'", '$cand.order.state != orderstate.critical'):
+            self.assertIn(check, idle.get('value'))
+        self.assertIsNone(nearby.find(".//append_to_list[@exact=\"'crewed'\"]"))
+        self.assertIsNone(hud.find(".//append_to_list[@exact=\"'crewed'\"]"))
         loop = roster.find("do_for_each[@in='$roster']")
         self.assertIsNotNone(loop)
         self.assertIsNotNone(loop.find(".//set_value[@exact='@md.X4AuthorityShipRegistry.State.$ships.{$reg}']"))
@@ -95,7 +107,10 @@ class CompanyCockpitObserverMdTests(unittest.TestCase):
                       'not $cand.dock.exists', 'not $cand.pilot.exists', 'not $cand.assignedpilot.exists',
                       '$cand.sector == player.sector', '$cand.attention ge attention.visible',
                       '$cand.isphysicsready', '$cand.distanceto.{player.controlled} le player.controlled.currentradarrange',
-                      'State.$byship.{$cand} == $reg'):
+                      'State.$byship.{$cand} == $reg', '$args.$observe_crewed_pilots',
+                      '$cand.assignedaipilot.isclass.npc', '$cand.assignedaipilot.owner == faction.player',
+                      '$cand.pilot == $cand.assignedaipilot', '$cand.assignedaipilot.assignedcontrolled == $cand',
+                      '$cand.assignedaipilot.ship == $cand'):
             self.assertIn(check, guards)
 
 
@@ -152,6 +167,96 @@ class CompanyCockpitOptInConfigTests(unittest.TestCase):
 
 @unittest.skipIf(luajit21 is None, 'lupa.luajit21 required')
 class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
+    def test_x4_playback_failure_stage_is_logged_on_structured_retirement_only(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()._ROOT = str(ROOT).replace('\\', '/')
+        lua.execute(r"""
+            local root = _ROOT .. '/src/authority/lua/'
+            X4LAN_MOTION_BUFFER = dofile(root .. 'motion_buffer.lua')
+            dofile(root .. 'motion_playback.lua')
+            dofile(root .. 'company_hull_playback.lua')
+            local module = dofile(root .. 'company_cockpit_playback.lua')
+            local epoch, generation = ('a'):rep(32), ('b'):rep(32)
+            local binding = {epoch = epoch, sector_macro = 'sector_a', index = 2,
+                             actor = '0x20', code = 'ABC-002'}
+            for _, pending_write in ipairs({false, true}) do
+                local now, writes, fail_read, logs = 10, 0, false, {}
+                package.loaded.ffi = {cdef = function() end, C = {
+                    GetCurrentGameTime = function() return now end,
+                    IsGamePaused = function() return false end,
+                }}
+                DebugError = function(line) logs[#logs + 1] = line end
+                X4LAN_COMPANY_HULL_PLAYBACK_X4 = {new_x4 = function()
+                    return {bind = function()
+                        return {
+                            guard = function() return true end,
+                            read = function() if not fail_read then return {x = 0, y = 0, z = 0} end end,
+                            write = function() writes = writes + 1; return true end,
+                            close = function() end,
+                        }
+                    end}
+                end}
+                local ctrl = module.new_multi_x4({index = 1}, {}, {cockpit = {}},
+                    function() return true end, function() return now end)
+                assert(ctrl:sample(binding, 1, {version = 3, epoch = epoch, index = binding.index,
+                    sector_macro = binding.sector_macro, generation = generation, sequence = 1,
+                    x = 10, y = 0, z = 0, source_time = now, capture_time = now,
+                    real_velocity = {x = 10, y = 0, z = 0}}, now))
+                if pending_write then
+                    now = now + .1
+                    ctrl:tick(now)
+                    assert(writes == 1)
+                    assert(#logs == 1 and logs[1]:find('AUTH_COMPANY_COCKPIT_OBSERVATION', 1, true))
+                    logs = {}
+                end
+                fail_read, now = true, now + .1
+                ctrl:tick(now)
+                assert(#logs == 2, table.concat(logs, '\n'))
+                assert(logs[1] == '[X4LAN] AUTH_COMPANY_COCKPIT_STOP slot=cockpit playback_failed', logs[1])
+                assert(logs[2]:find('AUTH_COMPANY_COCKPIT_EVENT', 1, true), logs[2])
+                local detail = {}
+                for key, value in logs[2]:gmatch('([%w_]+)=([^ ]+)') do detail[key] = value end
+                assert(detail.kind == (pending_write and 'closed_uncertain' or 'track_stopped'), logs[2])
+                assert(detail.reason == 'playback_failed' and detail.stage == 'read', logs[2])
+                assert(detail.index == '2' and detail.slot == 'cockpit', logs[2])
+            end
+        """)
+
+    def test_atomic_roster_sample_freshness_identity_and_expiry(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()['_ROOT'] = str(ROOT)
+        fixture = lua.execute((ROOT / 'tests/authority_company_cockpit_transport.lua').read_text())
+        epoch, generation = 'a' * 32, 'b' * 32
+
+        def deliver(at, received_at, *, suffix='1|2', serial=1, sequence=1):
+            fixture.ingest(f'REMOTE|cockpit|{serial}|{epoch}|2|{generation}|{sequence}|sector_a|'
+                           f'0|0|0|-|-|-|5|5|{received_at}|@roster|{suffix}')
+            fixture.step(at)
+
+        for received_at, suffix, serial in ((11, '1|2', 1), (7, '1|2', 1), (9, '1|2', 2),
+                                            (9, '1|2|2', 1), (9, '1|3', 1), (9, '1|2|', 1)):
+            deliver(10, received_at, suffix=suffix, serial=serial)
+            self.assertFalse(fixture.rostered())
+
+        deliver(10, 8.5)
+        self.assertTrue(fixture.rostered())
+        deliver(11.4, 11.3, sequence=2)
+        self.assertTrue(fixture.rostered())
+        deliver(11.6, 11.55, sequence=3)
+        self.assertFalse(fixture.rostered())  # The original received_at + 3 remains authoritative.
+
+        fixture.ingest(f'ROSTER|{epoch}|1|2')
+        fixture.step(11.7)
+        self.assertTrue(fixture.rostered())  # A standalone heartbeat can restore this revision.
+        fixture.ingest(f'ROSTER|{epoch}|2')
+        fixture.step(11.8)
+        deliver(11.9, 11.85, sequence=4)
+        self.assertFalse(fixture.rostered())  # An older bundle cannot override a withdrawal.
+        deliver(12, 11.95, suffix='2|2', sequence=5)
+        self.assertFalse(fixture.rostered())  # Equal revision must be identical.
+        deliver(12.1, 12, suffix='3|2', sequence=6)
+        self.assertTrue(fixture.rostered())
+
     def test_only_accepted_playback_authorizes_alignment_after_end(self):
         lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
         lua.globals()._ROOT = str(ROOT).replace('\\', '/')
@@ -231,6 +336,80 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             scenario(true, 1, nil)
         """)
 
+    def test_speed_aware_reacquire_requires_confirmed_alignment_for_the_same_ship(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()['_ROOT'] = str(ROOT)
+        lua.execute(r"""
+            local root = _ROOT .. '/src/authority/lua/'
+            X4LAN_MOTION_BUFFER = dofile(root .. 'motion_buffer.lua')
+            dofile(root .. 'motion_playback.lua')
+            dofile(root .. 'company_hull_playback.lua')
+            local module = dofile(root .. 'company_cockpit_playback.lua')
+            local epoch, generation = ('a'):rep(32), ('b'):rep(32)
+
+            local function run(enabled, same_ship, same_generation)
+                local now, alignments = 10, 0
+                local position = {[2] = 0, [3] = 300}
+                local function view(index)
+                    return {epoch = epoch, index = index, actor = ('0x%x'):format(index), code = ('TGT-%03d'):format(index),
+                        sector_macro = 'sector_a'}
+                end
+                local adapter = {bind = function(_, bound)
+                    local index = bound.index
+                    return {
+                        guard = function() return true end,
+                        read = function() return {x = position[index], y = 0, z = 0} end,
+                        align = function(_, pose)
+                            alignments, position[index] = alignments + 1, pose.x
+                            return true
+                        end,
+                        close = function() return true end,
+                    }
+                end}
+                local ctrl = module.new({
+                    enabled = true, own_index = 1, allow_reacquire_align = true,
+                    adapter = adapter, wan = {speed_limit = enabled},
+                    clock = function() return now end, game = function() return now end,
+                    paused = function() return false end,
+                    fault = function(reason) assert(reason == 'stale', reason) end,
+                    record = function() return true end,
+                })
+                local function push(index, gen, sequence, x)
+                    return ctrl:sample(view(index), 1, {
+                        version = 3, epoch = epoch, index = index, sector_macro = 'sector_a',
+                        generation = gen, sequence = sequence, capture_time = now, source_time = now,
+                        x = x, y = 0, z = 0, real_velocity = {x = 650, y = 0, z = 0},
+                    }, now)
+                end
+
+                assert(push(2, generation, 1, 0))
+                now = 15.01
+                ctrl:tick(now)
+                local ok, reason = push(2, generation, 2, 300)
+                assert(ok and reason == 'aligned', tostring(reason))
+                now = now + .05
+                ctrl:tick(now)
+                assert(ctrl:stats().readbacks == 1)
+                now = now + .15
+                local gen = same_generation and generation or ('c'):rep(32)
+                ok, reason = push(same_ship and 2 or 3, gen, 3, 430)
+                if same_ship and same_generation and enabled then
+                    assert(ok and reason == 'accepted' and alignments == 1)
+                elseif same_ship and not same_generation then
+                    -- The existing generation-replacement rule permits its own alignment;
+                    -- it cannot use the previous grant's direct admission.
+                    assert(ok and reason == 'aligned' and alignments == 2)
+                else
+                    assert(not ok and reason == 'correction_out_of_bounds' and alignments == 1)
+                end
+            end
+
+            run(false, true, true)
+            run(true, true, true)
+            run(true, false, true)
+            run(true, true, false)
+        """)
+
     def test_x4_log_restarts_displacement_and_throttle_at_new_binding(self):
         lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
         lua.globals()._ROOT = str(ROOT).replace('\\', '/')
@@ -240,7 +419,7 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             dofile(root .. 'motion_playback.lua')
             dofile(root .. 'company_hull_playback.lua')
             local module = dofile(root .. 'company_cockpit_playback.lua')
-            local now, logs = 10, {}
+            local now, logs, cadence, observations = 10, {}, {}, {}
             local positions = {cockpit = 0, cockpit2 = 2000}
             package.loaded.ffi = {cdef = function() end, C = {
                 GetCurrentGameTime = function() return now end,
@@ -249,8 +428,12 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             DebugError = function(line)
                 if line:find('AUTH_COMPANY_COCKPIT_READBACK', 1, true) then
                     local fields = {}
-                    for name, value in line:gmatch('(%w+)=([^ ]+)') do fields[name] = value end
+                    for name, value in line:gmatch('([%w_]+)=([^ ]+)') do fields[name] = value end
                     logs[#logs + 1] = fields
+                elseif line:find('AUTH_COMPANY_COCKPIT_APPLY_CADENCE', 1, true) then
+                    cadence[#cadence + 1] = line
+                elseif line:find('AUTH_COMPANY_COCKPIT_OBSERVATION', 1, true) then
+                    observations[#observations + 1] = line
                 end
             end
             X4LAN_COMPANY_HULL_PLAYBACK_X4 = {new_x4 = function()
@@ -259,12 +442,16 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
                     local function move(_, pose) positions[slot] = pose.x; return true end
                     return {
                         guard = function() return true end,
-                        read = function() return {x = positions[slot], y = 0, z = 0} end,
+                        read = function(_, timed)
+                            local pose = {x = positions[slot], y = 0, z = 0}
+                            if timed and slot == 'cockpit' then return pose, now + .001, now + .002 end
+                            return pose
+                        end,
                         write = move, align = move, close = function() end,
                     }
                 end}
             end}
-            local controller = module.new_multi_x4({index = 1}, {}, {cockpit = {}, cockpit2 = {}},
+            local controller = module.new_multi_x4({index = 1, flight_trail_trial = true}, {}, {cockpit = {}, cockpit2 = {}},
                 function() return true end, function() return now end)
             local epoch, generation = ('a'):rep(32), ('b'):rep(32)
             local binding = {epoch = epoch, sector_macro = 'sector_a', index = 2,
@@ -275,7 +462,7 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
                 return controller:sample(binding, serial, {
                     version = 3, epoch = binding.epoch, generation = generation,
                     sector_macro = binding.sector_macro, index = binding.index, sequence = sequence,
-                    source_time = now, capture_time = now, x = x, y = 0, z = 0,
+                    source_time = now + 100, capture_time = now + 200, x = x, y = 0, z = 0,
                     real_velocity = {x = 10, y = 0, z = 0},
                 }, now, slot)
             end
@@ -283,21 +470,39 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
                 for _ = 1, count do now = now + step; controller:tick(now) end
             end
             assert(push('cockpit', 1, 5))
-            tick(7, .05)
+            tick(1, .05)
+            -- A newer input before the readback must not replace the arrival
+            -- paired with the sequence that produced the previous write.
+            assert(push('cockpit', 1, 5.5))
+            tick(6, .05)
             assert(#logs == 3 and logs[1].serial == '1')
+            assert(#observations == 1 and observations[1]:find('serial=1 index=2', 1, true))
+            assert(observations[1]:find('sequence=1 ', 1, true) and observations[1]:find('actual=0,0,0 ', 1, true))
+            local first = logs[1]
+            assert(first.pose_readbacks_since_log == '1' and not first.max_pose_readback_gap_s)
+            assert(tonumber(first.sequence) == 1 and tonumber(first.source_arrival_observer_monotonic_s) == 10)
+            assert(tonumber(first.capture_time) == 210)
+            assert(math.abs(tonumber(first.native_read_start_observer_monotonic_s) - 10.101) < 1e-9)
+            assert(math.abs(tonumber(first.native_read_end_observer_monotonic_s) - 10.102) < 1e-9)
             assert(tonumber(logs[1].displacement) >= 5)
             tick(1, .5)
             assert(#logs == 4 and tonumber(logs[4].displacement) > tonumber(logs[1].displacement))
+            assert(tonumber(logs[4].pose_readbacks_since_log) > 1)
+            assert(math.abs(tonumber(logs[4].max_pose_readback_gap_s) - .5) < 1e-8)
 
             -- The same ship in another slot has its own origin and log budget.
             assert(push('cockpit2', 1, 2001))
             tick(2, .05)
             assert(#logs == 5 and logs[5].slot == 'cockpit2')
+            assert(#observations == 2 and observations[2]:find('slot=cockpit2 ', 1, true))
+            assert(logs[5].pose_readbacks_since_log == '1' and not logs[5].max_pose_readback_gap_s)
+            assert(not logs[5].native_read_start_observer_monotonic_s and not logs[5].source_arrival_observer_monotonic_s)
             assert(tonumber(logs[5].displacement) >= 1 and tonumber(logs[5].displacement) < 3)
             controller:view(nil, 2, 'cockpit2')
 
             -- The same slot and ship can now refer to a different view and sector.
             controller:view(nil, 2, 'cockpit')
+            assert(#cadence == 1 and cadence[1]:find('distinct=2', 1, true))
             binding.sector_macro = 'sector_b'
             positions.cockpit = 10000
             assert(push('cockpit', 3, 10004))
@@ -322,6 +527,9 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             tick(1, .05)
             local alignment = logs[#logs]
             assert(alignment.kind == 'alignment_readback' and alignment.displacement == '0')
+            assert(alignment.pose_readbacks_since_log == '0' and not alignment.max_pose_readback_gap_s)
+            assert(math.abs(tonumber(alignment.source_arrival_observer_monotonic_s) - (now - .05)) < 1e-9)
+            assert(math.abs(tonumber(alignment.native_read_start_observer_monotonic_s) - (now + .001)) < 1e-9)
             tick(1, .55)
             assert(push('cockpit', 3, 20002))
             tick(2, .05)
@@ -329,6 +537,96 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             assert(resumed.kind == 'readback' and resumed.serial == '3')
             assert(tonumber(resumed.displacement) >= 2 and tonumber(resumed.displacement) < 4)
             controller:close()
+            assert(#cadence == 4)
+        """)
+
+    def test_native_deviation_never_counts_as_a_verified_readback(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()._ROOT = str(ROOT).replace('\\', '/')
+        lua.execute(r"""
+            local module = dofile(_ROOT .. '/src/authority/lua/company_cockpit_playback.lua')
+            local clock, logs, record = 100, {}
+            DebugError = function(line) logs[#logs + 1] = line end
+            package.loaded.ffi = {cdef = function() end}
+            X4LAN_COMPANY_HULL_PLAYBACK_X4 = {new_x4 = function() return {} end}
+            module.new_multi = function(options) record = options.record; return {} end
+            module.new_multi_x4({index=1}, {}, {cockpit={}}, function() return true end,
+                                function() return clock end)
+            local e = {slot='cockpit', code='HVC-420', epoch='epoch', generation='pilot',
+                       sector_macro='sector_a', serial=2, index=1073, source_sequence=737,
+                       input_sequence=741, input_position={x=248,y=0,z=0},
+                       actual={x=0,y=0,z=0}, target={x=1,y=0,z=0}, input_velocity={x=0,y=0,z=0},
+                       kind='position_deviation', error=1, continuous_playback=true,
+                       source_time=1, capture_time=1, input_age=.2, elapsed=.1}
+            assert(record(e) and record(e) and #logs == 1)
+            assert(logs[1]:find('AUTH_COMPANY_COCKPIT_DEVIATION ') and logs[1]:find('input_sequence=741'))
+            assert(logs[1]:find('setter_distance_m=1 ') and logs[1]:find('blend_retained=false'))
+            e.native_read_start, e.native_read_end, e.source_arrival = 23.125, 23.25, 23
+            e.blend_retained = true
+            clock = clock + .5
+            assert(record(e) and #logs == 2 and logs[2]:find('deviations=3'))
+            assert(logs[2]:find('blend_retained=true') and logs[2]:find('native_read_end_observer_monotonic_s=23.25'))
+            e.kind, e.error, e.target = 'readback', 0, e.actual
+            assert(record(e) and #logs == 3)
+            assert(logs[3]:find('pose_readbacks_since_log=1 ') and logs[3]:find('input_distance_m=248'))
+        """)
+
+    def test_opt_in_apply_cadence_separates_same_source_gaps_and_rebinds(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()._ROOT = str(ROOT).replace('\\', '/')
+        lua.execute(r"""
+            local module = dofile(_ROOT .. '/src/authority/lua/company_cockpit_playback.lua')
+            package.loaded.ffi = {cdef = function() end, C = {}}
+            local logs = {}
+            DebugError = function(line)
+                local fields = {}
+                for name, value in line:gmatch('([%w_]+)=([^ ]+)') do fields[name] = value end
+                assert(line:find('AUTH_COMPANY_COCKPIT_APPLY_CADENCE', 1, true))
+                logs[#logs + 1] = fields
+            end
+            -- Exercise the hooks installed on the regular multi-X4 path with
+            -- deterministic post-verification callbacks and receiver clocks.
+            module.new_multi = function(options) return options end
+            local function build(enabled)
+                return module.new_multi_x4({index = 1, flight_trail_trial = enabled}, {}, {},
+                    function() return true end, function() error('must use timed native read end') end)
+            end
+            assert(build(false).on_verified_readback == nil)
+            local timing = build(true)
+            local generation = ('a'):rep(32)
+            local function read(now, seq, serial, x)
+                timing.on_verified_readback({slot='cockpit', index=2, epoch=('b'):rep(32),
+                    sector_macro='sector_a', serial=serial, generation=generation,
+                    native_read_end=now, source_sequence=seq - 1, input_sequence=seq,
+                    actual={x=x or 0, y=0, z=0}})
+            end
+            read(nil, 11, 1)
+            read(10, 11, 1)
+            read(10.02, 11, 1)
+            read(10.03, 11, 1, .01)
+            read(10.04, 12, 1)
+            read(10.59, 40, 1)
+            read(10.60, 39, 1)
+            assert(#logs == 0)
+            timing.on_track_stop('cockpit')
+            local first = logs[1]
+            assert(first.segment == '1' and first.distinct == '3' and first.same_source == '2')
+            assert(first.same_source_moved == '1')
+            assert(first.intervals == '2' and first.median_bucket_ms == '50' and first.p95_bucket_ms == '1000')
+            assert(math.abs(tonumber(first.max_ms) - 550) < .001)
+            -- Even an identical binding can be stopped and reacquired. The
+            -- intervening time must never appear in the new segment.
+            read(50, 41, 1)
+            read(50.09, 42, 1)
+            -- A new binding also flushes the previous segment.
+            read(100, 1, 2)
+            assert(logs[2].segment == '2' and logs[2].intervals == '1')
+            assert(math.abs(tonumber(logs[2].max_ms) - 90) < .001)
+            read(106, 2, 2)
+            assert(logs[3].segment == '3' and logs[3].intervals == '1')
+            assert(logs[3].p95_bucket_ms == '>5000' and tonumber(logs[3].max_ms) == 6000)
+            timing.on_track_stop('cockpit')
+            assert(#logs == 3)
         """)
 
     def test_indexed_observer_reports_each_actual_withdrawal_reason_once(self):
@@ -1152,6 +1450,185 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
         self.assertTrue(ok)
 
 
+    def test_verified_arrival_refreshes_radar_once_without_assuming_visibility(self):
+        lua = luajit21.LuaRuntime()
+        lua.globals()._ROOT = str(ROOT)
+        lua.execute("""
+            local observer = dofile(_ROOT .. '/src/authority/lua/company_cockpit_observer.lua')
+            local epoch = ('a'):rep(32)
+            local pinned = {epoch = epoch, issued_count = 5, nonce = ('f'):rep(32)}
+            local callback, now, requests = nil, 2, {}
+            local multi = observer.new_multi(pinned, 1, 2, {
+                clock = function() return now end, read_contact_scope = true, read_radar_range = true,
+                probe = function() return {mode = 'multi', own_actor = 11, own_sector = 'sector_a'} end,
+                register = function(fn) callback = fn; return true end,
+                issue = function(args) requests[#requests + 1] = args.request_id; return true end,
+            })
+            local function reply()
+                callback(nil, requests[#requests] .. '|' .. epoch .. '|MULTI|0|-|sector_a|7100|40000')
+            end
+            local function tick(expected)
+                now = now + .01
+                assert(multi.readers.cockpit:tick() == nil)
+                assert(multi.readers.cockpit2:tick() == nil)
+                assert(#requests == expected)
+            end
+            assert(multi:set_pilot_roster({2,3}))
+            tick(1)
+            reply()
+            multi:refresh_after_arrival(4)
+            tick(1)
+            multi:refresh_after_arrival(2)
+            tick(2)
+            multi:refresh_after_arrival(3)
+            tick(2) -- The previous read still owns its request.
+            reply()
+            tick(3)
+            reply()
+            tick(3) -- Back to normal cadence.
+            now = now + .15
+            tick(4)
+        """)
+
+    def test_contact_scope_uses_current_cockpit_even_when_no_target_is_visible(self):
+        lua = luajit21.LuaRuntime()
+        lua.globals()._ROOT = str(ROOT)
+        lua.execute("""
+            local observer = dofile(_ROOT .. '/src/authority/lua/company_cockpit_observer.lua')
+            local epoch = ('a'):rep(32)
+            local pinned = {epoch = epoch, issued_count = 5, nonce = ('f'):rep(32)}
+            local callback, request
+            local now, actor, sector = 2, 11, 'sector_a'
+            local multi = observer.new_multi(pinned, 1, 2, {
+                clock = function() return now end, read_contact_scope = true, read_radar_range = true,
+                probe = function()
+                    if actor then return {mode = 'multi', own_actor = actor, own_sector = sector} end
+                end,
+                register = function(fn) callback = fn; return true end,
+                issue = function(args) request = args; return true end,
+            })
+            local function reply(scope)
+                callback(nil, request.request_id .. '|' .. epoch .. '|MULTI|0|-|' .. scope .. '|40000')
+            end
+            local function poll()
+                now = now + .16
+                assert(multi.readers.cockpit:tick() == nil and request.read_contact_scope == true)
+            end
+            poll()
+            reply('sector_a|7100')
+            local result = assert(multi:current_contact_scope())
+            assert(result.sector_macro == sector and result.radar_range_m == 7100 and result.requested_at == now)
+            poll()
+            reply('sector_a|7000')
+            local updated = assert(multi:current_contact_scope())
+            assert(updated.revision == result.revision and updated.requested_at > result.requested_at)
+            now = now + .251
+            assert(multi:current_contact_scope() == nil)
+            poll()
+            actor = 12
+            reply('sector_a|7100')
+            assert(multi:current_contact_scope() == nil)
+            poll()
+            sector = 'sector_b'
+            reply('sector_a|7100')
+            assert(multi:current_contact_scope() == nil)
+            poll()
+            reply('-|0')
+            assert(multi:current_contact_scope() == nil)
+            poll()
+            reply('sector_b|800')
+            assert(multi:current_contact_scope().radar_range_m == 800)
+            local previous = multi:current_contact_scope().revision
+            actor = nil
+            assert(multi:current_contact_scope() == nil)
+            actor = 12
+            poll()
+            reply('sector_b|800')
+            assert(multi:current_contact_scope().revision == previous + 1)
+            multi:close()
+            assert(multi:current_contact_scope() == nil)
+        """)
+
+    def test_contact_scope_lua_stream_sends_each_fresh_read_and_gap_once(self):
+        lua = luajit21.LuaRuntime()
+        lua.globals()._ROOT = str(ROOT)
+        lua.execute("""
+            local stream = dofile(_ROOT .. '/src/authority/lua/company_observer_stream.lua')
+            local epoch, nonce = ('a'):rep(32), ('c'):rep(32)
+            local now, scope, sent = 1, nil, {}
+            local net = {
+                send = function(_, packet)
+                    if packet:sub(5, 16) == 'RADAR_SCOPE|' then sent[#sent + 1] = packet end
+                    return true
+                end,
+                receive = function() return nil end,
+            }
+            local reader = {tick = function() end, close = function() end}
+            local probe = {
+                current_contact_scope = function() return scope end,
+                clear_contact_scope = function() scope = nil end,
+            }
+            local link = stream.new({cockpit = reader, map = reader}, epoch, net, 'C|p|',
+                function() return now end, nil, probe, nil, nil, nil, nil, {nonce = nonce, index = 1})
+            link:tick(true, true)
+            assert(#sent == 0)
+            scope = {sector_macro = 'sector_a', radar_range_m = 450, requested_at = 1, revision = 1}
+            link:tick(true, true)
+            link:tick(true, true)
+            assert(#sent == 1 and sent[1] == 'C|p|RADAR_SCOPE|' .. nonce .. '|' .. epoch .. '|1|1|sector_a|450|1')
+            now = 2
+            scope = {sector_macro = 'sector_a', radar_range_m = 460, requested_at = 2, revision = 1}
+            link:tick(true, true)
+            assert(#sent == 2 and sent[2]:match('|1|sector_a|460|2$'))
+            now = 3
+            link:contact_gap()
+            link:tick(false, false)
+            link:close()
+            assert(#sent == 3 and sent[3]:match('|1|%-|0|3$'))
+        """)
+
+    def test_captain_contact_rechecks_local_crew_distance_and_visibility(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()._ROOT = ROOT.as_posix()
+        lua.execute((ROOT / 'tests/authority_company_captain_radar.lua').read_text(encoding='utf-8'))
+
+    def test_crewed_radar_contacts_require_a_current_pilot_and_are_read_only(self):
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()._ROOT = ROOT.as_posix()
+        lua.execute(r"""
+            local observer = dofile(_ROOT .. '/src/authority/lua/company_cockpit_observer.lua')
+            local epoch = ('a'):rep(32)
+            local pinned = {epoch = epoch, issued_count = 20, nonce = ('f'):rep(32)}
+            for _, enabled in ipairs({false, true}) do
+                local issued, receive, verified = nil, nil, 0
+                local multi = observer.new_multi(pinned, 1, 2, {
+                    clock = function() return 5 end,
+                    observe_crewed_pilots = enabled,
+                    probe = function() return {mode = 'multi'} end,
+                    parse_actor = tonumber,
+                    register = function(cb) receive = cb; return true end,
+                    issue = function(args) issued = args; return true end,
+                    verify_radar_actor = function(actor, sector, code, crewed)
+                        assert(crewed and actor == 42)
+                        verified = verified + 1
+                        return {actor = actor, sector_macro = sector, code = code, captain = 71}
+                    end,
+                })
+                assert(multi:set_pilot_roster({3}))
+                local reader = multi.readers.cockpit
+                assert(not reader:tick() and (issued.observe_crewed_pilots == true) == enabled)
+                receive(nil, issued.request_id .. '|' .. epoch .. '|MULTI|2|'
+                    .. '2,0x2b,sector_macro,ABC-200,crewed;3,0x2a,sector_macro,ABC-300,crewed')
+                if enabled then
+                    local row = reader:current()
+                    assert(row.index == 3 and row.observation_only and row.mode == 'radar' and verified == 1)
+                    assert(multi:set_pilot_roster({2}) and not reader:current())
+                else
+                    assert(not reader:current() and verified == 0)
+                end
+            end
+        """)
+
     def test_multi_roster_updates_replace_pending_query_without_inventing_bindings(self):
         lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
         lua.globals()._ROOT = str(ROOT).replace('\\', '/')
@@ -1160,9 +1637,9 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             local epoch = ('a'):rep(32)
             local pinned = {epoch = epoch, issued_count = 20, nonce = ('f'):rep(32)}
             local received, issued
-            local calls = 0
+            local calls, now = 0, 10
             local multi = observer_mod.new_multi(pinned, 1, 3, {
-                clock = function() return 10 end,
+                clock = function() return now end, read_radar_range = true,
                 probe = function() return {mode = 'multi'} end,
                 parse_actor = tonumber,
                 verify_radar_actor = function(actor, sector, code)
@@ -1178,6 +1655,7 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             local list = {3, 4, 5}
             assert(multi:set_pilot_roster(list))
             list[1] = 2
+            assert(reader:is_active_pilot(3) and not reader:is_active_pilot(2))
             assert(reader:tick() == nil and issued.epoch == epoch and issued.count == 20)
             assert(issued.pilot1 == 3 and issued.pilot2 == 4 and issued.pilot3 == 5)
             local fresh = issued.request_id
@@ -1191,18 +1669,23 @@ class CompanyCockpitPlaybackLuaTests(unittest.TestCase):
             assert(calls == 2)
             received(nil, stale .. '|' .. epoch .. '|MULTI|1|2,0x2a,sector_macro,ABC-100,radar')
             assert(reader:current() == nil)
-            received(nil, fresh .. '|' .. epoch .. '|MULTI|2|3,0x2b,sector_macro,ABC-300,radar;4,0x2a,sector_macro,ABC-400,radar')
+            received(nil, fresh .. '|' .. epoch .. '|MULTI|2|3,0x2b,sector_macro,ABC-300,radar;4,0x2a,sector_macro,ABC-400,radar|780')
             assert(reader:current().index == 4)
+            assert(issued.read_radar_range and reader:current_radar_range(4) == 780)
+            assert(reader:current_radar_range(3) == nil)
+            now = 10.26
+            assert(reader:current_radar_range(4) == nil)
             assert(multi:set_pilot_roster({4, 21}))
             reader:tick()
             assert(calls == 3 and issued.pilot1 == 4 and issued.pilot2 == 0 and issued.pilot3 == 0)
             received(nil, issued.request_id .. '|' .. epoch .. '|MULTI|2'
-                .. '|21,0x2a,sector_macro,ABC-401,radar;4,0x2a,sector_macro,ABC-400,radar')
+                .. '|21,0x2a,sector_macro,ABC-401,radar;4,0x2a,sector_macro,ABC-400,radar|780')
             assert(reader:current().index == 4 and multi.readers.cockpit2:current() == nil)
             assert(multi:set_pilot_roster({21}))
+            assert(not reader:is_active_pilot(4) and not reader:is_active_pilot(21))
             reader:tick()
             assert(calls == 4 and issued.pilot1 == 0 and issued.pilot2 == 0 and issued.pilot3 == 0)
-            received(nil, issued.request_id .. '|' .. epoch .. '|MULTI|0|-')
+            received(nil, issued.request_id .. '|' .. epoch .. '|MULTI|0|-|0')
             assert(reader:current() == nil)
             assert(multi:set_pilot_roster({}))
             multi:close()
@@ -1415,6 +1898,340 @@ class CompanyCockpitLoopbackServiceTests(unittest.TestCase):
                 source.close()
         finally:
             service.close()
+
+
+    @unittest.skipIf(luajit21 is None, 'Lupa LuaJIT 2.1 binding required')
+    def test_atomic_cockpit_roster_survives_startup_delivery_order(self):
+        from collections import deque
+        from contextlib import ExitStack, closing
+        import socket
+        from types import SimpleNamespace
+        from authority.company_motion_reconnect import ReconnectingCompanyMotionClient
+
+        epoch, session, sector = 'a' * 32, 'b' * 32, 'sector_a'
+        script = (ROOT / 'tests/authority_company_cockpit_transport.lua').read_text()
+        for late_peer in (False, True):
+            with self.subTest(late_peer=late_peer), ExitStack() as stack:
+                service = stack.enter_context(closing(CompanyMotionService()))
+                source = stack.enter_context(closing(CompanyMotionSource(
+                    cockpit_radar_playback=True, cockpit_continuous_playback=True)))
+                config = source.configure(epoch, 1, operational_bits='11')
+                grant = service.admit(1, '1' * 32, 1, sector, session, epoch)
+                publisher_grant = service.admit(2, '2' * 32, 2, sector, session, epoch)
+                peer = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                peer.bind(('127.0.0.1', 0))
+                peer.setblocking(False)
+                peer_address = peer.getsockname()
+                source_address = ('127.0.0.1', config['port'])
+                prefix = f"C|{config['lease']}|{config['generation']}|"
+                sink = stack.enter_context(closing(ReconnectingCompanyMotionClient.observing(
+                    service.port, grant, source, lambda address: address == peer_address)))
+                queue = deque()
+                publisher_source = SimpleNamespace(registry=(epoch, 2), local_generation='c' * 32,
+                    poll=lambda _: queue.popleft() if queue else None)
+                publisher = stack.enter_context(closing(CompanyMotionClient(
+                    service.port, publisher_grant, publisher_source, lambda _: True)))
+                service.set_running(True)
+                lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+                lua.globals()['_ROOT'] = str(ROOT)
+                fixture = lua.execute(script)
+                received = []
+                discarded_initial = False
+
+                def pump_until(ready, *, publish=True):
+                    nonlocal discarded_initial
+                    deadline = time.monotonic() + 4
+                    while not ready():
+                        self.assertLess(time.monotonic(), deadline)
+                        service.poll()
+                        sink.poll()
+                        if publish:
+                            publisher.poll()
+                        while True:
+                            try:
+                                packet, sender = peer.recvfrom(768)
+                            except BlockingIOError:
+                                break
+                            self.assertEqual(sender, source_address)
+                            body = packet.decode('ascii').removeprefix(prefix)
+                            if not late_peer and not discarded_initial and body.startswith('ROSTER|'):
+                                discarded_initial = True
+                                continue
+                            received.append(body)
+                        time.sleep(.005)
+
+                view = f'{prefix}VIEW|cockpit|1|{epoch}|{sector}|2|0x200|TGT-002'
+                if not late_peer:
+                    peer.sendto(view.encode('ascii'), source_address)
+                pump_until(lambda: source._observer._pilot_roster == (2,) and publisher._running)
+                if late_peer:
+                    self.assertIsNone(source._peer)
+                    peer.sendto(view.encode('ascii'), source_address)
+                pump_until(lambda: sink._client._sent_view == {sector: frozenset({2})})
+                for sequence in (1, 2):
+                    now = time.monotonic()
+                    queue.append({'version': 4, 'epoch': epoch, 'generation': 'c' * 32, 'index': 2,
+                                  'sequence': sequence, 'sector_macro': sector, 'source_time': now,
+                                  'capture_time': now, 'x': float(sequence), 'y': 0.0, 'z': 0.0,
+                                  'real_velocity': {'x': 10.0, 'y': 0.0, 'z': 0.0},
+                                  'orientation': {'yaw': 0.0, 'pitch': 0.0, 'roll': 0.0}})
+                    pump_until(lambda: any(body.startswith('REMOTE4|') and body.split('|')[6] == str(sequence)
+                                           for body in received))
+                    time.sleep(.02)
+                snapshots = [body for body in received if body.startswith('REMOTE4|')]
+                self.assertEqual(discarded_initial, not late_peer)
+                self.assertTrue(all(body.endswith('|@roster|1|2') for body in snapshots))
+                for body in snapshots:
+                    fixture.ingest(body)
+                arrival = float(snapshots[-1].split('|')[16])
+                fixture.step(arrival + .15)
+                fixture.step(arrival + .25)
+                self.assertTrue(fixture.rostered())
+                before = fixture.writes()
+                self.assertGreater(before, 0)
+
+                received.clear()
+                service.transport_lost(2)
+                pump_until(lambda: f'ROSTER|{epoch}|2' in received, publish=False)
+                for body in received:
+                    fixture.ingest(body)
+                fixture.ingest(snapshots[-1])
+                fixture.step(arrival + .35)
+                self.assertFalse(fixture.rostered())
+                self.assertEqual(fixture.writes(), before)
+
+    @unittest.skipIf(luajit21 is None, 'Lupa LuaJIT 2.1 binding required')
+    def test_three_negotiated_credits_reach_three_cockpit_playback_slots(self):
+        from collections import deque
+        from types import SimpleNamespace
+        from authority.company_motion_reconnect import ReconnectingCompanyMotionClient
+
+        epoch, session, sector = 'a' * 32, 'b' * 32, 'sector_a'
+        slots = dict(cockpit=2, cockpit2=3, cockpit3=4)
+        service = CompanyMotionService(snapshot_credit_trial=True)
+        self.addCleanup(service.close)
+        source = CompanyMotionSource(cockpit_radar_playback=True)
+        self.addCleanup(source.close)
+        source.configure(epoch, 1, operational_bits='1111')
+        grant = service.admit(1, '1' * 32, 1, sector, session, epoch)
+        sink = ReconnectingCompanyMotionClient.observing(
+            service.port, grant, source, lambda _: True, snapshot_credit_trial=True)
+        self.addCleanup(sink.close)
+        observer = source._observer
+        received = []
+        observer._send = lambda packet: received.append(packet) or True
+        queues, publishers = {}, {}
+        for index in slots.values():
+            queues[index] = deque()
+            publisher_grant = service.admit(index, f'{index:032x}', index, sector, session, epoch)
+            publisher_source = SimpleNamespace(registry=(epoch, index), local_generation='c' * 32,
+                poll=lambda _, queue=queues[index]: queue.popleft() if queue else None)
+            client = CompanyMotionClient(service.port, publisher_grant, publisher_source, lambda _: True)
+            self.addCleanup(client.close)
+            publishers[index] = client
+        service.set_running(True)
+
+        lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+        lua.globals()['_ROOT'] = str(ROOT)
+        lua.globals()['_THREE_CREDITS'] = True
+        fixture = lua.execute((ROOT / 'tests/authority_company_cockpit_transport.lua').read_text())
+
+        def drain_lua(at):
+            for packet in received:
+                fixture.ingest(packet)
+            received.clear()
+            fixture.step(at)
+            while packet := fixture.take_sent():
+                observer.receive(packet.split('|'))
+
+        def pump_until(ready, *, poll_sink=True):
+            deadline = time.monotonic() + 4
+            while not ready():
+                if time.monotonic() >= deadline:
+                    self.fail('three-cockpit loopback timed out')
+                for publisher in publishers.values():
+                    publisher.poll()
+                service.poll()
+                if poll_sink:
+                    sink.poll()
+                time.sleep(.005)
+
+        drain_lua(time.monotonic())  # Normal per-slot VIEW messages create the subscriptions.
+        pump_until(lambda: observer._pilot_roster == (2, 3, 4)
+                   and all(p._running for p in publishers.values())
+                   and sink._client._sent_view == {sector: frozenset(slots.values())})
+        peer = next(p for p in service._peers.values() if p.grant.index == 1)
+        self.assertEqual(peer.snapshot_credit, 3)
+
+        def publish_burst(seq):
+            now = time.monotonic()
+            for index, queue in queues.items():
+                queue.append({'version': 3, 'epoch': epoch, 'generation': 'c' * 32, 'index': index,
+                    'sequence': seq, 'sector_macro': sector, 'source_time': now, 'capture_time': now,
+                    'x': 10.0 * (index - 2) + seq - 1, 'y': 0.0, 'z': 0.0,
+                    'real_velocity': None if seq == 1 else {'x': 10.0, 'y': 0.0, 'z': 0.0}})
+            pump_until(lambda: len(peer.awaiting_ack) == 3, poll_sink=False)
+            pump_until(lambda: not peer.awaiting_ack
+                       and sum(p.startswith('REMOTE|') for p in received) == 3)
+            packets = [packet.split('|') for packet in received if packet.startswith('REMOTE|')]
+            self.assertEqual({(row[1], int(row[4]), int(row[6])) for row in packets},
+                             {(slot, index, seq) for slot, index in slots.items()})
+            return max(float(row[16]) for row in packets)
+
+        arrival = publish_burst(1)
+        self.assertEqual(observer.stats()['samples_confirmed'], 0)
+        self.assertEqual([fixture.hull(slot)['writes'] for slot in slots], [0, 0, 0])
+        drain_lua(arrival + .01)
+        self.assertEqual(observer.stats()['samples_confirmed'], 3)
+        self.assertEqual([fixture.hull(slot)['readbacks'] for slot in slots], [0, 0, 0])
+
+        arrival = publish_burst(2)
+        drain_lua(arrival + .1)
+        drain_lua(arrival + .2)
+        drain_lua(arrival + .3)
+        for slot, index in slots.items():
+            receipt = observer.stats()['slots'][slot]
+            hull = fixture.hull(slot)
+            self.assertEqual(receipt['samples_confirmed'], 2)
+            self.assertEqual(receipt['last_confirmed']['index'], index)
+            self.assertEqual(receipt['last_confirmed']['code'], f'TGT-{index:03d}')
+            self.assertEqual(hull['writes'], 2)
+            self.assertEqual(hull['readbacks'], 1)
+            self.assertEqual((hull['index'], hull['code']), (index, f'TGT-{index:03d}'))
+
+    @unittest.skipIf(luajit21 is None, 'Lupa LuaJIT 2.1 binding required')
+    def test_transport_withdrawal_roster_and_real_lua_setter_boundary(self):
+        from collections import deque
+        from types import SimpleNamespace
+        from authority.company_motion_reconnect import ReconnectingCompanyMotionClient
+
+        epoch, session, sector = 'a' * 32, 'b' * 32, 'sector_a'
+        script = (ROOT / 'tests/authority_company_cockpit_transport.lua').read_text()
+        for loss in ('socket', 'control', 'revoke', 'uncertain_native'):
+            with self.subTest(loss=loss):
+                service = CompanyMotionService()
+                source = CompanyMotionSource(cockpit_radar_playback=True)
+                source.configure(epoch, 1, operational_bits='11')
+                grant = service.admit(1, '1' * 32, 1, sector, session, epoch)
+                publisher_grant = service.admit(2, '2' * 32, 2, sector, session, epoch)
+                sink = ReconnectingCompanyMotionClient.observing(service.port, grant, source, lambda _: True)
+                observer = source._observer
+                delivered = []
+                observer._send = lambda packet: delivered.append(packet) or True
+                queue = deque()
+                publisher_source = SimpleNamespace(registry=(epoch, 2), local_generation='c' * 32,
+                    poll=lambda _: queue.popleft() if queue else None)
+                publisher = CompanyMotionClient(service.port, publisher_grant, publisher_source, lambda _: True)
+                service.set_running(True)
+
+                def publish_pair(origin):
+                    for seq, delta in ((1, 0.0), (2, 1.0)):
+                        queue.append({'version': 3, 'epoch': epoch, 'generation': 'c' * 32, 'index': 2,
+                                      'sequence': seq, 'sector_macro': sector, 'source_time': 10.0 + seq / 10,
+                                      'capture_time': 20.0 + seq / 10, 'x': origin + delta, 'y': 0.0, 'z': 0.0,
+                                      'real_velocity': {'x': 10.0, 'y': 0.0, 'z': 0.0}})
+
+                def pump_until(ready, *, publish=True):
+                    deadline = time.monotonic() + 4
+                    while not ready():
+                        if time.monotonic() >= deadline:
+                            self.fail('transport loopback timed out')
+                        service.poll()
+                        sink.poll()
+                        if publish:
+                            publisher.poll()
+                        time.sleep(.005)
+
+                lua = luajit21.LuaRuntime(unpack_returned_tuples=True)
+                lua.globals()['_ROOT'] = str(ROOT)
+                fixture = lua.execute(script)
+                try:
+                    pump_until(lambda: observer._pilot_roster == (2,) and publisher._running)
+                    observer.receive(['VIEW', 'cockpit', '1', epoch, sector, '2', '0x200', 'TGT-002'])
+                    pump_until(lambda: sink._client._sent_view == {sector: frozenset({2})})
+                    publish_pair(0.0)
+                    pump_until(lambda: any(packet.startswith('REMOTE|cockpit|') and packet.split('|')[6] == '2'
+                                           for packet in delivered))
+                    remote = [packet for packet in delivered if packet.startswith('REMOTE|cockpit|')]
+                    arrival = float(remote[-1].split('|')[16])
+                    roster = next(packet for packet in delivered if packet.startswith('ROSTER|'))
+                    for packet in delivered:
+                        fixture.ingest(packet)
+                    fixture.step(arrival + .1)
+                    fixture.step(arrival + .2)
+                    before = fixture.writes()
+                    self.assertGreater(before, 0)
+                    delivered.clear()
+
+                    if loss == 'socket':
+                        publisher.close()
+                    elif loss == 'control':
+                        service.transport_lost(2)
+                    elif loss == 'revoke':
+                        service.revoke(2)
+                    else:
+                        fixture.fail_setter()
+                    if loss != 'uncertain_native':
+                        expected_roster = (2,) if loss == 'socket' else ()
+                        def loss_delivered():
+                            received = (sink._client.stats()['visibility_ends'] == 1 if loss == 'revoke'
+                                        else 2 in sink._client._hidden)
+                            return received and observer._pilot_roster == expected_roster
+                        pump_until(loss_delivered, publish=False)
+                        self.assertEqual(any(packet.startswith('END|cockpit|') for packet in delivered),
+                                         loss == 'revoke')
+                        for packet in delivered:
+                            fixture.ingest(packet)
+                    fixture.step(arrival + .3)
+                    if loss in ('control', 'revoke'):
+                        self.assertEqual(fixture.writes(), before)
+                    self.assertEqual(fixture.stats()['closed'], loss == 'uncertain_native')
+                    self.assertEqual(fixture.event('closed_uncertain'), int(loss == 'uncertain_native'))
+
+                    if loss == 'socket':
+                        for tick in range(4, 49):
+                            if tick % 10 == 0:
+                                fixture.ingest(roster)  # unchanged roster heartbeat
+                            fixture.step(arrival + tick / 10)
+                        writes_at_48 = fixture.writes()
+                        fixture.step(arrival + 4.9)
+                        last_write = fixture.writes()
+                        self.assertGreater(last_write, writes_at_48)
+                        self.assertGreater(last_write, before + 20)
+                        self.assertGreater(fixture.x(), 40)
+                        fixture.step(arrival + 5)
+                        fixture.step(arrival + 5.1)
+                        self.assertEqual(fixture.writes(), last_write)
+                        self.assertEqual(fixture.event('stale_5s'), 1)
+                    elif loss == 'uncertain_native':
+                        self.assertEqual(fixture.writes(), before + 1)
+                        self.assertTrue(fixture.stats()['closed'])
+                        self.assertEqual(fixture.event('closed_uncertain'), 1)
+                    else:
+                        self.assertEqual(fixture.event('generation_revoked'), int(loss == 'revoke'))
+                        self.assertEqual(fixture.event('track_stopped'), int(loss == 'control'))
+                    if loss in ('control', 'revoke'):
+                        delivered.clear()
+                        publisher.close()
+                        replacement = service.admit(3, '3' * 32, 2, sector, session, epoch)
+                        publisher = CompanyMotionClient(service.port, replacement, publisher_source, lambda _: True)
+                        pump_until(lambda: observer._pilot_roster == (2,) and publisher._running)
+                        publish_pair(fixture.x())
+                        pump_until(lambda: any(packet.startswith(
+                            f'REMOTE|cockpit|1|{epoch}|2|{replacement["generation"]}|2|')
+                            for packet in delivered))
+                        for packet in delivered:
+                            fixture.ingest(packet)
+                        step_at = max(arrival + .4, time.monotonic() + .1)
+                        fixture.step(step_at)
+                        fixture.step(step_at + .1)
+                        self.assertEqual(fixture.stats()['active_generation'], replacement['generation'])
+                        self.assertGreater(fixture.writes(), before)
+                finally:
+                    sink.close()
+                    publisher.close()
+                    source.close()
+                    service.close()
 
 
 if __name__ == '__main__':

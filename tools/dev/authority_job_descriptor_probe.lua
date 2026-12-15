@@ -8,6 +8,14 @@ local function finite(n) return type(n)=='number' and n==n and n>=0 and n<math.h
 local function coord(n) return type(n)=='number' and n==n and math.abs(n)<math.huge end
 local function name(s) return type(s)=='string' and #s>=1 and #s<=128 and s:match('^[%w_%-]+$')~=nil end
 
+-- Private sentinels distinguish checked native failures from unexpected Lua/FFI errors.
+local ship_invalid, sector_invalid, sector_missing, sector_changed, highway_unconfirmed = {}, {}, {}, {}, {}
+local snapshot_failures = {
+ [ship_invalid]='snapshot_ship_invalid', [sector_invalid]='snapshot_sector_invalid',
+ [sector_missing]='snapshot_sector_missing', [sector_changed]='snapshot_sector_changed',
+ [highway_unconfirmed]='snapshot_highway_unconfirmed',
+}
+
 function M.new(o)
  if type(o)~='table' or o.enabled~=true then return nil,'disabled' end
  assert(token(o.epoch) and token(o.request_id) and finite(o.timeout) and o.timeout>0 and o.timeout<=120)
@@ -105,8 +113,14 @@ function M.new(o)
   if key~=actor_key then return fail('actor_changed') end
   local sok,sector_key=call(o.hex_key,sector);if not sok then return fail('sector_id') end
   if type(sector_key)~='string' or not sector_key:match('^[1-9]%d*$') then return fail('sector_id') end
-  local good,sample=call(o.snapshot,o.actor,sector)
+  local good,sample
+  if o.registered_npc_velocity_sequence then
+   good,sample=call(o.snapshot,o.actor,sector,actor,sector_macro)
+  else
+   good,sample=call(o.snapshot,o.actor,sector)
+  end
   if not good then return fail('snapshot_callback') end
+  if type(sample)=='table' and snapshot_failures[sample] then return fail(snapshot_failures[sample]) end
   if (type(sample)~='table' or sample.sector_local~=sector_key or not finite(sample.game_before) or
       not finite(sample.game_after) or sample.game_before<query_game or sample.game_after<sample.game_before) then
    return fail('snapshot_invalid')
@@ -217,17 +231,27 @@ function M.new_x4(cfg)
   assert(converted and original==converted)
   return component_key(converted),ref
  end
- -- A sectorless context only qualifies when both native lookups identify
- -- the same highway. Guard and exact component checks also fence ordinary poses.
+ -- A changed sector or a confirmed highway can invalidate a descriptor
+ -- during the read. Neither gives us a position in the new sector.
  local function context(actor,sector)
-  assert(o.guard() and C.IsValidComponent(actor) and C.IsComponentOperational(actor)
-   and C.IsComponentClass(actor,'ship') and C.IsValidComponent(sector) and C.IsComponentClass(sector,'sector'))
+  assert(o.guard())
+  if not C.IsValidComponent(actor) or not C.IsComponentOperational(actor)
+     or not C.IsComponentClass(actor,'ship') then return nil,ship_invalid end
+  if not C.IsValidComponent(sector) or not C.IsComponentClass(sector,'sector') then return nil,sector_invalid end
   local current=C.GetContextByClass(actor,'sector',false)
   if current==sector then return end
-  assert(cfg.recheck_superhighway_boundary and current==0 and C.GetPlayerControlledShipID()==actor)
+  if current~=0 then
+   if not cfg.recheck_superhighway_boundary or C.GetPlayerControlledShipID()~=actor
+      or not C.IsValidComponent(current) or not C.IsComponentClass(current,'sector') then
+    return nil,sector_changed
+   end
+   return true
+  end
+  if not cfg.recheck_superhighway_boundary then return nil,sector_missing end
+  if C.GetPlayerControlledShipID()~=actor then return nil,highway_unconfirmed end
   local zone=C.GetContextByClass(actor,'zone',false)
-  assert(zone~=0 and zone==C.GetContextByClass(actor,'highway',false))
-  return zone
+  if zone==0 or zone~=C.GetContextByClass(actor,'highway',false) then return nil,highway_unconfirmed end
+  return true
  end
  o.actor_key=actor_key
  o.hex_key=function(value) local id=X4LAN_RESOLVE_STRING.parse_hex(value);assert(id);return component_key(id) end
@@ -245,25 +269,55 @@ function M.new_x4(cfg)
   end
   return AddUITriggeredEvent(screen,operation,args)~=false
  end
- o.snapshot=function(actor,sector_hex)
+ -- Keep the existing MD ordinal on this reader only. The local FFI record
+ -- adds the correlated request ID without copying arbitrary MD strings to logs.
+ local function trace_snapshot(actor_hex,sector_hex,sector_macro,stage,rejection,sample)
+  pcall(function()
+   local before=sample and sample.capture_before
+   local after=sample and sample.capture_after or cfg.capture_clock()
+   local game=sample and sample.game_before
+   local function number(value)
+    return finite(value) and string.format('%.17g',value) or '-'
+   end
+   local x,y,z=sample and sample.x,sample and sample.y,sample and sample.z
+   local xyz=coord(x) and coord(y) and coord(z) and string.format('%.17g,%.17g,%.17g',x,y,z) or '-'
+   DebugError(('[X4LAN] AUTH_REGISTERED_NPC_FFI|seq=%d|index=%d|request=%s|actor=%s|sector=%s|sector_macro=%s|stage=%s|result=%s|game_s=%s|capture_before=%s|capture_after=%s|sector_m=%s'):format(
+    velocity_sequence,cfg.row.index,cfg.request_id,actor_hex,sector_hex,sector_macro,stage,
+    snapshot_failures[rejection] or 'sampled',number(game),number(before),number(after),xyz))
+  end)
+ end
+ o.snapshot=function(actor,sector_hex,actor_hex,sector_macro)
   local a=X4LAN_RESOLVE_STRING.actor_u64(actor);local s=X4LAN_RESOLVE_STRING.parse_hex(sector_hex)
   assert(a and s)
-  local highway_before=context(a,s)
+  local boundary_before,rejected_before=context(a,s)
+  if rejected_before then
+   if velocity_sequence then trace_snapshot(actor_hex,sector_hex,sector_macro,'before',rejected_before) end
+   return rejected_before
+  end
   local capture_before=cfg.include_capture_time and cfg.capture_clock() or nil
   local before=tonumber(C.GetCurrentGameTime())
   local p
-  if not highway_before then p=C.GetObjectPositionInSector(a) end
+  if not boundary_before then p=C.GetObjectPositionInSector(a) end
   local after=tonumber(C.GetCurrentGameTime())
   local capture_after=cfg.include_capture_time and cfg.capture_clock() or nil
-  local highway_after=context(a,s)
-  if highway_before then assert(highway_before==highway_after) end
+  local boundary_after,rejected_after=context(a,s)
+  if rejected_after then
+   if velocity_sequence then
+    trace_snapshot(actor_hex,sector_hex,sector_macro,'after',rejected_after,
+     {game_before=before,capture_before=capture_before,capture_after=capture_after})
+   end
+   return rejected_after
+  end
   local result={sector_local=component_key(s),game_before=before,game_after=after,
    capture_before=capture_before,capture_after=capture_after}
-  if highway_after then
+  if boundary_before or boundary_after then
    result.boundary=true
   else
    result.x=tonumber(p.x);result.y=tonumber(p.y);result.z=tonumber(p.z)
    result.yaw=tonumber(p.yaw);result.pitch=tonumber(p.pitch);result.roll=tonumber(p.roll)
+   if velocity_sequence then
+    trace_snapshot(actor_hex,sector_hex,sector_macro,'after',nil,result)
+   end
   end
   return result
  end

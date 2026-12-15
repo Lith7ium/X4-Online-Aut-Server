@@ -82,23 +82,57 @@ class TrustedMarkerSessionTest(unittest.TestCase):
         self.catalogue_reads.append(checkpoint)
         return self.catalogue
 
-    def test_required_ship_rejects_unselected_claim_until_this_connection_selects(self):
+    def required_session(self, *clients, pilot_ship_filter=None):
         root = self.root / 'required'
         root.mkdir()
         (root / 'checkpoints').mkdir()
         store = CheckpointStore(root / 'checkpoints')
         world = WorldCoordinator('epoch-2', FakeEngine(root), store, SaveOffers(FakeService(), store))
         adapter = TrustedMarkerLoadSession(world, enabled=True, require_company_ship=True,
+                                           pilot_ship_filter=pilot_ship_filter,
                                            company_ship_reader=lambda checkpoint: self.catalogue)
+        for client in clients:
+            adapter.attach(client)
+        world.step()
+        world.step()
+        return adapter
+
+    def test_required_ship_rejects_unselected_claim_until_this_connection_selects(self):
         client = object()
-        adapter.attach(client)
-        world.step()
-        world.step()
+        adapter = self.required_session(client)
         offer = adapter.begin(client).offer
         with self.assertRaisesRegex(CompanyShipUnavailable, 'choose a free company ship'):
             adapter.accept(client, claim_for(offer))
         adapter.choose_company_ship(client, offer.attempt_id, 1)
         self.assertEqual(adapter.accept(client, claim_for(offer)).attempt_id, offer.attempt_id)
+
+    def test_pilot_filter_requires_ship_admission_and_a_callable(self):
+        with self.assertRaises(ValueError):
+            TrustedMarkerLoadSession(self.world, enabled=True, pilot_ship_filter=lambda *_: True)
+        with self.assertRaises(ValueError):
+            TrustedMarkerLoadSession(self.world, enabled=True, require_company_ship=True, pilot_ship_filter=True)
+
+    def test_pilot_filter_covers_pages_and_reservations_but_keeps_fleet_targets(self):
+        epoch = 'e' * 32
+        ships = tuple(CompanyShip(index, f'[0x{index}]', 'sector', None, code)
+                      for index, code in enumerate(('YWK-071', 'BBS-493', 'EST-929'), 1076))
+        scout, first, second = ships
+        self.catalogue = CompanyShipCatalogue(epoch, ships)
+        adapter = self.required_session(self.a, self.b,
+                                        pilot_ship_filter=lambda registry, ship: registry == epoch and ship != scout)
+        offer = adapter.begin(self.a).offer
+        other = adapter.begin(self.b).offer.attempt_id
+        self.assertEqual(adapter.list_company_ships(self.a, offer.attempt_id, limit=1), (first,))
+        self.assertEqual(adapter.list_company_ships(self.a, offer.attempt_id, after_index=1077), (second,))
+        adapter.choose_company_ship(self.a, offer.attempt_id, first.ship_index)
+        with self.assertRaises(CompanyShipUnavailable):
+            adapter.choose_company_ship(self.a, offer.attempt_id, scout.ship_index)
+        self.assertEqual(adapter.list_company_ships(self.b, other), (second,))
+        self.assertIs(adapter.accept(self.a, claim_for(offer), ship_motion=True).motion_ship, first)
+        self.assertEqual(adapter.list_company_ships(self.b, other), (second,))
+        order = dict(order_id='a' * 32, ship_index=scout.ship_index, ship_code=scout.code)
+        self.assertIsNone(adapter.hold_fleet_target(self.a, first, epoch, order))
+        adapter.release_fleet_target(order)
 
     def test_running_reservations_follow_the_pilots_verified_checkpoint_after_offer_expires(self):
         self.adapter.disconnect(self.b)

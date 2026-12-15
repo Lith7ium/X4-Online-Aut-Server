@@ -72,7 +72,7 @@ class RecoveredTLSGateway:
 
     def __init__(self, settings, *, out, control_port, file_port, file_token,
                  motion_port=None, max_motion_connections=8, combat_port=None,
-                 max_combat_connections=COMPANY_PILOT_LIMIT):
+                 max_combat_connections=COMPANY_PILOT_LIMIT, publish_connection=True):
         self.connection = out / 'connection.json'
         self._settings = settings
         self._control_port = control_port
@@ -82,6 +82,7 @@ class RecoveredTLSGateway:
         self._combat_port = combat_port
         self._max_combat_connections = max_combat_connections
         self._file_token = file_token
+        self._publish_connection = publish_connection
         self._ready = threading.Event()
         self._failed = False
         self._published = False
@@ -97,6 +98,7 @@ class RecoveredTLSGateway:
                                     control_port=self._control_port, file_port=self._file_port,
                                     motion_port=self._motion_port,
                                     combat_port=self._combat_port,
+                                    file_authorization=self._file_token,
                                     max_connections=max_connections,
                                     max_motion_connections=self._max_motion_connections,
                                     max_combat_connections=self._max_combat_connections)
@@ -151,6 +153,8 @@ class RecoveredTLSGateway:
             raise RuntimeError('cannot start TLS gateway listener') from None
         if not self._ready.wait(timeout) or not self.running:
             raise RuntimeError('TLS gateway did not become ready')
+        if not self._publish_connection:
+            return
         port = port if port is not None else self._listener.getsockname()[1]
         payload = {'server_host': host, 'server_port': port, 'server_fingerprint': fingerprint,
                    'shared_key': key.hex(), 'file_token': self._file_token, 'file_slot': 1}

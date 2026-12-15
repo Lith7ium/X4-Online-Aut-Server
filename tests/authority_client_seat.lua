@@ -11,6 +11,7 @@ local function owner()
     local probe = assert(seat.new({
         pinned = pinned, index = index,
         clock = function() return c.now end,
+        game_time = function() return c.game_time end,
         guard = function() return c.paused end,
         running = function() return not c.paused end,
         register = function(callback) c.callback = callback; return true end,
@@ -34,6 +35,7 @@ local function owner()
             assert(id == actor and owner_id == 'player')
             if c.controlled ~= controlled then return 'LOCAL_CONTROL_MISSING' end
             if context == 'aboard' and not c.aboard then return 'PLAYER_CONTEXT' end
+            if context == 'flight' and c.docked then return 'SHIP_DOCK_STATE_UNSAFE' end
         end,
         log = function(row) c.logs[#c.logs + 1] = row end,
         fault = function(row) c.faults[#c.faults + 1] = row end,
@@ -60,9 +62,10 @@ do
     assert(probe:tick() and probe:ready())
     c.paused = false
 
-    local function reply(request, seed, reply_actor)
+    local function reply(request, seed, reply_actor, local_bay)
         c.berth_callback(nil, prefix .. request .. '|' .. (reply_actor or actor)
-            .. '|cluster_01_sector001_macro|BIM-169|' .. seed .. '|external_bay_macro|dockarea_macro')
+            .. '|cluster_01_sector001_macro|BIM-169|' .. seed .. '|external_bay_macro|dockarea_macro|'
+            .. (local_bay or '0x4277a'))
     end
     assert(probe:read_occupied_berth(read) and c.berth_args.request == 1)
     assert(probe:read_occupied_berth(read) and c.berth_args.request == 2)
@@ -84,9 +87,20 @@ do
     c.berth_callback(nil, prefix .. '5|' .. actor .. '|UNAVAILABLE')
     assert(calls == 4 and not received)
     assert(probe:read_occupied_berth(read))
+    reply(6, '0')
+    assert(calls == 5 and received.bay_seed == '0' and received.local_bay == '0x4277a')
+    for _, invalid in ipairs({{'-0'}, {'00'}, {'01'}, {'-01'}, {'0', '0x00'}, {'0', ''},
+                              {'0', '0x10000000000000000'}, {'0', '0x42|extra'}}) do
+        local before = calls
+        assert(probe:read_occupied_berth(read))
+        reply(c.berth_args.request, invalid[1], nil, invalid[2])
+        assert(calls == before + 1 and not received)
+    end
+    local before = calls
+    assert(probe:read_occupied_berth(read))
     c.controlled = false
-    reply(6, '9007199254740993')
-    assert(calls == 5 and not received and not probe:read_occupied_berth(read) and #c.faults == 0)
+    reply(c.berth_args.request, '9007199254740993')
+    assert(calls == before + 1 and not received and not probe:read_occupied_berth(read) and #c.faults == 0)
 end
 
 do
@@ -186,6 +200,13 @@ do
     c.paused = true
     assert(probe:admit() and probe:tick() and #c.requests == 4)
     c.paused = false
+    c.game_time = 125
+    assert(probe:tick() and #c.requests == 4)
+    c.now, c.game_time = 55, 127.999
+    assert(probe:tick() and not probe:ready() and #c.requests == 4)
+    c.paused, c.now = true, 70
+    assert(probe:tick() and #c.requests == 4)
+    c.paused, c.game_time = false, 128
     assert(probe:tick() and c.requests[5].action == 'relief')
     assert(probe:tick() and #c.requests == 5)
     c.answer('relief', 'RELIEF_WAIT', actor, captain)
@@ -207,17 +228,43 @@ do
     c.answer('helmsample', 'CONTROLLED', actor, captain)
     assert(probe:tick() and probe:ready() and probe:controlled_actor() == actor)
     assert(c.logs[2] == prefix .. 'controlled' and #c.faults == 0)
+    c.docked = true
+    assert(probe:ready() and probe:controlled_actor() == actor and not probe:flight_ready())
+    c.docked = false
+    assert(probe:flight_ready())
     c.controlled = false
-    assert(not probe:ready() and not probe:controlled_actor())
+    assert(not probe:ready() and not probe:controlled_actor() and not probe:flight_ready())
 end
 
 do
     local probe, c = reserve_passenger()
     assert(probe:admit())
-    c.paused = false
-    assert(probe:tick())
+    c.paused, c.game_time = false, 0
+    assert(probe:tick() and #c.requests == 4)
+    c.game_time = 3
+    assert(probe:tick() and c.requests[5].action == 'relief')
     c.answer('relief', 'RELIEF_WAIT', actor, '0x5')
     assert(not probe:tick() and c.faults[1] == prefix .. 'CAPTAIN_CHANGED')
+end
+
+for _, bad_time in ipairs({0/0, math.huge, 40.1, '45'}) do
+    local probe, c = reserve_passenger()
+    assert(probe:admit())
+    c.paused, c.game_time = false, 40
+    assert(probe:tick())
+    c.game_time = 41
+    assert(probe:tick())
+    c.game_time = bad_time
+    assert(not probe:tick() and #c.requests == 4 and c.faults[1] == prefix .. 'CLOCK_INVALID')
+end
+
+do
+    local probe, c = reserve_passenger()
+    assert(probe:admit())
+    c.paused, c.game_time = false, 40
+    assert(probe:tick())
+    c.aboard, c.game_time = false, 43
+    assert(not probe:tick() and #c.requests == 4 and c.faults[1] == prefix .. 'PLAYER_CONTEXT')
 end
 
 do
