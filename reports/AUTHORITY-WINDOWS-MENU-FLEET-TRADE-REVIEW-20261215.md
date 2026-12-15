@@ -10,6 +10,10 @@ reviewed here are identical at `3d632c0f` (Neon's newest branch) and at `02aeca4
 "Verified" below means a test in `tests/test_authority_windows_menu_return_review.py` shows it. "Code reading" means I
 followed the code but did not run it.
 
+**Correction from Astra, 03:00:** the private menu uses `session_gate.lua` and new sockets and leases per admission.
+The blockers below apply to the older direct launcher. The follow-up on a rapid close and rebind of the same port is at
+the end of this report.
+
 ## Summary
 
 | Area | Result |
@@ -97,3 +101,44 @@ These are proposals, not tested:
 
 `tests/test_authority_windows_menu_return_review.py`: 2 tests, both pass on Windows (Python 3.11, `lupa.luajit21`). Both
 describe today's behaviour and pass while the problem exists. No game, network or package was used.
+
+## Follow-up, 03:00: UDP ownership across a rapid close and rebind of the same port
+
+Astra asked for a review of Windows UDP ownership when a socket closes and the same port is bound again at once, with
+one offline regression test using a stale lease and a new process or socket.
+
+`WindowsMotionPeer.__call__` (`src/authority/windows_motion_peer.py`) reads the Windows UDP owner table when a datagram
+is checked, not when it was sent. It accepts the sender's port only if exactly one IPv4 or IPv6 row has that port and
+that row belongs to the X4 PID, on `127.0.0.1` or `0.0.0.0`. It cannot tell two sockets of the same process apart. As
+its own docstring says, it cannot see the remote end of a UDP socket either.
+
+`tests/test_authority_windows_udp_rebind.py` checks this against the real owner table. The test process stands in for
+X4, and a child Python process stands in for any other program. Each admission gets a new `CompanyFleetSource`, so a
+new listening socket and a new lease.
+
+| Case | Owner check | Result |
+|---|---|---|
+| Old lease, sent before the old socket closed, read after the same process bound the same port again | passes | **refused by the lease** |
+| Current lease from another process that holds the same port | fails | refused; the slot still takes the next real order with serial 1 |
+| Current lease from a process that exited before the read, while X4 holds the port again | passes | **accepted** (limit) |
+
+What this means:
+
+1. **The lease, not the owner check, makes a rebind safe.** After a rebind in the same process, the owner check
+   passes for any datagram from that port, old or new. Only the lease prefix check in `CompanyFleetSource._receive`
+   (`packet.startswith(self._prefix)`) refuses the stale one. A new lease per admission is therefore required, and a
+   lease must never be reused.
+2. **Another process on the same port is refused** while it holds the port. The refusal does not pin that sender and
+   does not use up a serial.
+3. **Limit:** a datagram is judged by whoever owns the port when it is read. If another process sends with the current
+   lease and exits, and X4 then takes the same port, the datagram is accepted. This needs the current lease, which the
+   launcher writes into the extension's configuration in the game view, readable by the same Windows user. Binding the
+   lease to one socket, for example with a nonce the game sends first and Python echoes back, would close this. That
+   is a proposal and is not tested.
+
+The public code gives each new listening socket an OS-chosen port with `SO_EXCLUSIVEADDRUSE`, so it never rebinds the
+Python side to the same port number. If the private code does, case 1 applies to it too: the old lease is refused.
+
+Tests: 3 new, all pass three runs in a row on Windows. The existing `WindowsMotionPeer` and Fleet source tests and the
+two earlier review tests still pass: 26 run, 25 pass, 1 skipped (the skip is in the existing suite). No production code
+changed, no game launched.
