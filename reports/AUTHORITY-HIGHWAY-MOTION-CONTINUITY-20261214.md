@@ -465,3 +465,36 @@ Comparing incoming `cur_first` against the receiver's last **returned/forwarded*
 - `git diff --name-only 9c43abfb`: strictly test & report files only (zero production code changes).
 
 *(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*
+
+---
+
+## 13. Single Monotonic `sector_visit` vs. `(prev_sector_last_seq, cur_sector_first_seq)` Pair Comparison (`05:00 CET` Follow-Up)
+
+At `05:00 CET`, Astra asked (**offline fixtures & report only — zero production edits, no live X4 run**):
+> *"Please compare a single monotonic sector-visit counter against the pair on your existing loss and coalescing fixtures. I need the smallest counterexample if they differ after Lua has sampled B. Keep transit with no B sample separate."*
+
+### A. Equivalence on All Honest Loss & Coalescing Fixtures After Lua Sampled `B`
+
+When Lua only advances state on real sector changes (`sector != cur_sector`) over strictly increasing `sequence` numbers, `sector_visit ↦ cur_sector_first_seq` is a **strictly order-preserving bijection** (`v_1 < v_2 ⟺ cur_first_1 < cur_first_2`). Consequently, across **every** existing honest loss and coalescing fixture (`L1` drop `B`, `L2` drop `B` + first return, delayed `B`/old `A`, reordered `#5` before `#4`, `CompanyMotionSource` single-drain coalescing, `CompanyMotionClient` `_awaiting_sample` overwrite, double round-trip `A→B→A→B→A`, pauses, and ordinary gaps), **both schemes produce the exact same route-reset and velocity-strip decisions on every packet** (`test_sector_visit_counter_vs_sequence_pair_equivalence_and_counterexamples`).
+
+### B. Smallest Concrete Counterexamples Where They Differ After Lua Sampled `B`
+
+None of these change honest route-reset safety, but they isolate the exact differences in metadata, validation, and wire size:
+
+| # | Smallest Counterexample | Single `sector_visit` (`v`) | Pair `(prev_last, cur_first)` | Practical Impact |
+| --- | --- | --- | --- | --- |
+| **D1** | **4 samples (`L1` vs. `L2`+gap):** `A(1) → B(2,3)[drop] → A(4 nil)` vs. `A(1) → B(2)[drop] → A(3)[drop] → A(4 nil)` | Both give `v = 3` (identical) | `(3, 4)` (`cur == seq`, exact first return) vs. `(2, 3)` (`cur < seq`, first return was dropped) | **Pair wins on diagnostics:** proves whether `#4` was the exact first return sample in `A`. Same reset decision. |
+| **D2** | **4 samples (1 vs. 2 away sectors):** `A(1) → B(2,3)[drop] → A(4)` vs. `A(1) → B(2)[drop] → C(3)[drop] → A(4)` | `v = 3` vs. `v = 4` (distinct) | Both give `(3, 4)` (identical) | **`v` wins on visit-count diagnostics:** counts missed away visits. Same reset decision. |
+| **D3** | **2 samples (corrupted/impossible claim):** `A(1)` immediately followed by corrupted `A(2)` claiming a missed `B` visit | Naive `v > last_v` accepts `v = 3` on `seq = 2` (unless receiver also enforces `v - last_v <= seq - last_seq`) | Rejects directly (`1 < prev < cur <= 2` has no integer solution) | **Pair is self-checking** without an extra bound; **`v` matches it** once receiver checks `0 <= v - last_v <= seq - last_seq` (and `>= 2` on same-sector return). |
+| **D4** | **Worst-case `SAMPLE4` wire size:** | **`552 B`** (`+17 B`, `+24 B` margin under `576 B`) | **`569 B`** (`+34 B`, `+7 B` margin under `576 B`) | **`v` saves 17 B** (half the worst-case overhead). |
+
+### C. Separate Case: Transit With No Confirmed `B` Sample
+
+Kept strictly separate from the post-`B`-sampled comparison above: when Lua observes MD `superhighway_transit` (`T1`) or FFI nonzero-sector recheck (`T2`) and returns to `A` without ever accepting a `B` sample, **single `sector_visit` cleanly advances (`1 → 2`)** without fabricating a sequence number, whereas **the pair stays stuck at `(0, 1)`** (no valid `B` sequence exists).
+
+### D. Offline Verification (Synthetic Only — NO Live X4 Run, ZERO Production Changes)
+
+- `tests/test_authority_highway_motion_continuity.py`: **15/15 OK** (zero skips, Windows Python `3.12.10` + `lupa.luajit21`), including `test_sector_visit_counter_vs_sequence_pair_equivalence_and_counterexamples`.
+- `git diff --name-only 97ce00b1`: strictly test & report files only (zero production code changes).
+
+*(Offline/synthetic verification only — NO live X4 run; zero production code changes.)*

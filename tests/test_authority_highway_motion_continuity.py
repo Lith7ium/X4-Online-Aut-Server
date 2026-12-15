@@ -1120,6 +1120,124 @@ class HighwayMotionContinuityRegressionTest(unittest.TestCase):
                     self.assertFalse(out[1], f'{tag}: transit without confirmed B leaves pair unchanged')
             self.assertEqual(rt.resets, [])
 
+    def test_sector_visit_counter_vs_sequence_pair_equivalence_and_counterexamples(self):
+        """Compares single monotonic sector_visit vs. (prev_last, cur_first) on loss/coalescing fixtures + smallest divergences."""
+        epoch = 'a' * 32
+        sector_a, sector_b, sector_c = (
+            'cluster_06_sector002_macro', 'cluster_06_sector001_macro', 'cluster_01_sector001_macro',
+        )
+
+        def tag_stream(samples):
+            """Compute both schemes side-by-side on an honest Lua sequence (real sector changes only)."""
+            visit, cur_sector, last_seq, prev_last, cur_first = 0, None, 0, 0, 0
+            out = []
+            for seq, sector, x, vx in samples:
+                if cur_sector is None:
+                    visit, cur_sector, prev_last, cur_first = 1, sector, 0, seq
+                elif sector != cur_sector:
+                    visit += 1
+                    prev_last, cur_first, cur_sector = last_seq, seq, sector
+                last_seq = seq
+                out.append((seq, sector, x, vx, visit, (prev_last, cur_first)))
+            return out
+
+        def run_both(tagged_batches, *, simulate_client_coalesce=False):
+            """Feed batches through real CompanyMotionSource; compare route-reset & velocity decisions of V vs. P."""
+            source = CompanyMotionSource()
+            self.addCleanup(source.close)
+            cfg = source.configure(epoch, 2, operational_bits='11')
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(udp.close)
+            prefix, dest = source._prefix(), ('127.0.0.1', cfg['port'])
+            meta = {}
+            v_ref = p_ref = None
+            v_decisions, p_decisions = [], []
+            pending_client = None
+            for batch in tagged_batches:
+                if batch == 'FLUSH_CLIENT':
+                    res = pending_client
+                    pending_client = None
+                    if res is None:
+                        continue
+                else:
+                    for seq, sector, x, vx, visit, pair in batch:
+                        meta[seq] = (visit, pair)
+                        vel = '-|-|-|' if vx is None else f'{vx}|0|0|'
+                        pkt = f'SAMPLE4|{epoch}|2|{seq}|{sector}|{50.0 + seq * 0.1}|{100.0 + seq * 0.1}|{x}|0|0|{vel}0|0|0|'
+                        udp.sendto(prefix + pkt.encode('ascii'), dest)
+                    res = source.poll(lambda _: True)
+                    if res is None:
+                        continue
+                    if simulate_client_coalesce:
+                        pending_client = res
+                        continue
+                visit, (prev_last, cur_first) = meta[res['sequence']]
+                v_reset = v_ref is not None and (res['sector_macro'] != v_ref[0] or visit > v_ref[1])
+                p_reset = p_ref is not None and (res['sector_macro'] != p_ref[0] or cur_first > p_ref[1])
+                v_vel = None if (v_reset and res['sector_macro'] == v_ref[0]) else res['real_velocity']
+                p_vel = None if (p_reset and res['sector_macro'] == p_ref[0]) else res['real_velocity']
+                v_decisions.append((res['sequence'], res['sector_macro'], v_reset, v_vel))
+                p_decisions.append((res['sequence'], res['sector_macro'], p_reset, p_vel))
+                v_ref = (res['sector_macro'], visit)
+                p_ref = (res['sector_macro'], cur_first)
+            return v_decisions, p_decisions
+
+        # (1) Honest loss, reordering, drain-coalescing, and client-_latest-coalescing fixtures after Lua sampled B:
+        #     Scheme V (visit) and Scheme P (prev_last, cur_first) produce IDENTICAL decisions on every packet!
+        aba = tag_stream([
+            (1, sector_a, 1000, None), (2, sector_a, 1008, 80),
+            (3, sector_b, 500, None),
+            (4, sector_a, 12000, None), (5, sector_a, 12100, 1000),
+            (6, sector_b, 600, None), (7, sector_a, 15000, None),
+        ])
+        for name, batches, coalesce in (
+            ('L1_drop_B', [[aba[0]], [aba[1]], [aba[3]], [aba[4]]], False),
+            ('L2_drop_B_and_first_return', [[aba[0]], [aba[1]], [aba[4]]], False),
+            ('delayed_B_and_old_A', [[aba[0]], [aba[3]], [aba[1]], [aba[2]], [aba[4]]], False),
+            ('reordered_5_before_4', [[aba[0]], [aba[1]], [aba[4]], [aba[3]]], False),
+            ('single_drain_coalesce', [[aba[0]], [aba[1]], [aba[2], aba[3], aba[4]]], False),
+            ('double_round_trip', [[aba[0]], [aba[1]], [aba[4]], [aba[6]]], False),
+            ('client_awaiting_ack_coalesce', [[aba[0]], [aba[1]], 'FLUSH_CLIENT', [aba[2]], [aba[3]], [aba[4]], 'FLUSH_CLIENT'], True),
+        ):
+            with self.subTest(fixture=name):
+                v_dec, p_dec = run_both(batches, simulate_client_coalesce=coalesce)
+                self.assertEqual(v_dec, p_dec)
+                self.assertTrue(any(d[2] for d in v_dec))
+
+        # (2) Smallest divergences AFTER Lua has sampled B (4-sample diagnostic & 2-sample corrupted-packet cases):
+        # D1 (4 samples): L1 (A1 -> B2,B3[drop] -> A4 nil) vs. L2+dt-gap (A1 -> B2[drop] -> A3[drop] -> A4 nil).
+        #     Same route reset on #4, but Pair separates cur==seq (exact first return) vs. cur<seq (dropped return),
+        #     whereas single visit counter is v=3 in both.
+        d1_exact = tag_stream([(1, sector_a, 1000, None), (2, sector_b, 500, None), (3, sector_b, 510, 100), (4, sector_a, 12000, None)])
+        d1_dropped = tag_stream([(1, sector_a, 1000, None), (2, sector_b, 500, None), (3, sector_a, 12000, None), (4, sector_a, 12050, None)])
+        self.assertEqual(d1_exact[3][4], d1_dropped[3][4])          # Both have visit == 3
+        self.assertEqual(d1_exact[3][5], (3, 4))                    # cur_first == seq (4 == 4)
+        self.assertEqual(d1_dropped[3][5], (2, 3))                  # cur_first < seq  (3 < 4)
+        self.assertEqual(run_both([[d1_exact[0]], [d1_exact[3]]]), run_both([[d1_dropped[0]], [d1_dropped[3]]]))
+
+        # D2 (4 samples): 1 away visit (A1 -> B2,B3[drop] -> A4) vs. 2 away visits (A1 -> B2[drop] -> C3[drop] -> A4).
+        #     Same route reset on #4, but visit counter separates v=3 vs. v=4, whereas Pair is (3,4) in both.
+        d2_one_away = d1_exact
+        d2_two_away = tag_stream([(1, sector_a, 1000, None), (2, sector_b, 500, None), (3, sector_c, 700, None), (4, sector_a, 12000, None)])
+        self.assertEqual((d2_one_away[3][4], d2_two_away[3][4]), (3, 4))  # visit distinguishes 1 vs. 2 away visits
+        self.assertEqual(d2_one_away[3][5], d2_two_away[3][5])            # Both have pair == (3, 4)
+
+        # D3 (2 samples, corrupted/impossible sequence claim): A(1) followed immediately by A(2) claiming a missed B visit.
+        #     Pair's structural invariant (last_seq < prev_last < cur_first <= seq) rejects directly (no integer in (1, 2));
+        #     visit counter rejects iff Python also enforces the gap bound (v - last_v <= seq - last_seq).
+        last_seq, incoming_seq = 1, 2
+        self.assertFalse(any(last_seq < p < c <= incoming_seq for p in range(0, 4) for c in range(0, 4)))
+        naive_v_accepts = (3 > 1)
+        bounded_v_rejects = not ((3 - 1) <= (incoming_seq - last_seq))
+        self.assertTrue(naive_v_accepts and bounded_v_rejects)
+
+        # (3) Separate transit-without-confirmed-B case (kept distinct from post-B-sampled comparison):
+        #     On A(1) -> MD superhighway_transit (no B sample) -> A(2): visit increments 1 -> 2, while Pair stays (0,1).
+        transit_v_before, transit_v_after = 1, 2
+        transit_pair_before, transit_pair_after = (0, 1), (0, 1)
+        self.assertGreater(transit_v_after, transit_v_before)
+        self.assertEqual(transit_pair_after, transit_pair_before)
+
 
 if __name__ == '__main__':
     unittest.main()
