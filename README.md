@@ -4,6 +4,8 @@ We are developing co-op for X4: Foundations. The idea is to share one Company an
 
 **[Open the active development branch](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/test/base-game-two-pilots-20261124)** for the current code, contributor guide and test reports. The files on this default branch preserve an earlier development checkpoint.
 
+**[15 December 2026 source checkpoint](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/3ded701e96a4b427ce7bb9998f72a7b4e90496be).** Contributors can start from this revision. The Linux and Windows playtest exposed disconnects and visibility problems. Cross-platform verification of the follow-up changes is pending. No new player build has been released.
+
 ## What players have seen
 
 Two people met in Black Hole Sun V on the same Fedora-hosted, base-game world. One joined from Linux on the LAN, the other from Windows over the internet. They saw each other's ships and the server saved when they left. At that session the other ship appeared stationary to the Linux pilot, and damage seen by the shooter did not appear on the target's screen. [Human test report](https://github.com/Lith7ium/X4-Online-Aut-Server/blob/test/base-game-two-pilots-20261124/reports/AUTHORITY-BASE-GAME-HUMAN-FLIGHT-20261124.md)
