@@ -238,3 +238,54 @@ Tests: 4 new, three runs in a row all pass; without `X4_GAME_DIR` they skip. Wit
 existing source, undock-trial and native-undock tests: 73 run, 70 pass, 2 skipped. The one error is in the existing
 `test_authority_native_undock`: its Linux provider tool calls `os.geteuid`, which Windows does not have. It fails the
 same way without my change. No production code changed, no game launched.
+
+## Follow-up, 06:00: the smallest safe stock redraw after installation
+
+Astra asked for an offline test of the smallest safe stock redraw after installation. It had to cover a pre-existing
+row, a hidden menu and a failed lock, and check whether it can dispatch twice or interrupt another interaction.
+
+**Candidate (test-only, no production change):** right after `install_x4` replaces `menu.buttonUndock`:
+
+```lua
+if menu.shown then menu.refresh = menu.refresh or (getElapsedTime() - 1) end
+```
+
+Our code never calls `display()` itself. The stock `menu.onUpdate` redraws at its next update (every 0.1 s), on the
+stock frame cycle, exactly as it does for its own refresh triggers. The test now also loads the installed
+`menu.cleanup` and `menu.onUpdate`, still read in memory. `display()` is modelled by the Undock row it binds.
+
+| Case | Result |
+|---|---|
+| Pre-existing row | One redraw; the row becomes the hook and the first click sends UNDOCK. The redraw itself never dispatches; one confirmation gives one dispatch. |
+| Hidden menu | Nothing is set; the next open draws with the hook and no extra draw follows. |
+| Hidden menu, request without the `menu.shown` guard | Stock `cleanup()` keeps `menu.refresh`, so the menu draws a second, needless time right after opening. |
+| Shown at install, closed within that 0.1 s | The reopened menu draws once more; the extra draw is harmless and the row is the hook. |
+| Failed lock (MD refuses `set`), request at install | The redrawn row is the hook and fails closed: the active-looking button does nothing, no dispatch. This matches any row drawn after install today. |
+| Failed lock, request only once the hold is confirmed | Nothing is redrawn and the stock row stays. A click undocks with no lock and no server answer. |
+| A stock redraw already pending (e.g. `dropdownMode`'s +0.11 s) | `menu.refresh or` keeps the stock time. An unconditional assignment draws early and drops the delayed stock draw. |
+| Three redraws while pending and releasing, with clicks in between | One request (identical retries), one release, one dispatch. |
+
+Each candidate test fails when its piece is removed: no redraw, no `menu.shown` guard, or overriding a pending redraw.
+
+Conclusions:
+
+1. **Request the redraw at install, not after the hold is confirmed.** At install it fails closed. After confirmation, a
+   refused `set` leaves a stock row that departs without any lock.
+2. **Keep both guards.** `menu.shown` avoids a stale request surviving a hidden period, because stock `cleanup()` does
+   not clear `menu.refresh`. `menu.refresh or` keeps a pending stock redraw at its own time.
+3. **No second dispatch.** A redraw never calls the Undock handler, and the hold's phases swallow clicks while a request
+   or release is in flight.
+4. **Interruption is limited to a normal stock redraw.** It happens once per admission, only while the Docked menu is
+   shown, and stock `display()` restores the selected header row (`Helper.currentTableRow`). While another menu (trade,
+   user question) is open the Docked menu is hidden and nothing is drawn. Not verifiable offline: whether a dropdown
+   open in the Docked menu at that moment closes. Stock's own redraws (player activity, cover ability, mode dropdown)
+   rebuild the frame the same way.
+
+The failed-lock row that looks active but does nothing (05:00 finding 2) is the hold's failure policy and is unchanged
+by the redraw.
+
+Not covered: the real `display()` and widget behaviour, and the assumption that the UI calls `onUpdate` only for the
+shown menu.
+
+Tests: 5 new, 9 in the file, three runs in a row all pass; without `X4_GAME_DIR` all 9 skip. Related suites: 78 run, 75
+pass, 2 skipped, 1 existing Windows-only error (`os.geteuid`). No production code changed, no game launched.
