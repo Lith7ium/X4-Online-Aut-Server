@@ -142,3 +142,42 @@ Python side to the same port number. If the private code does, case 1 applies to
 Tests: 3 new, all pass three runs in a row on Windows. The existing `WindowsMotionPeer` and Fleet source tests and the
 two earlier review tests still pass: 26 run, 25 pass, 1 skipped (the skip is in the existing suite). No production code
 changed, no game launched.
+
+## Follow-up, 04:00: purchase, Fleet and motion leases on a rejoin in one process
+
+Astra asked whether the same-process menu rotates the purchase, Fleet and motion leases on rejoin, including after an
+aborted admission, with stale packets tested against a fresh session with the same ship and port.
+
+`session_gate.lua` and the private menu are not on GitHub, so I cannot check that the menu creates new sources on each
+admission. What the public Python sides guarantee, verified on Windows:
+
+1. **Each source makes new secrets when it is created.** `CompanyPurchaseSource` makes a new `T|` lease (and, for the
+   undock test, a new nonce and request ID). `CompanyFleetSource` makes a new `F|` lease. `CompanyMotionSource` makes a
+   new lease, generation and nonce; its prefix carries both the lease and the generation.
+2. **A source cannot be armed twice.** `configure()` raises on a second call in all three, so a rejoin must create new
+   sources, and with them new leases. If the menu kept an old source object, it would fail loudly rather than reuse a
+   lease.
+3. **Stale packets are refused by a fresh session with the same ship and ports.** In
+   `tests/test_authority_windows_rejoin_leases.py`, admission A works and admission B is configured and then aborted
+   before any traffic. Session C then uses the same ship index (7354), the same listening port as A and B, and a game
+   socket bound again to A's game port. Packets with A's or B's lease are refused by all three sources, although the
+   real Windows owner check passes for that port. C's own first packet (serial or sequence 1) is accepted afterwards, so
+   the stale packets neither pinned a sender nor used up a number.
+4. **The test catches a reused lease.** With the lease generator patched to repeat itself, a throwaway run showed A's
+   stale Fleet order reaching session C.
+
+| Source | New per admission | Second `configure()` | Stale A or aborted B at C (same ship, same ports) |
+|---|---|---|---|
+| Purchase | lease | refused | refused |
+| Fleet | lease | refused | refused |
+| Motion | lease, generation, nonce | refused | refused |
+
+The current-lease limit from the 03:00 follow-up still applies: a datagram that carries the **current** lease is judged
+by whoever owns the sending port when it is read.
+
+Not covered: the Lua side (that the game receives the new leases on rejoin), the server's own credentials, and a rejoin
+in a new Python process.
+
+Tests: 4 new, all pass three runs in a row on Windows. With the earlier review tests and the existing peer, purchase,
+Fleet and motion source tests: 56 run, 55 pass, 1 skipped (the skip is in the existing suite). No production code
+changed, no game launched.
