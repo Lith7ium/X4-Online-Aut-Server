@@ -1,44 +1,40 @@
-# X4 Online — a shared universe for co-op
+# Authority fork branch archive, 15 December 2026
 
-This independent fan project is developing multiplayer for X4: Foundations. A Linux server runs a licensed copy of X4 and owns the universe and its save. The goal is for up to four pilots to fly separate ships, travel to different sectors and share one Company, fleet and account. The world pauses and saves when the last pilot leaves.
+[Open the shared development branch](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/test/base-game-two-pilots-20261124) for the current source.
 
-**27 November 2026 · weekend release on hold.** Two people joined the same Fedora-hosted world from Linux and Windows over the internet. They saw each other's ships move at close range. The flight was jerky, the heading was wrong, and the observing pilot lost movement when the other ship entered travel drive. The server recorded damage in both directions, but the pilots could not confirm incoming damage in their cockpits. [Human playtest](reports/AUTHORITY-HUMAN-PLAYTEST-20261126.md)
+This archive preserves 21 retired branch tips and their full histories as parents of a single archive commit. Some contain independent experiments or reports that have never been integrated. Each link opens the exact source at retirement.
 
-In an automated Linux session, one pilot tracked the other's ship over a 5.16 km travel flight. A separate Fedora-hosted flight moved the selected pilot's map arrow over 2.05 km. In a firing test both pilots hit each other. Each receiving cockpit registered the first hit. Both shooting clients recorded further hits that they did not forward. Sustained fire, smooth flight over the internet and the final saved position when a moving pilot leaves still need work. [Travel and braking](reports/AUTHORITY-HUMAN-PLAYTEST-20261126.md#travel-drive-and-braking-with-two-v4-clients) · [Shared map flight](reports/AUTHORITY-HUMAN-PLAYTEST-20261126.md#selected-map-ship-in-a-shared-linux-session) · [Cockpit damage](reports/AUTHORITY-TWO-COCKPIT-COMBAT-20261126.md#confirmed-cockpit-hits-in-both-directions)
+The former landing page also has a tag named `experiment/authoritative-server-20261115` to preserve historical links in the hosting guide.
 
-## What works today
+## Recover a branch
 
-The [gameplay status](docs/AUTHORITATIVE-STATUS.md) covers joining, persistence, flight, combat, trade, fleet orders and boarding. Each entry identifies who or what actually played. Readers looking for a co-op release should start there.
-
-## Reading the code
-
-| Follow one operation | Start here |
-| --- | --- |
-| Join a world, reserve a ship and recover a save | [Admission](src/authority/trusted_marker_load_session.py) and [checkpoints](src/authority/checkpoints.py) |
-| Move a ship and choose which other ships to observe | [Movement service](src/authority/company_motion_service.py) and [client](src/authority/company_motion_client.py) |
-| Follow a hit from the gun to the target cockpit | [Pilot sender](src/authority/company_combat_source.py), [server ordering](src/authority/company_combat_service.py), [X4 damage call](tools/dev/authority_company_gun_damage.xml) and [cockpit readback](src/authority/company_cockpit_health.py) |
-| Spend shared credits or command another Company ship | [Trade ledger](src/authority/company_purchase_ledger.py) and [fleet dispatch](src/authority/company_fleet_dispatch.py) |
-| Start the Linux server or a pilot | [Provider entry point](tools/dev/authority_provider_server.py), [Linux guide](docs/AUTHORITY-SERVER-PACKAGE.md) and [Windows guide](docs/AUTHORITY-WINDOWS-CLIENT-PACKAGE.md) |
-
-Python owns the session and network protocols. Lua reads and updates the game UI. Mission Director XML resolves registered ships and asks X4 to perform actions. Tests under [tests](tests) exercise those boundaries. Dated [reports](reports) contain native-game observations and setup details.
-
-## Developer checks
-
-On Windows, use the [fresh-checkout steps](docs/AUTHORITY-WINDOWS-CLIENT-PACKAGE.md#start-from-a-fresh-clone)
-to build the current UDP module and run a local check before arranging a game test.
-
-Install Python 3 with virtual environment support, a C compiler (`cc`) and the standalone `luajit` command. From the repository root on Linux, run
+Fetch the archive tag from this fork, then create a local branch at the full commit ID from the table. Use your fork's remote name in place of `origin` if needed.
 
 ```sh
-python3 tools/dev/bootstrap.py
-PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p test_authority_company_combat_service.py
-.venv/bin/python tools/dev/check.py
+git fetch origin tag archive/authority-branches-2026-12-15
+git branch <branch-name> <commit-id>
 ```
 
-The middle command exercises hit ordering, deduplication and health reads with a local test adapter. It needs no game installation. The final command runs the repository suite without starting X4. Some checks require locally built native tools, licensed game files or evidence from an earlier native run. The runner reports skipped checks and exits unsuccessfully for unapproved skips. The [CI workflow](.github/workflows/ci.yml) records its build prerequisites.
-
-## Related work and license
-
-Two approaches are in active development. This fork uses a central X4 simulation. Silver's lockstep implementation runs the simulation on each participant and synchronizes their inputs. Both grew out of the earlier multiplayer work. [Silver's project](https://github.com/Unofficially-Online/X4-Online) · [Lockstep architecture](docs/ARCHITECTURE.md) · [Early authority experiments](docs/AUTHORITY-EARLY-EXPERIMENTS.md)
-
-Original project code is available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). See [licensing](LICENSING.md) and [third-party notices](NOTICE.txt). Players and server operators supply their own X4 installations.
+| Retired branch | Commit ID | Last commit |
+| --- | --- | --- |
+| `contrib/cobalt-flight-lab-20261127` | [`1db50fc3a03f0d91aefdd5add60f51c01ef5226d`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/1db50fc3a03f0d91aefdd5add60f51c01ef5226d) | 2026-11-28 |
+| `contrib/cobalt-health-read-starvation-20261127` | [`fd443dcb12cf2f90ce5fcbb05bf4914b4e5caeb0`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/fd443dcb12cf2f90ce5fcbb05bf4914b4e5caeb0) | 2026-11-27 |
+| `contrib/cobalt-host-admin-20261127` | [`9d342ca4d3294babb5c87578679de7988e1c6f66`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/9d342ca4d3294babb5c87578679de7988e1c6f66) | 2026-11-27 |
+| `contrib/cobalt-persistent-world-20261127` | [`40f99b0247caacb0e67e8576609574cdcb1c011e`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/40f99b0247caacb0e67e8576609574cdcb1c011e) | 2026-11-27 |
+| `contrib/cobalt-windows-brake-replay-20261204` | [`e0e11a509a168fe336f1b0721583d02372e05588`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/e0e11a509a168fe336f1b0721583d02372e05588) | 2026-12-04 |
+| `contrib/cobalt-windows-cockpit-correction-20261126` | [`1bb2eace5c574f827700624ddf023773e95b58a8`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/1bb2eace5c574f827700624ddf023773e95b58a8) | 2026-11-26 |
+| `contrib/cobalt-windows-crossfire-overflow-20261126` | [`a93c9c536f654bbd1b050fa9863cfef047abb453`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/a93c9c536f654bbd1b050fa9863cfef047abb453) | 2026-11-27 |
+| `contrib/cobalt-windows-exit-code-20261126` | [`de8fc96d96b86f8837690e3c1497f12e943127ad`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/de8fc96d96b86f8837690e3c1497f12e943127ad) | 2026-11-26 |
+| `contrib/cobalt-windows-overlap-hits-20261126` | [`997a31830682f8b8b723bb7ee842236c2af9d52d`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/997a31830682f8b8b723bb7ee842236c2af9d52d) | 2026-11-26 |
+| `contrib/cobalt-windows-velocity-receiver-20261126` | [`a9d1b4777c92824cf3892b96723d1c114af0af38`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/a9d1b4777c92824cf3892b96723d1c114af0af38) | 2026-11-26 |
+| `contrib/cobalt-windows-zone-boundary-20261126` | [`1e6802c581083b81bfbc6b4a69a8a873e55b38b1`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/1e6802c581083b81bfbc6b4a69a8a873e55b38b1) | 2026-11-26 |
+| `contrib/cobalt-zone-crossing-diag-20261204` | [`6b4d4cffe715c4108d35bcc085c0698d99c6b917`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/6b4d4cffe715c4108d35bcc085c0698d99c6b917) | 2026-12-04 |
+| `contrib/neon-authoritative-status-draft-20261213` | [`e5f6cc5e14ade2625464c0286b2786b8cab8c0a5`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/e5f6cc5e14ade2625464c0286b2786b8cab8c0a5) | 2026-12-13 |
+| `experiment/authoritative-server-20261115` | [`73d540a00810badacc5e1d8f7f2833d617dd7920`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/73d540a00810badacc5e1d8f7f2833d617dd7920) | 2026-12-15 |
+| `trial/velocity-aware-playback-20261126` | [`61d0d0fcc141d8d74091c2e5b38693c0aa2bccb1`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/61d0d0fcc141d8d74091c2e5b38693c0aa2bccb1) | 2026-11-27 |
+| `work/neon-cockpit-native-velocity` | [`842266e5972d2f332d50db1f5b3ce2d1af6f9cc4`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/842266e5972d2f332d50db1f5b3ce2d1af6f9cc4) | 2026-11-27 |
+| `work/neon-cockpit-native-velocity-3154ae2f` | [`8be242570b8c871efb59c65bd53507a39ec9882c`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/8be242570b8c871efb59c65bd53507a39ec9882c) | 2026-11-27 |
+| `work/neon-npc-reacquisition` | [`8416b817ef876c9d1d8c324c36963d81e34495b1`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/8416b817ef876c9d1d8c324c36963d81e34495b1) | 2026-11-24 |
+| `work/neon-queued-hit-after-npc-death` | [`3db10c815ef3ecdeb297839bb36c2625c3d66bca`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/3db10c815ef3ecdeb297839bb36c2625c3d66bca) | 2026-11-27 |
+| `work/neon-registered-npc-path` | [`032c69a8b5fe765dda8d67f2c308a8f7b563f74f`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/032c69a8b5fe765dda8d67f2c308a8f7b563f74f) | 2026-11-25 |
+| `work/neon-windows-target-speed` | [`75bc03eb645d2d5fd42c7bfc0f8bb87ebffe0d94`](https://github.com/Lith7ium/X4-Online-Aut-Server/tree/75bc03eb645d2d5fd42c7bfc0f8bb87ebffe0d94) | 2026-11-27 |
