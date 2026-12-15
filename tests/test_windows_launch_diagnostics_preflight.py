@@ -334,10 +334,10 @@ class PreExisting45841ProfileTests(unittest.TestCase):
 
 
 class PowerShellMenuArgumentsAndPackagingTests(unittest.TestCase):
-    """Verify PowerShell 5.1 argument forwarding, concrete quoting blocker, and package completeness."""
+    """Verify PowerShell 5.1 argument forwarding, trailing-backslash fix, and package completeness."""
 
     @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell'), 'Windows PowerShell 5.1 required')
-    def test_powershell_forwards_menu_args_and_reproduces_trailing_backslash_blocker(self):
+    def test_powershell_forwards_menu_args_and_handles_trailing_backslash(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pkg_dir = _make_fake_package_tree(root)
@@ -413,25 +413,30 @@ class PowerShellMenuArgumentsAndPackagingTests(unittest.TestCase):
             self.assertEqual(disc_argv[disc_argv.index('--game') + 1], str(game_dir))
             self.assertIn('--company-combat', disc_argv)
 
-            # 3) CONCRETE BLOCKER REPRODUCER: trailing backslash on -Game with spaces corrupts argv!
-            bad_echo = invoke(
+            # 3) FIXED BLOCKER B1: trailing backslash on -Game with spaces no longer corrupts argv.
+            fixed_echo = invoke(
                 pkg_dir / 'tools/run_authority_windows_client.ps1',
                 '-Game', str(game_dir) + '\\',
                 '-BaseGameOnly', '-FreshCompanyProfile', '-CompanyMotion',
             )
-            self.assertEqual(bad_echo.returncode, 0)
-            corrupted_argv = json.loads(bad_echo.stdout.strip())
-            self.assertNotIn('--connection-file', corrupted_argv)
-            self.assertIn('--connection-file', corrupted_argv[corrupted_argv.index('--game') + 1])
+            self.assertEqual(fixed_echo.returncode, 0, fixed_echo.stderr)
+            fixed_argv = json.loads(fixed_echo.stdout.strip())
+            self.assertEqual(fixed_argv[fixed_argv.index('--game') + 1], str(game_dir))
+            self.assertEqual(fixed_argv[fixed_argv.index('--connection-file') + 1], str(conn))
+            self.assertEqual(fixed_argv[fixed_argv.index('--network-dll') + 1], str(dll))
+            self.assertIn('--base-game-only', fixed_argv)
+            self.assertIn('--fresh-company-profile', fixed_argv)
+            self.assertIn('--company-motion', fixed_argv)
 
-            # Confirm the real checkout PS1 + real authority_windows_fixture_client.py exits with argparse code 2.
-            bad_real = invoke(
-                PS1,
-                '-Game', str(game_dir) + '\\',
-                '-BaseGameOnly', '-FreshCompanyProfile', '-CompanyMotion',
-            )
-            self.assertEqual(bad_real.returncode, 2)
-            self.assertIn('the following arguments are required:', bad_real.stderr)
+            # Confirm the real checkout PS1 parses cleanly through real authority_windows_fixture_client.py argparse.
+            parsed_args = CLI.parser().parse_args(fixed_argv)
+            self.assertEqual(parsed_args.game, game_dir)
+            self.assertEqual(parsed_args.connection_file, conn)
+            self.assertEqual(parsed_args.network_dll, dll)
+            self.assertTrue(parsed_args.game.is_absolute())
+            self.assertTrue(parsed_args.base_game_only)
+            self.assertTrue(parsed_args.fresh_company_profile)
+            self.assertTrue(parsed_args.company_motion)
 
             # 4) TRAP REPRODUCER: passing -TimeoutSeconds 1800 disables --play-until-exit & blocks -GraphicsConfig.
             timed = invoke(
@@ -816,6 +821,573 @@ class DiagnosticLogsDistinctionTests(unittest.TestCase):
             'format', 'checkpoint_id', 'checkpoint_sha256', 'registry_epoch',
             'piloted_ship_index', 'hits',
         })
+
+
+def _ready_secondary_drive():
+    """Return a ready non-C: drive root (e.g. 'D:\\\\') for read-only cross-drive checks, or None."""
+    for letter in 'DEFGHIJKLMNOPQRSTUVWXYZ':
+        candidate = f'{letter}:\\'
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _ps_single_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+class PowerShell51ArgumentBoundaryTests(unittest.TestCase):
+    """Offline PowerShell 5.1 argument-boundary suite: trailing backslashes, spaces, non-ASCII,
+    non-C: Steam drives, and drive roots."""
+
+    ECHO_ASCII_CLIENT = (
+        'import json, os, sys\n'
+        'if sys.argv[1:] == ["--find-game"]:\n'
+        '    print(json.dumps({"game": os.environ["TEST_FIND_GAME"]}))\n'
+        '    raise SystemExit(0)\n'
+        'print(json.dumps(sys.argv[1:], ensure_ascii=True))\n'
+    )
+
+    REAL_CLI_VALIDATION_CLIENT = (
+        'import importlib.util, json, os, sys\n'
+        'from pathlib import Path\n'
+        'root = Path(os.environ["TEST_REPO_ROOT"])\n'
+        'for entry in (root / "src", root / "tools/dev"):\n'
+        '    sys.path.insert(0, str(entry))\n'
+        'spec = importlib.util.spec_from_file_location("real_cli", root / "tools/dev/authority_windows_fixture_client.py")\n'
+        'cli = importlib.util.module_from_spec(spec)\n'
+        'spec.loader.exec_module(cli)\n'
+        'if sys.argv[1:] == ["--find-game"]:\n'
+        '    from unittest.mock import patch\n'
+        '    from lockstep.launcher import game as game_mod\n'
+        '    with patch.object(game_mod, "find_install", return_value=Path(os.environ["TEST_FIND_GAME"])):\n'
+        '        raise SystemExit(cli.main(["--find-game"]))\n'
+        'import authority.windows_fixture_session as session\n'
+        'import authority.windows_fixture_workspace as workspace\n'
+        'captured = {}\n'
+        'def fake_ws(game, view, run, **kw):\n'
+        '    captured["workspace"] = {"game": str(game), "view": str(view), "run": str(run),\n'
+        '                             "graphics_config": str(kw["graphics_config"]) if kw.get("graphics_config") else None}\n'
+        '    return object()\n'
+        'session.run_fixture_session = lambda **kw: captured.setdefault("session", {"ok": True}) or {}\n'
+        'workspace.WindowsFixtureWorkspace = fake_ws\n'
+        'cli.read_connection_settings = lambda p: {"server_host": "example.invalid", "server_port": 443,\n'
+        '                                          "server_fingerprint": "1" * 64, "shared_key": b"2" * 32,\n'
+        '                                          "file_token": "3" * 32, "file_slot": 1}\n'
+        'args = cli.parser().parse_args(sys.argv[1:])\n'
+        'cli.run(args)\n'
+        'captured["argv"] = sys.argv[1:]\n'
+        'print(json.dumps(captured, ensure_ascii=True))\n'
+    )
+
+    def _prepare_pkg(self, root, pkg_name='pkg', *, client_source=None, with_bundled_dll=False):
+        pkg_dir = root / pkg_name
+        (pkg_dir / 'tools' / 'dev').mkdir(parents=True)
+        ps1 = pkg_dir / 'tools' / 'run_authority_windows_client.ps1'
+        ps1.write_text(PS1.read_text(encoding='utf-8'), encoding='utf-8')
+        (pkg_dir / 'tools' / 'dev' / 'authority_windows_fixture_client.py').write_text(
+            client_source or self.ECHO_ASCII_CLIENT, encoding='utf-8')
+        bundled_sha = None
+        if with_bundled_dll:
+            (pkg_dir / 'network').mkdir()
+            dll = pkg_dir / 'network' / 'x4lan_net_64.dll'
+            dll.write_bytes(b'MZ bundled synthetic dll')
+            bundled_sha = hashlib.sha256(dll.read_bytes()).hexdigest()
+            (pkg_dir / 'BUILD.json').write_text(
+                json.dumps({'commit': 'test', 'network_dll': {'sha256': bundled_sha}}), encoding='utf-8')
+        return pkg_dir, ps1, bundled_sha
+
+    def _invoke(self, ps1, *extra, python_exe=None, cwd=None, env_overrides=None, strip_pythonutf8=False):
+        env = os.environ.copy()
+        if strip_pythonutf8:
+            for key in [k for k in env if k.upper() == 'PYTHONUTF8']:
+                env.pop(key)
+        if env_overrides:
+            env.update(env_overrides)
+        cmd = [
+            'powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', str(ps1),
+            '-Python', str(python_exe or sys.executable),
+            *extra,
+        ]
+        return subprocess.run(cmd, cwd=cwd or ps1.parents[1], capture_output=True, text=True, env=env, timeout=30)
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell'), 'Windows PowerShell 5.1 required')
+    def test_trailing_backslash_and_slash_variants_across_game_workroot_graphics_and_console_call(self):
+        # First confirm raw PowerShell 5.1 really corrupts an unnormalized spaced arg ending in '\'.
+        raw_hazard = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command',
+             f"& {_ps_single_quote(sys.executable)} -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "
+             f"'--game' 'C:\\Steam Library\\X4 Foundations\\' '--connection-file' 'C:\\conn.json'"],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(raw_hazard.returncode, 0, raw_hazard.stderr)
+        raw_argv = json.loads(raw_hazard.stdout.strip())
+        self.assertNotIn('--connection-file', raw_argv)
+        self.assertIn('--connection-file', raw_argv[raw_argv.index('--game') + 1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir, ps1, _ = self._prepare_pkg(root, client_source=self.REAL_CLI_VALIDATION_CLIENT)
+            game_dir = root / 'Steam Library' / 'steamapps' / 'common' / 'X4 Foundations'
+            game_dir.mkdir(parents=True)
+            nospace_game = root / 'NoSpaceGame'
+            nospace_game.mkdir()
+            work_dir = root / 'Work Folder'
+            work_dir.mkdir()
+            conn = root / 'Conn Folder' / 'connection.json'
+            conn.parent.mkdir()
+            conn.write_text('{}')
+            dll = root / 'Dll Folder' / 'inert.dll'
+            dll.parent.mkdir()
+            dll.write_bytes(b'MZ synthetic')
+            sha = hashlib.sha256(dll.read_bytes()).hexdigest()
+            gfx_dir = root / 'User Settings'
+            gfx_dir.mkdir()
+            gfx = gfx_dir / 'config.xml'
+            gfx.write_text('<root/>')
+
+            base_env = {'TEST_REPO_ROOT': str(ROOT)}
+            common_args = ('-ConnectionFile', str(conn), '-NetworkDll', str(dll), '-NetworkDllSha256', sha)
+
+            # 1) -Game with 1/2/3 trailing backslashes, forward slashes, mixed slashes, and no-space dir.
+            game_variants = [
+                (str(game_dir) + '\\', str(game_dir)),
+                (str(game_dir) + '\\\\', str(game_dir)),
+                (str(game_dir) + '\\\\\\', str(game_dir)),
+                (str(game_dir).replace('\\', '/') + '/', str(game_dir)),
+                (str(nospace_game) + '\\', str(nospace_game)),
+            ]
+            for raw_game, expected_game in game_variants:
+                with self.subTest(raw_game=raw_game):
+                    res = self._invoke(
+                        ps1, *common_args, '-Game', raw_game,
+                        '-WorkRoot', str(work_dir) + '\\',
+                        '-GraphicsConfig', str(gfx) + '\\',
+                        '-FreshCompanyProfile', '-CompanyMotion',
+                        env_overrides=base_env,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    payload = json.loads(res.stdout.strip())
+                    self.assertEqual(payload['workspace']['game'], expected_game)
+                    self.assertEqual(Path(payload['workspace']['view']).parent, work_dir)
+                    self.assertEqual(Path(payload['workspace']['run']).parent, work_dir)
+                    self.assertEqual(payload['workspace']['graphics_config'], str(gfx))
+                    self.assertIn('--fresh-company-profile', payload['argv'])
+                    self.assertIn('--company-motion', payload['argv'])
+
+            # 2) -GraphicsConfig with 2/3 backslashes, forward slash, relative path + '\', and a directory path ending in '\'.
+            for raw_gfx, expected_gfx in (
+                (str(gfx) + '\\\\', str(gfx)),
+                (str(gfx) + '\\\\\\', str(gfx)),
+                (str(gfx).replace('\\', '/') + '/', str(gfx)),
+                (str(gfx_dir) + '\\', str(gfx_dir)),
+            ):
+                with self.subTest(raw_gfx=raw_gfx):
+                    res = self._invoke(
+                        ps1, *common_args, '-Game', str(game_dir) + '\\',
+                        '-WorkRoot', str(work_dir) + '\\\\',
+                        '-GraphicsConfig', raw_gfx,
+                        '-FreshCompanyProfile', '-CompanyMotion',
+                        env_overrides=base_env,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    payload = json.loads(res.stdout.strip())
+                    self.assertEqual(payload['workspace']['graphics_config'], expected_gfx)
+                    self.assertIn('--fresh-company-profile', payload['argv'])
+                    self.assertIn('--company-motion', payload['argv'])
+
+            rel_gfx_res = self._invoke(
+                ps1, *common_args, '-Game', str(game_dir) + '\\',
+                '-WorkRoot', str(work_dir) + '\\',
+                '-GraphicsConfig', r'.\User Settings\config.xml' + '\\',
+                '-FreshCompanyProfile', '-CompanyMotion',
+                cwd=root, env_overrides=base_env,
+            )
+            self.assertEqual(rel_gfx_res.returncode, 0, rel_gfx_res.stderr)
+            rel_gfx_payload = json.loads(rel_gfx_res.stdout.strip())
+            self.assertEqual(rel_gfx_payload['workspace']['graphics_config'], str(gfx))
+            self.assertIn('--company-motion', rel_gfx_payload['argv'])
+
+            # 3) Defensive --find-game returning a path with trailing backslash (via echo client).
+            echo_pkg, echo_ps1, _ = self._prepare_pkg(root, pkg_name='echo_pkg')
+            disc = self._invoke(
+                echo_ps1, *common_args, '-FreshCompanyProfile', '-CompanyMotion',
+                env_overrides={'TEST_FIND_GAME': str(game_dir) + '\\'},
+            )
+            self.assertEqual(disc.returncode, 0, disc.stderr)
+            disc_argv = json.loads(disc.stdout.strip())
+            self.assertEqual(disc_argv[disc_argv.index('--game') + 1], str(game_dir))
+            self.assertEqual(disc_argv[disc_argv.index('--connection-file') + 1], str(conn))
+
+            # 4) Direct interactive-style PowerShell invocation (& '...\run_authority_windows_client.ps1' ...).
+            ps_console = (
+                f"& {_ps_single_quote(ps1)} -Python {_ps_single_quote(sys.executable)} "
+                f"-Game {_ps_single_quote(str(game_dir) + chr(92))} "
+                f"-WorkRoot {_ps_single_quote(str(work_dir) + chr(92))} "
+                f"-ConnectionFile {_ps_single_quote(conn)} "
+                f"-NetworkDll {_ps_single_quote(dll)} -NetworkDllSha256 {_ps_single_quote(sha)} "
+                f"-GraphicsConfig {_ps_single_quote(str(gfx) + chr(92))} "
+                f"-FreshCompanyProfile -CompanyMotion"
+            )
+            env = os.environ.copy()
+            env['TEST_REPO_ROOT'] = str(ROOT)
+            console_res = subprocess.run(
+                ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                 '-Command', ps_console],
+                cwd=pkg_dir, capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertEqual(console_res.returncode, 0, console_res.stderr)
+            console_payload = json.loads(console_res.stdout.strip())
+            self.assertEqual(console_payload['workspace']['game'], str(game_dir))
+            self.assertEqual(console_payload['workspace']['graphics_config'], str(gfx))
+            self.assertIn('--company-motion', console_payload['argv'])
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell'), 'Windows PowerShell 5.1 required')
+    def test_spaces_special_windows_chars_bundled_dll_and_spaced_python_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir, ps1, bundled_sha = self._prepare_pkg(
+                root, pkg_name="Pkg O'Connor [1] & Co",
+                client_source=self.REAL_CLI_VALIDATION_CLIENT, with_bundled_dll=True,
+            )
+            game_dir = root / "O'Connor & Co (x86)" / 'steamapps' / 'common' / 'X4 Foundations'
+            game_dir.mkdir(parents=True)
+            work_dir = root / 'Folder [1] $test #1,2;3'
+            work_dir.mkdir()
+            conn = root / "O'Connor & Co (x86)" / 'connection [1].json'
+            conn.write_text('{}')
+            missing_gfx = root / 'Cfg [2] & More' / 'missing config [3].xml'
+
+            # Also test -Python residing inside a path containing spaces and non-ASCII via temp junction.
+            py_junction = root / 'Python ÄÖÜ 日本語 Dir'
+            game._junction(Path(sys.base_prefix), py_junction)
+            try:
+                spaced_python = py_junction / 'python.exe'
+                res = self._invoke(
+                    ps1,
+                    '-Game', str(game_dir) + '\\',
+                    '-WorkRoot', str(work_dir) + '\\',
+                    '-ConnectionFile', str(conn),
+                    '-GraphicsConfig', str(missing_gfx) + '\\',
+                    '-FreshCompanyProfile', '-CompanyMotion',
+                    python_exe=spaced_python,
+                    env_overrides={'TEST_REPO_ROOT': str(ROOT)},
+                )
+            finally:
+                os.rmdir(py_junction)
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout.strip())
+            argv = payload['argv']
+            self.assertEqual(payload['workspace']['game'], str(game_dir))
+            self.assertEqual(argv[argv.index('--connection-file') + 1], str(conn))
+            self.assertEqual(Path(payload['workspace']['view']).parent, work_dir)
+            self.assertEqual(Path(payload['workspace']['run']).parent, work_dir)
+            self.assertEqual(argv[argv.index('--network-dll') + 1], str(pkg_dir / 'network' / 'x4lan_net_64.dll'))
+            self.assertEqual(argv[argv.index('--network-dll-sha256') + 1], bundled_sha)
+            self.assertEqual(payload['workspace']['graphics_config'], str(missing_gfx))
+            self.assertIn('--company-motion', argv)
+
+            # Embedded '"' in -GraphicsConfig fails closed in Format-NativePath before invoking Python.
+            bad_quote = self._invoke(
+                ps1,
+                '-Game', str(game_dir),
+                '-ConnectionFile', str(conn),
+                '-GraphicsConfig', str(root / 'Dir With Spaces' / 'bad"quote.xml'),
+                '-FreshCompanyProfile', '-CompanyMotion',
+                env_overrides={'TEST_REPO_ROOT': str(ROOT)},
+            )
+            self.assertNotEqual(bad_quote.returncode, 0)
+            self.assertIn('Illegal characters in path', bad_quote.stderr)
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell'), 'Windows PowerShell 5.1 required')
+    def test_non_ascii_paths_latin1_cjk_cyrillic_without_pythonutf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir, ps1, bundled_sha = self._prepare_pkg(
+                root, pkg_name='Paket ÄÖÜ ß 日本語 Кириллица',
+                client_source=self.REAL_CLI_VALIDATION_CLIENT, with_bundled_dll=True,
+            )
+            game_dir = root / 'Spiele ÄÖÜ ß 日本語 Кириллица' / 'steamapps' / 'common' / 'X4 Foundations'
+            game_dir.mkdir(parents=True)
+            work_dir = root / 'Arbeit ÄÖÜ 日本語 Кириллица'
+            work_dir.mkdir()
+            conn = root / 'Verbindung ÄÖÜ 日本語' / 'connection é.json'
+            conn.parent.mkdir()
+            conn.write_text('{}')
+            gfx = root / 'Einstellungen ÄÖÜ 日本語' / 'config Кириллица.xml'
+            gfx.parent.mkdir()
+            gfx.write_text('<root/>')
+
+            env_overrides = {'TEST_REPO_ROOT': str(ROOT), 'TEST_FIND_GAME': str(game_dir)}
+
+            # 1) Explicit non-ASCII paths with spaces and trailing backslashes, WITHOUT PYTHONUTF8.
+            res = self._invoke(
+                ps1,
+                '-Game', str(game_dir) + '\\',
+                '-WorkRoot', str(work_dir) + '\\',
+                '-ConnectionFile', str(conn),
+                '-GraphicsConfig', str(gfx) + '\\',
+                '-FreshCompanyProfile', '-CompanyMotion',
+                env_overrides=env_overrides,
+                strip_pythonutf8=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout.strip())
+            argv = payload['argv']
+            self.assertEqual(payload['workspace']['game'], str(game_dir))
+            self.assertEqual(argv[argv.index('--connection-file') + 1], str(conn))
+            self.assertEqual(Path(payload['workspace']['view']).parent, work_dir)
+            self.assertEqual(Path(payload['workspace']['run']).parent, work_dir)
+            self.assertEqual(argv[argv.index('--network-dll') + 1], str(pkg_dir / 'network' / 'x4lan_net_64.dll'))
+            self.assertEqual(argv[argv.index('--network-dll-sha256') + 1], bundled_sha)
+            self.assertEqual(payload['workspace']['graphics_config'], str(gfx))
+
+            # 2) Omitting -Game runs real authority_windows_fixture_client.py --find-game (ASCII \uXXXX JSON)
+            #    and PowerShell 5.1 ConvertFrom-Json reconstructs the exact Unicode path without PYTHONUTF8.
+            disc = self._invoke(
+                ps1,
+                '-ConnectionFile', str(conn),
+                '-FreshCompanyProfile', '-CompanyMotion',
+                env_overrides=env_overrides,
+                strip_pythonutf8=True,
+            )
+            self.assertEqual(disc.returncode, 0, disc.stderr)
+            disc_payload = json.loads(disc.stdout.strip())
+            self.assertEqual(disc_payload['workspace']['game'], str(game_dir))
+            self.assertEqual(Path(disc_payload['workspace']['view']).parent, game_dir.parent)
+            self.assertEqual(Path(disc_payload['workspace']['run']).parent, game_dir.parent)
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell'), 'Windows PowerShell 5.1 required')
+    def test_steam_on_different_drive_discovery_and_cross_drive_launcher_boundaries(self):
+        # 1) Python Steam discovery: mocked winreg with forward-slash SteamPath on a non-C: drive
+        #    and UTF-8 libraryfolders.vdf pointing to an external non-ASCII library.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steam_other = root / 'FakeDriveD' / 'Steam'
+            ext_lib = root / 'FakeDriveE' / 'Spiele ÄÖÜ ß 日本語' / 'Steam Library'
+            (steam_other / 'steamapps').mkdir(parents=True)
+            escaped_ext = str(ext_lib).replace('\\', '\\\\')
+            (steam_other / 'steamapps' / 'libraryfolders.vdf').write_text(
+                f'"libraryfolders" {{ "0" {{ "path" "{str(steam_other).replace(chr(92), chr(92) * 2)}" }} '
+                f'"1" {{ "path" "{escaped_ext}" }} }}',
+                encoding='utf-8',
+            )
+            install = ext_lib / 'steamapps' / 'common' / 'X4 Foundations'
+            install.mkdir(parents=True)
+            (ext_lib / 'steamapps' / 'appmanifest_392160.acf').write_text('"AppState" {}')
+            (install / 'X4.exe').write_bytes(b'MZ fake')
+
+            class FakeKey:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            import winreg
+            forward_slash_steam = str(steam_other).replace('\\', '/')
+            with (patch.object(winreg, 'OpenKey', return_value=FakeKey()),
+                  patch.object(winreg, 'QueryValueEx', return_value=(forward_slash_steam, 1))):
+                self.assertEqual(game.steam_root(), Path(forward_slash_steam))
+                self.assertEqual(game.find_install(), install)
+
+            # Verify --find-game emits pure-ASCII JSON that PowerShell 5.1 decodes identically.
+            stdout_buf = io.StringIO()
+            with patch.object(game, 'find_install', return_value=install), redirect_stdout(stdout_buf):
+                rc = CLI.main(['--find-game'])
+            self.assertEqual(rc, 0)
+            raw_json = stdout_buf.getvalue().strip()
+            self.assertTrue(raw_json.isascii())
+            self.assertEqual(json.loads(raw_json)['game'], str(install.resolve(strict=True)))
+
+        # 2) Direct PowerShell 5.1 verification of Format-NativePath on synthetic non-C: Steam,
+        #    drive-root, UNC, and extended-length paths (extracting the function from PS1).
+        ps1_text = PS1.read_text(encoding='utf-8')
+        fn_start = ps1_text.index('function Format-NativePath')
+        fn_end = ps1_text.index('\n}', fn_start) + 2
+        fn_def = ps1_text[fn_start:fn_end]
+        cases = {
+            r'D:\SteamLibrary\steamapps\common\X4 Foundations\\': r'D:\SteamLibrary\steamapps\common\X4 Foundations',
+            r'D:\SteamLibrary\steamapps\common\X4 Foundations' + '\\': r'D:\SteamLibrary\steamapps\common\X4 Foundations',
+            r'E:\Spiele ÄÖÜ ß 日本語\Steam Library\steamapps\common\X4 Foundations\\': r'E:\Spiele ÄÖÜ ß 日本語\Steam Library\steamapps\common\X4 Foundations',
+            'F:/SteamLibrary/steamapps/common/X4 Foundations/': 'F:/SteamLibrary/steamapps/common/X4 Foundations',
+            'D:\\': 'D:\\',
+            'd:\\': 'd:\\',
+            'D:\\\\': 'D:\\',
+            'D:/': 'D:\\',
+            'C:\\': 'C:\\',
+            r'\\server\my share' + '\\': r'\\server\my share',
+            r'\\server\my share\X4 Foundations' + '\\': r'\\server\my share\X4 Foundations',
+            r'\\?\D:\X4 Foundations' + '\\': r'\\?\D:\X4 Foundations',
+            r'\\?\D:' + '\\': r'\\?\D:' + '\\',
+        }
+        ps_lines = [fn_def, '$out = @{}']
+        for idx, raw_in in enumerate(cases):
+            ps_lines.append(f'$out["k{idx}"] = Format-NativePath {_ps_single_quote(raw_in)}')
+        ps_lines.append('$out | ConvertTo-Json -Compress')
+        fn_res = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command', '\n'.join(ps_lines)],
+            capture_output=True, text=True, encoding='utf-8', timeout=20,
+        )
+        self.assertEqual(fn_res.returncode, 0, fn_res.stderr)
+        fn_out = json.loads(fn_res.stdout.strip())
+        for idx, (raw_in, expected_out) in enumerate(cases.items()):
+            self.assertEqual(fn_out[f'k{idx}'], expected_out, f'input={raw_in!r}')
+
+        # 3) Live read-only cross-drive PowerShell 5.1 launcher checks against a ready non-C: drive
+        #    (never creates or modifies anything on the secondary drive).
+        other_drive = _ready_secondary_drive()
+        if other_drive is None:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir, ps1, _ = self._prepare_pkg(root, client_source=self.REAL_CLI_VALIDATION_CLIENT)
+            game_c = root / 'Steam Library' / 'steamapps' / 'common' / 'X4 Foundations'
+            game_c.mkdir(parents=True)
+            conn = root / 'Conn Dir' / 'connection.json'
+            conn.parent.mkdir()
+            conn.write_text('{}')
+            dll = root / 'Dll Dir' / 'inert.dll'
+            dll.parent.mkdir()
+            dll.write_bytes(b'MZ synthetic')
+            sha = hashlib.sha256(dll.read_bytes()).hexdigest()
+            gfx = root / 'Cfg Dir' / 'config.xml'
+            gfx.parent.mkdir()
+            gfx.write_text('<root/>')
+            base_env = {'TEST_REPO_ROOT': str(ROOT)}
+            common_args = ('-ConnectionFile', str(conn), '-NetworkDll', str(dll), '-NetworkDllSha256', sha)
+
+            # Game on C:, WorkRoot on D:\ -> rejected before Python runs.
+            c_vs_d = self._invoke(
+                ps1, *common_args, '-Game', str(game_c), '-WorkRoot', other_drive,
+                '-FreshCompanyProfile', '-CompanyMotion', env_overrides=base_env,
+            )
+            self.assertNotEqual(c_vs_d.returncode, 0)
+            self.assertIn('WorkRoot must be an existing directory on the game drive', c_vs_d.stderr)
+
+            # Game on D:\, WorkRoot on C: -> rejected before Python runs.
+            d_vs_c = self._invoke(
+                ps1, *common_args, '-Game', other_drive, '-WorkRoot', str(root),
+                '-FreshCompanyProfile', '-CompanyMotion', env_overrides=base_env,
+            )
+            self.assertNotEqual(d_vs_c.returncode, 0)
+            self.assertIn('WorkRoot must be an existing directory on the game drive', d_vs_c.stderr)
+
+            # Game on D:\ (including lowercase d:\, D:\\, D:/, and bare D:) with WorkRoot on D:\
+            # while package/conn/dll/gfx live on C:.
+            for raw_game, raw_work in (
+                (other_drive, other_drive),
+                (other_drive.lower(), other_drive),
+                (other_drive + '\\', other_drive.replace('\\', '/')),
+                (other_drive[:2], other_drive[:2]),
+            ):
+                with self.subTest(raw_game=raw_game, raw_work=raw_work):
+                    res = self._invoke(
+                        ps1, *common_args, '-Game', raw_game, '-WorkRoot', raw_work,
+                        '-GraphicsConfig', str(gfx) + '\\',
+                        '-FreshCompanyProfile', '-CompanyMotion', env_overrides=base_env,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    payload = json.loads(res.stdout.strip())
+                    self.assertEqual(os.path.normcase(payload['workspace']['game']), os.path.normcase(other_drive))
+                    self.assertTrue(Path(payload['workspace']['game']).is_absolute())
+                    self.assertEqual(os.path.normcase(str(Path(payload['workspace']['view']).parent)),
+                                     os.path.normcase(other_drive))
+                    self.assertEqual(os.path.normcase(str(Path(payload['workspace']['run']).parent)),
+                                     os.path.normcase(other_drive))
+                    self.assertEqual(payload['workspace']['graphics_config'], str(gfx))
+
+            # --find-game returning secondary drive root with matching -WorkRoot passes end-to-end.
+            disc = self._invoke(
+                ps1, *common_args, '-WorkRoot', other_drive,
+                '-FreshCompanyProfile', '-CompanyMotion',
+                env_overrides={**base_env, 'TEST_FIND_GAME': other_drive},
+            )
+            self.assertEqual(disc.returncode, 0, disc.stderr)
+            disc_payload = json.loads(disc.stdout.strip())
+            self.assertEqual(os.path.normcase(disc_payload['workspace']['game']), os.path.normcase(other_drive))
+            self.assertEqual(os.path.normcase(str(Path(disc_payload['workspace']['view']).parent)),
+                             os.path.normcase(other_drive))
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell'), 'Windows PowerShell 5.1 required')
+    def test_drive_roots_and_direct_children_of_drive_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir, ps1, _ = self._prepare_pkg(root, client_source=self.REAL_CLI_VALIDATION_CLIENT)
+            game_c = root / 'Steam Library' / 'X4 Foundations'
+            game_c.mkdir(parents=True)
+            conn = root / 'connection.json'
+            conn.write_text('{}')
+            dll = root / 'inert.dll'
+            dll.write_bytes(b'MZ synthetic')
+            sha = hashlib.sha256(dll.read_bytes()).hexdigest()
+            base_env = {'TEST_REPO_ROOT': str(ROOT)}
+            common_args = ('-ConnectionFile', str(conn), '-NetworkDll', str(dll), '-NetworkDllSha256', sha)
+
+            # 1) Drive root -Game without -WorkRoot has no parent and fails closed.
+            no_work = self._invoke(
+                ps1, *common_args, '-Game', 'C:\\',
+                '-FreshCompanyProfile', '-CompanyMotion', env_overrides=base_env,
+            )
+            self.assertNotEqual(no_work.returncode, 0)
+            self.assertIn('WorkRoot must be an existing directory on the game drive', no_work.stderr)
+
+            # 2) Drive root -Game + drive root -WorkRoot + drive root -GraphicsConfig:
+            #    must keep 'C:\' (never trim to drive-relative 'C:') and pass real CLI absoluteness checks.
+            for raw_game, raw_work, raw_gfx in (
+                ('C:\\', 'C:\\', 'C:\\'),
+                ('C:\\\\', 'C:/', 'C://'),
+            ):
+                with self.subTest(raw_game=raw_game, raw_work=raw_work, raw_gfx=raw_gfx):
+                    res = self._invoke(
+                        ps1, *common_args, '-Game', raw_game, '-WorkRoot', raw_work,
+                        '-GraphicsConfig', raw_gfx,
+                        '-FreshCompanyProfile', '-CompanyMotion', env_overrides=base_env,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    payload = json.loads(res.stdout.strip())
+                    self.assertEqual(payload['workspace']['game'], 'C:\\')
+                    self.assertEqual(payload['workspace']['graphics_config'], 'C:\\')
+                    self.assertEqual(Path(payload['workspace']['view']).parent, Path('C:\\'))
+                    self.assertEqual(Path(payload['workspace']['run']).parent, Path('C:\\'))
+                    self.assertIn('--fresh-company-profile', payload['argv'])
+                    self.assertIn('--company-motion', payload['argv'])
+
+            # Downstream Python disjointness still rejects overlapping drive-root game + view.
+            with self.assertRaisesRegex(ValueError, 'disjoint'):
+                ws._check_disjoint((
+                    PureWindowsPath('C:\\'),
+                    PureWindowsPath(r'C:\Users\Pilot\Documents\Egosoft\X4'),
+                    PureWindowsPath(r'C:\x4-authority-test-view'),
+                    PureWindowsPath(r'C:\x4-authority-test-run'),
+                ))
+
+            # 3) Direct child of C:\ with space + trailing backslash (read-only OS dir 'C:\Program Files\'),
+            #    omitting -WorkRoot so implicit parent resolves to drive root 'C:\'.
+            prog_files = Path(r'C:\Program Files')
+            if prog_files.is_dir():
+                for raw_pf in (r'C:\Program Files' + '\\', r'C:\Program Files' + '\\\\', 'C:/Program Files/'):
+                    with self.subTest(raw_pf=raw_pf):
+                        res = self._invoke(
+                            ps1, *common_args, '-Game', raw_pf,
+                            '-FreshCompanyProfile', '-CompanyMotion', env_overrides=base_env,
+                        )
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        payload = json.loads(res.stdout.strip())
+                        self.assertEqual(payload['workspace']['game'], r'C:\Program Files')
+                        self.assertEqual(Path(payload['workspace']['view']).parent, Path('C:\\'))
+                        self.assertEqual(Path(payload['workspace']['run']).parent, Path('C:\\'))
+                        self.assertIn('--company-motion', payload['argv'])
+
+            # 4) Regular spaced -Game with trailing backslash + explicit drive root -WorkRoot 'C:\'.
+            res_wr = self._invoke(
+                ps1, *common_args, '-Game', str(game_c) + '\\', '-WorkRoot', 'C:\\',
+                '-FreshCompanyProfile', '-CompanyMotion', env_overrides=base_env,
+            )
+            self.assertEqual(res_wr.returncode, 0, res_wr.stderr)
+            payload_wr = json.loads(res_wr.stdout.strip())
+            self.assertEqual(payload_wr['workspace']['game'], str(game_c))
+            self.assertEqual(Path(payload_wr['workspace']['view']).parent, Path('C:\\'))
+            self.assertEqual(Path(payload_wr['workspace']['run']).parent, Path('C:\\'))
 
 
 if __name__ == '__main__':

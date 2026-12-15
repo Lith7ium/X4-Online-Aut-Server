@@ -147,21 +147,33 @@ if ($dll.PSIsContainer -or (Get-FileHash -LiteralPath $dll.FullName -Algorithm S
     throw 'Windows network DLL differs from its expected SHA-256.'
 }
 
+function Format-NativePath([string] $Path) {
+    # Windows PowerShell 5.1 quotes spaced native arguments without escaping a trailing '\',
+    # letting CommandLineToArgvW treat '\"' as a literal quote and merge following arguments.
+    $root = [IO.Path]::GetPathRoot($Path)
+    $trimmed = $Path.TrimEnd('\', '/')
+    if ($trimmed.Length -lt $root.Length) {
+        return $root
+    }
+    return $trimmed
+}
+
 $runId = 'x4-authority-' + [guid]::NewGuid().ToString('N')
+$parentPath = Format-NativePath $parent.FullName
 $clientArgs = @(
     '--isolated-fixture-test',
     '--timeout', [string]$TimeoutSeconds,
-    '--game', $gameDirectory.FullName,
-    '--connection-file', $connection.FullName,
-    '--view-container', (Join-Path $parent.FullName "$runId-view"),
-    '--out', (Join-Path $parent.FullName "$runId-run"),
-    '--network-dll', $dll.FullName,
+    '--game', (Format-NativePath $gameDirectory.FullName),
+    '--connection-file', (Format-NativePath $connection.FullName),
+    '--view-container', (Join-Path $parentPath "$runId-view"),
+    '--out', (Join-Path $parentPath "$runId-run"),
+    '--network-dll', (Format-NativePath $dll.FullName),
     '--network-dll-sha256', $NetworkDllSha256.ToLowerInvariant()
 )
 if ($playUntilExit) {
     $clientArgs += '--play-until-exit'
     if ($GraphicsConfig) {
-        $configPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($GraphicsConfig)
+        $configPath = Format-NativePath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($GraphicsConfig))
         $clientArgs += @('--graphics-config', $configPath)
     }
 } else {
